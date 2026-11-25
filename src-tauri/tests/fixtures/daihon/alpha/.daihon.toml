@@ -1,0 +1,5 @@
+scenarios_dir = "scenarios"
+state_dir = ".daihon"
+
+[drift]
+stagnant_runs_threshold = 3

@@ -1,0 +1,22 @@
+{
+  "run_id": "20261123-090000-000",
+  "scenario_id": "onboarding",
+  "watcher_agent": "codex",
+  "started_at": "2026-11-23T09:00:00+09:00",
+  "finished_at": "2026-11-23T09:01:00+09:00",
+  "previous_status": "pending",
+  "new_status": "failed",
+  "stopped_step": 2,
+  "stopped_check": "s2-c1",
+  "stopped_reason": "応答なし",
+  "step_results": [],
+  "drift": {
+    "scenario_id": "onboarding",
+    "is_drifting": false,
+    "consecutive_same_stop": 2,
+    "code_changes_without_progress": 1,
+    "stopped_step": 2,
+    "stopped_check": "s2-c1",
+    "reason": "2 回連続で Step 2 (s2-c1) に停止しています"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "run_id": "20261125-100000-000",
+  "scenario_id": "onboarding",
+  "watcher_agent": "codex",
+  "started_at": "2026-11-25T09:59:00+09:00",
+  "finished_at": "2026-11-25T10:00:00+09:00",
+  "previous_status": "failed",
+  "new_status": "failed",
+  "stopped_step": 2,
+  "stopped_check": "s2-c1",
+  "stopped_reason": "応答が返らずタイムアウトした",
+  "step_results": [
+    {
+      "step_number": 2,
+      "step_title": "チャット送受信",
+      "checks": [
+        {
+          "check_id": "s2-c1",
+          "mode": "auto",
+          "state": "failed",
+          "command_run": "cargo test chat",
+          "evidence": "timeout after 30s",
+          "reason": "応答が返らずタイムアウトした"
+        }
+      ]
+    }
+  ],
+  "notified": false,
+  "drift": {
+    "scenario_id": "onboarding",
+    "is_drifting": true,
+    "consecutive_same_stop": 3,
+    "code_changes_without_progress": 2,
+    "stopped_step": 2,
+    "stopped_check": "s2-c1",
+    "reason": "3 回連続で Step 2 (s2-c1) に停止しています"
+  },
+  "report_path": ""
+}

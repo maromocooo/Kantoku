@@ -6,3 +6,5 @@ src-tauri/target/
 *.db
 *.db-shm
 *.db-wal
+src-tauri/gen/
+!src-tauri/tests/fixtures/daihon/*/.daihon/

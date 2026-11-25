@@ -1,0 +1,3 @@
+# beta keeps scenarios and state in non-default directories
+scenarios_dir = "specs"
+state_dir = ".state"
