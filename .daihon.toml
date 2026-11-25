@@ -1,0 +1,39 @@
+# Kantoku シナリオ駆動開発ハーネス設定
+scenarios_dir = "scenarios"
+state_dir = ".daihon"
+
+[agents]
+register = "agy"
+developer = "claude"
+watcher = "codex"
+allow_same_agent = false
+
+[agents.extra_args]
+claude = ["--model", "opus", "--effort", "high"]
+
+[watcher]
+timeout_secs = 300
+sandbox = "workspace-write"
+hook_cooldown_secs = 60
+
+[drift]
+stagnant_runs_threshold = 3
+code_changes_threshold = 2
+
+[environment]
+notes = "Tauri v2 (Rust backend in src-tauri + React/TypeScript frontend). CLI tests can run via cargo test in src-tauri and npm test/build in root."
+hosts = []
+setup_commands = []
+
+[environment.vars]
+
+[loop_policy]
+auto_start_dev = false
+max_retries = 2
+
+[notify]
+provider = "ntfy"
+ntfy_url = "https://ntfy.sh"
+topic_env = "DAIHON_NTFY_TOPIC"
+dry_run = false
+notify_on_ready_for_manual = true

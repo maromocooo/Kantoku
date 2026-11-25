@@ -1,0 +1,18 @@
+{
+  "daihon": {
+    "SessionStart": [
+      {
+        "command": "daihon hook-event agy-session-start",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "daihon hook-event agy-stop",
+        "timeout": 10,
+        "type": "command"
+      }
+    ]
+  }
+}

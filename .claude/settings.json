@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "daihon hook-event claude-session-start",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "daihon hook-event claude-stop",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
