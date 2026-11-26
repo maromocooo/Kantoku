@@ -1,0 +1,324 @@
+/**
+ * Overseer chat: send / receive, plan approval card → approve_plan +
+ * run_plan_autonomous, quiet run status, cross-project citations, the final
+ * report and IME-safe input.
+ */
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import ChatView from "./ChatView";
+import { fakeApi } from "../test/fakes";
+import type { FinalReport, Plan } from "../api";
+
+function setup(options: Parameters<typeof fakeApi>[0] = {}) {
+  const { api, emit } = fakeApi(options);
+  const project = api.data.projects[0];
+  const onSessionUsed = vi.fn();
+  const user = userEvent.setup();
+  const utils = render(
+    <ChatView api={api} project={project} projects={api.data.projects} sessionId={null} onSessionUsed={onSessionUsed} />,
+  );
+  return { api, emit, project, user, onSessionUsed, ...utils };
+}
+
+const input = () => screen.getByRole("textbox", { name: "俯瞰エージェントへのメッセージ" });
+
+async function send(user: ReturnType<typeof userEvent.setup>, text: string) {
+  await user.clear(input());
+  await user.type(input(), text);
+  await user.keyboard("{Enter}");
+}
+
+describe("chat — send and receive", () => {
+  it("shows quick prompt chips on an empty conversation and fills the input", async () => {
+    const { user } = setup();
+    expect(await screen.findByRole("heading", { name: "何を作りましょう？" })).toBeInTheDocument();
+    const chips = within(screen.getByLabelText("クイックプロンプト")).getAllByRole("button");
+    expect(chips.map((c) => c.textContent)).toEqual(["こういう物が欲しい", "別プロジェクトの用語を尋ねる", "今の状況を聞く"]);
+    await user.click(screen.getByRole("button", { name: "別プロジェクトの用語を尋ねる" }));
+    expect(input()).toHaveValue("daihonプロジェクトの用語「」ってどういう意味だっけ？");
+  });
+
+  it("sends a message to the single overseer and renders the Markdown reply", async () => {
+    const { api, user, project, onSessionUsed } = setup();
+    const spy = vi.spyOn(api, "sendMessage");
+    await send(user, "こんにちは");
+    expect(spy).toHaveBeenCalledWith(project.id, null, "こんにちは");
+    const timeline = await screen.findByRole("list", { name: "会話" });
+    expect(within(timeline).getByText("こんにちは")).toBeInTheDocument();
+    expect(within(timeline).getByText(/俯瞰エージェントです/)).toBeInTheDocument();
+    expect(within(timeline).getAllByText("俯瞰エージェント").length).toBeGreaterThan(0);
+    expect(input()).toHaveValue("");
+    expect(onSessionUsed).toHaveBeenCalledWith(expect.stringMatching(/^session-/));
+  });
+
+  it("renders headings, lists and code blocks from Markdown", async () => {
+    const { api, user } = setup();
+    vi.spyOn(api, "sendMessage").mockImplementation(async (_projectId, _sessionId, content) => ({
+      session_id: "s1",
+      intent: "chat",
+      user_message: { id: "u1", session_id: "s1", role: "user", kind: "chat", content, created_at: "" },
+      reply: {
+        id: "r1",
+        session_id: "s1",
+        role: "assistant",
+        kind: "chat",
+        content: "## 見出し\n\n- 項目 A\n- **項目 B**\n\n```bash\nnpm test\n```",
+        created_at: "",
+      },
+      plan: null,
+    }));
+    await send(user, "md");
+    expect(await screen.findByRole("heading", { name: "見出し" })).toBeInTheDocument();
+    expect(screen.getByText("項目 A").tagName).toBe("LI");
+    expect(screen.getByText("項目 B").tagName).toBe("STRONG");
+    expect(screen.getByText("npm test").closest("pre")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "コードをコピー" })).toBeInTheDocument();
+  });
+
+  it("shows an error when sending fails and keeps the draft", async () => {
+    const { api, user } = setup();
+    vi.spyOn(api, "sendMessage").mockRejectedValue(new Error("brain offline"));
+    await send(user, "テスト");
+    expect(await screen.findByRole("alert")).toHaveTextContent("brain offline");
+    expect(input()).toHaveValue("テスト");
+  });
+});
+
+describe("chat — IME-safe input", () => {
+  it("does not send while an IME composition is in progress", async () => {
+    const { api } = setup();
+    const spy = vi.spyOn(api, "sendMessage");
+    fireEvent.change(input(), { target: { value: "にほんご" } });
+    fireEvent.keyDown(input(), { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input(), { key: "Enter", keyCode: 229 });
+    expect(spy).not.toHaveBeenCalled();
+    expect(input()).toHaveValue("にほんご");
+    // Composition finished → Enter sends.
+    fireEvent.keyDown(input(), { key: "Enter" });
+    await waitFor(() => expect(spy).toHaveBeenCalledWith(expect.any(String), null, "にほんご"));
+  });
+
+  it("inserts a newline with Shift+Enter instead of sending", async () => {
+    const { api, user } = setup();
+    const spy = vi.spyOn(api, "sendMessage");
+    await user.type(input(), "1行目{Shift>}{Enter}{/Shift}2行目");
+    expect(spy).not.toHaveBeenCalled();
+    expect(input()).toHaveValue("1行目\n2行目");
+    await user.click(screen.getByRole("button", { name: "送信" }));
+    await waitFor(() => expect(spy).toHaveBeenCalledWith(expect.any(String), null, "1行目\n2行目"));
+  });
+
+  it("does not send empty or whitespace-only messages", async () => {
+    const { api, user } = setup();
+    const spy = vi.spyOn(api, "sendMessage");
+    await user.type(input(), "   {Enter}");
+    expect(spy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "送信" })).toBeDisabled();
+  });
+});
+
+describe("chat — plan approval and autonomous run", () => {
+  it("shows the plan card with steps, worker badges, reasons and verification commands", async () => {
+    const { user } = setup();
+    await send(user, "挨拶 CLI が欲しい");
+    const card = await screen.findByRole("region", { name: "プラン承認カード" });
+    expect(card).toHaveAttribute("data-plan-status", "planning");
+    expect(within(card).getByText("承認待ち")).toBeInTheDocument();
+    expect(within(card).getByText("挨拶 CLI が欲しい")).toBeInTheDocument();
+    const steps = within(within(card).getByRole("list", { name: "ステップ一覧" })).getAllByRole("listitem");
+    expect(steps).toHaveLength(4);
+    const agents = card.querySelectorAll("[data-agent]");
+    expect([...agents].map((a) => a.getAttribute("data-agent"))).toEqual(["claude", "claude", "codex", "agy"]);
+    expect(within(card).getByText("選定理由: テストと厳密な修正は codex が得意")).toBeInTheDocument();
+    expect(within(card).getByText("npm test")).toBeInTheDocument();
+    expect(within(card).getByText("npm run build")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "承認して自律開発を開始" })).toBeEnabled();
+  });
+
+  it("approving calls approve_plan then run_plan_autonomous and the run completes with a report", async () => {
+    const { api, user } = setup();
+    const approve = vi.spyOn(api, "approvePlan");
+    const run = vi.spyOn(api, "runPlanAutonomous");
+    await send(user, "挨拶 CLI が欲しい");
+    await user.click(await screen.findByRole("button", { name: "承認して自律開発を開始" }));
+    const planId = api.data.plans[0].id;
+    expect(approve).toHaveBeenCalledWith(planId, false);
+    expect(run).toHaveBeenCalledWith(planId);
+    expect(approve.mock.invocationCallOrder[0]).toBeLessThan(run.mock.invocationCallOrder[0]);
+
+    // The mock runs every step without any human relay and posts the report.
+    const report = await screen.findByRole("region", { name: "完了レポート" }, { timeout: 3000 });
+    expect(report).toHaveAttribute("data-report-status", "verified");
+    expect(within(report).getByText("検証済み")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "プラン承認カード" })).getByText("完了")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "承認して自律開発を開始" })).toBeNull();
+    // Progress messages are folded into one quiet log row, not raw chat noise.
+    expect(screen.queryByTestId("run-status")).toBeNull();
+  });
+
+  it("shows which worker runs which step and a quiet course-correction badge", async () => {
+    const { api, emit, user } = setup();
+    await send(user, "挨拶 CLI が欲しい");
+    const plan = api.data.plans[0];
+    // Drive the run with explicit events (the backend's sink).
+    const executing: Plan = { ...plan, status: "executing" };
+    await emit({ type: "plan_updated", plan: executing });
+    expect(screen.getByRole("status", { name: "自律実行の状況" })).toHaveTextContent("次のステップを準備しています");
+    await emit({
+      type: "step_started",
+      plan_id: plan.id,
+      step_id: plan.steps[2].id,
+      position: 3,
+      title: plan.steps[2].title,
+      worker: "codex",
+      routing_reason: "テストは codex",
+      attempt: 2,
+    });
+    const status = screen.getByRole("status", { name: "自律実行の状況" });
+    expect(within(status).getByText("codex")).toBeInTheDocument();
+    expect(status).toHaveTextContent("Step 3/4「テストを追加して検証する」");
+    expect(status).toHaveTextContent("再試行 2");
+    await emit({
+      type: "course_correction_issued",
+      correction: {
+        id: "cc1",
+        plan_id: plan.id,
+        step_id: plan.steps[2].id,
+        step_position: 3,
+        attempt: 1,
+        deviations: [{ kind: "daihon_drift", detail: "Daihon が [DRIFT] を報告", files: [], scenario_id: "x" }],
+        instruction: "本筋へ戻す",
+        offending_files: [],
+        previous_worker: "claude",
+        created_at: "",
+      },
+    });
+    expect(screen.getByTestId("correction-badge")).toHaveTextContent("軌道修正: Step 3 — Daihon が [DRIFT] を報告");
+    await emit({ type: "daihon_checked", plan_id: plan.id, headline: "P0 Step 2 で停止中", drift_warnings: 1 });
+    expect(status).toHaveTextContent("Daihon: P0 Step 2 で停止中");
+
+    // Progress messages arrive via events and fold into the activity log.
+    for (const [i, content] of ["✔️ Step 1/4 完了（claude）", "🧭 軌道修正: 本筋へ戻します"].entries()) {
+      await emit({
+        type: "message_added",
+        message: {
+          id: `p${i}`,
+          session_id: api.data.sessions[0].id,
+          role: "assistant",
+          kind: i === 0 ? "progress" : "course_correction",
+          content,
+          created_at: "",
+        },
+      });
+    }
+    const log = screen.getByTestId("activity-log");
+    expect(log).toHaveTextContent("作業ログ 2 件");
+    expect(log).toHaveTextContent("軌道修正 1");
+    expect(within(log).queryByRole("list")).toBeNull();
+    await user.click(within(log).getByRole("button", { name: /作業ログ/ }));
+    expect(within(log).getByText("✔️ Step 1/4 完了（claude）")).toBeInTheDocument();
+
+    // Messages of other sessions are ignored.
+    await emit({
+      type: "message_added",
+      message: { id: "other", session_id: "another", role: "assistant", kind: "chat", content: "別セッション", created_at: "" },
+    });
+    expect(screen.queryByText("別セッション")).toBeNull();
+  });
+
+  it("renders the final report with copyable verified commands and usage", async () => {
+    const { api, emit, user } = setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await send(user, "挨拶 CLI が欲しい");
+    const plan = api.data.plans[0];
+    const report: FinalReport = {
+      plan_id: plan.id,
+      status: "verified",
+      goal: "挨拶 CLI",
+      overview: "名前を渡すと挨拶を表示する CLI が完成しました。",
+      deliverable: "greet",
+      workdir: "/tmp/greet",
+      verified_commands: [
+        { command: "cargo test", purpose: "テスト", exit_code: 0, success: true, stdout_tail: "", stderr_tail: "", duration_ms: 10 },
+        { command: "./greet Alice", purpose: "動作確認", exit_code: 0, success: true, stdout_tail: "Hello, Alice", stderr_tail: "", duration_ms: 5 },
+      ],
+      failed_commands: [],
+      usage_commands: ["./greet Alice"],
+      usage_steps: ["ビルドする: `cargo build`", "実行する: `./greet Alice`"],
+      steps: [{ position: 1, title: "実装", worker: "claude", summary: "完了", attempts: 1, changed_files: [] }],
+      course_corrections: ["Step 2: 範囲外の変更を戻させた"],
+      daihon_watch: null,
+      markdown: "## ✅ 完了報告: 挨拶 CLI",
+    };
+    await emit({
+      type: "message_added",
+      message: { id: "rep", session_id: api.data.sessions[0].id, role: "assistant", kind: "report", content: report.markdown, created_at: "" },
+    });
+    await emit({ type: "plan_completed", plan_id: plan.id, report });
+    const card = screen.getByRole("region", { name: "完了レポート" });
+    expect(within(card).getByRole("heading", { name: "挨拶 CLI" })).toBeInTheDocument();
+    expect(within(card).getByText("名前を渡すと挨拶を表示する CLI が完成しました。")).toBeInTheDocument();
+    expect(within(card).getByText("/tmp/greet")).toBeInTheDocument();
+    expect(within(card).getByText("cargo test")).toBeInTheDocument();
+    expect(within(card).getByText("cargo build")).toBeInTheDocument();
+    expect(within(card).getByText("Step 2: 範囲外の変更を戻させた")).toBeInTheDocument();
+    await user.click(within(card).getByRole("button", { name: "cargo test をコピー" }));
+    expect(writeText).toHaveBeenCalledWith("cargo test");
+    expect(within(card).getByText("コピーしました")).toBeInTheDocument();
+  });
+
+  it("restores a completed plan's report from the stored plan details on reload", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const session = await api.createSession(project.id, "前回");
+    const resp = await api.sendMessage(project.id, session.id, "挨拶 CLI が欲しい");
+    await api.approvePlan(resp.plan!.id, true);
+    await waitFor(() => expect(api.data.plans[0].status).toBe("completed"), { timeout: 3000 });
+    render(<ChatView api={api} project={project} sessionId={session.id} />);
+    const card = await screen.findByRole("region", { name: "完了レポート" });
+    expect(within(card).getByText("npm test")).toBeInTheDocument();
+  });
+});
+
+describe("chat — cross-project Q&A citations", () => {
+  it("shows collapsible source cards with project, record kind, reference and date", async () => {
+    const { user } = setup();
+    await send(user, "daihon プロジェクトのト書きってどういう意味だっけ？");
+    const sources = await screen.findByLabelText("出典");
+    const cards = within(sources).getAllByTestId("citation-card");
+    expect(cards.length).toBeGreaterThan(0);
+    const first = cards[0];
+    expect(within(first).getByText("ト書き")).toBeInTheDocument();
+    expect(within(first).getByText("用語")).toBeInTheDocument();
+    expect(within(first).getByText("出典プロジェクト")).toBeInTheDocument();
+    expect(within(first).getByText("daihon")).toBeInTheDocument();
+    expect(within(first).getByText("decision:d-togaki")).toBeInTheDocument();
+    // The answer itself carries the meaning and background.
+    expect(screen.getByText(/親シナリオに紐づく枝葉の条件/)).toBeInTheDocument();
+
+    const toggle = within(sources).getByRole("button", { name: /出典 \d+ 件/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(sources).queryAllByTestId("citation-card")).toHaveLength(0);
+  });
+
+  it("says honestly when nothing is recorded instead of inventing an answer", async () => {
+    const { user } = setup();
+    await send(user, "架空プロジェクトのフガってどういう意味だっけ？");
+    expect(await screen.findByText(/該当する記録は見つかりませんでした/)).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent("推測では答えていません");
+    expect(screen.queryAllByTestId("citation-card")).toHaveLength(0);
+  });
+});
+
+describe("chat — plan failure", () => {
+  it("shows a notice when the autonomous run stops", async () => {
+    const { api, emit, user } = setup();
+    await send(user, "挨拶 CLI が欲しい");
+    const plan = api.data.plans[0];
+    await act(async () => {});
+    await emit({ type: "plan_failed", plan_id: plan.id, reason: "軌道修正の上限に達しました" });
+    expect(screen.getByRole("status")).toHaveTextContent("自律実行が停止しました: 軌道修正の上限に達しました");
+  });
+});

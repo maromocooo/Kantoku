@@ -1,12 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-/** Types mirrored from the Rust IPC layer (src-tauri/src/commands.rs). */
+// ---------------------------------------------------------------------------
+// Types mirrored from the Rust IPC layer (src-tauri/src/commands.rs and the
+// structs it serialises). Optional fields are ones the UI tolerates missing.
+// ---------------------------------------------------------------------------
+
 export interface Project {
   id: string;
   name: string;
   root_path: string | null;
   description: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface Session {
@@ -17,8 +23,10 @@ export interface Session {
   ended_at: string | null;
 }
 
+/** `chat`, `qa`, `plan`, `progress`, `course_correction` or `report`. */
 export interface Message {
   id: string;
+  project_id?: string;
   session_id: string;
   role: "user" | "assistant" | string;
   kind: string;
@@ -26,22 +34,147 @@ export interface Message {
   created_at: string;
 }
 
+export type WorkerKind = "claude" | "codex" | "agy";
+
 export interface PlanStep {
   id: string;
+  plan_id?: string;
   position: number;
   title: string;
   status: string;
   assigned_agent: string | null;
   routing_reason: string | null;
+  kind?: string | null;
+  instructions?: string | null;
+  expected_paths?: string[];
+  result_summary?: string | null;
+  attempts?: number;
+  updated_at?: string;
 }
 
 export interface Plan {
   id: string;
   project_id: string;
+  session_id?: string | null;
   goal: string;
   status: string;
+  request?: string | null;
+  summary?: string | null;
   approach: string | null;
+  details_json?: string | null;
   steps: PlanStep[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface VerificationResult {
+  command: string;
+  purpose: string;
+  exit_code: number | null;
+  success: boolean;
+  stdout_tail: string;
+  stderr_tail: string;
+  duration_ms: number;
+}
+
+export interface StepOutcome {
+  position: number;
+  title: string;
+  worker: string | null;
+  summary: string;
+  attempts: number;
+  changed_files: string[];
+}
+
+export interface FinalReport {
+  plan_id: string;
+  status: "verified" | "needs_attention" | "unverified" | string;
+  goal: string;
+  overview: string;
+  deliverable: string | null;
+  workdir: string | null;
+  verified_commands: VerificationResult[];
+  failed_commands: VerificationResult[];
+  skipped_commands?: string[];
+  usage_commands: string[];
+  usage_steps: string[];
+  steps: StepOutcome[];
+  course_corrections: string[];
+  daihon_watch: string | null;
+  markdown: string;
+}
+
+export interface PlanDetails {
+  verification_commands?: string[];
+  usage_commands?: string[];
+  deliverable?: string | null;
+  memory_references?: string[];
+  brain?: string;
+  final_report?: FinalReport | null;
+}
+
+export type HitKind = "term" | "decision" | "project" | "message";
+
+export interface Citation {
+  record_id: string;
+  kind: HitKind;
+  project_id: string;
+  project_name: string;
+  session_id: string | null;
+  title: string;
+  source_ref: string;
+  recorded_at: string;
+}
+
+export interface QaAnswer {
+  found: boolean;
+  answer: string;
+  citations: Citation[];
+  projects: string[];
+  unknown_project: string | null;
+}
+
+export interface Decision {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  title: string;
+  conclusion: string;
+  rationale: string | null;
+  tradeoffs: string | null;
+  source_ref: string | null;
+  created_at: string;
+}
+
+export interface GlossaryTerm {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  term: string;
+  meaning: string;
+  context: string | null;
+  source_ref: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewDecision {
+  project_id: string;
+  session_id: string | null;
+  title: string;
+  conclusion: string;
+  rationale: string | null;
+  tradeoffs: string | null;
+  source_ref: string | null;
+}
+
+export interface NewTerm {
+  project_id: string;
+  session_id: string | null;
+  term: string;
+  meaning: string;
+  context: string | null;
+  source_ref: string | null;
 }
 
 export interface ChatResponse {
@@ -50,43 +183,412 @@ export interface ChatResponse {
   user_message: Message;
   reply: Message;
   plan: Plan | null;
+  qa?: QaAnswer | null;
+  extracted_decisions?: Decision[];
+  extracted_terms?: GlossaryTerm[];
+  notices?: string[];
+}
+
+export interface RunStarted {
+  plan_id: string;
+  started: boolean;
+  message: string;
+}
+
+export interface ChangedFile {
+  path: string;
+  /** `added`, `modified`, `deleted`, ... */
+  change: string;
+}
+
+export interface WorkerRun {
+  id: string;
+  project_id: string;
+  plan_step_id: string | null;
+  agent: string;
+  prompt: string;
+  status: string;
+  exit_code: number | null;
+  output_summary: string | null;
+  started_at: string;
+  finished_at: string | null;
+  workdir?: string | null;
+  command?: string | null;
+  changed_files?: ChangedFile[];
+  duration_ms?: number | null;
+  routing_reason?: string | null;
+  attempt?: number;
+}
+
+export interface SearchHit {
+  kind: HitKind;
+  id: string;
+  project_id: string;
+  project_name: string;
+  session_id: string | null;
+  title: string;
+  body: string;
+  context: string | null;
+  tradeoffs: string | null;
+  source_ref: string;
+  score: number;
+  matched_keywords: string[];
+  recorded_at: string;
+}
+
+export interface OverseerContext {
+  project_id: string;
+  project_name: string;
+  plan_id: string;
+  plan_status: string;
+  original_request: string;
+  [key: string]: unknown;
+}
+
+// -- Daihon -----------------------------------------------------------------
+
+export type CheckState = "pending" | "passed" | "failed" | "skipped";
+
+export interface CheckItem {
+  id: string;
+  mode: "auto" | "manual" | "other";
+  state: CheckState;
+  description: string;
+  reason: string | null;
+}
+
+export interface ScenarioStep {
+  number: number;
+  title: string;
+  status: string;
+  failed_check: string | null;
+  checks: CheckItem[];
+}
+
+export interface DriftInfo {
+  scenario_id: string;
+  is_drifting: boolean;
+  consecutive_same_stop: number;
+  code_changes_without_progress: number;
+  stopped_step: number | null;
+  stopped_check: string | null;
+  reason: string | null;
+}
+
+export interface ScenarioState {
+  id: string;
+  title: string;
+  kind: "scenario" | "togaki";
+  parent: string | null;
+  blocked_by_parent: string | null;
+  priority: string;
+  status: string;
+  summary: string | null;
+  tags: string[];
+  path: string | null;
+  passed_steps: number;
+  total_steps: number;
+  stopped_step: number | null;
+  failed_check: string | null;
+  drift: DriftInfo | null;
+  last_checked_at: string | null;
+  last_checked_by: string | null;
+  steps: ScenarioStep[];
+}
+
+export interface DriftWarning {
+  scenario_id: string;
+  title: string;
+  priority: string;
+  stopped_step: number | null;
+  stopped_check: string | null;
+  failed_check_text: string | null;
+  consecutive_same_stop: number;
+  code_changes_without_progress: number;
+  reason: string | null;
+}
+
+export interface NextTask {
+  scenario_id: string | null;
+  scenario_title: string | null;
+  priority: string | null;
+  stopped_step: number | null;
+  stopped_step_title: string | null;
+  failed_check_id: string | null;
+  failed_check_text: string | null;
+  failed_reason: string | null;
+  drift_detected: boolean;
+  [key: string]: unknown;
+}
+
+export interface DaihonSnapshot {
+  project_root: string;
+  source: "cli" | "files";
+  scenarios: ScenarioState[];
+  next_task: NextTask | null;
+  latest_runs: unknown[];
+  drift_warnings: DriftWarning[];
+  cli_error: string | null;
+  captured_at: string;
+}
+
+export interface WatchOutcome {
+  success: boolean;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  new_runs: unknown[];
+}
+
+// -- Context graph ----------------------------------------------------------
+
+export type NodeKind = "project" | "decision" | "term" | "daihon_scenario";
+export type EdgeKind = "belongs_to" | "parent_of" | "references" | "informed_by" | "derived_from";
+
+export interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  label: string;
+  project_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  origin: "structural" | "explicit" | "inferred";
+}
+
+export interface ContextGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface GraphFilter {
+  kinds?: NodeKind[] | null;
+  project_ids?: string[] | null;
+  keyword?: string | null;
+  include_neighbors?: boolean;
+}
+
+// -- Settings ---------------------------------------------------------------
+
+export type ProviderKind = "cli" | "anthropic_api" | "openai_api" | "deterministic";
+export type KeySource = "settings" | "env" | "none";
+
+export interface BrainSettings {
+  provider: ProviderKind;
+  cli_kind: "claude" | "codex" | "agy" | "custom";
+  cli_binary: string;
+  cli_model: string;
+  cli_effort: string;
+  cli_permission_mode: string;
+  cli_extra_args: string[];
+  cli_timeout_secs: number;
+  anthropic_api_key: string | null;
+  anthropic_model: string;
+  anthropic_base_url: string;
+  openai_api_key: string | null;
+  openai_model: string;
+  openai_base_url: string;
+  api_effort: string;
+  api_timeout_secs: number;
+  fallback_to_deterministic: boolean;
+}
+
+export interface WorkerSettings {
+  claude_binary: string;
+  claude_model: string;
+  claude_effort: string;
+  codex_binary: string;
+  codex_model: string | null;
+  agy_binary: string;
+  agy_model: string | null;
+  enabled: WorkerKind[];
+  timeout_secs: number;
+}
+
+export interface KantokuSettings {
+  brain: BrainSettings;
+  workers: WorkerSettings;
+  daihon_binary: string;
+  daihon_watch_after_plan: boolean;
+  max_course_corrections: number;
+  verify_timeout_secs: number;
+  current_project_id: string | null;
 }
 
 export interface SettingsView {
-  settings: { current_project_id: string | null };
+  settings: KantokuSettings;
+  anthropic_key_source: KeySource;
+  openai_key_source: KeySource;
+}
+
+/** Deep-partial settings document accepted by `update_settings`. */
+export type SettingsPatch = {
+  [K in keyof KantokuSettings]?: KantokuSettings[K] extends object
+    ? Partial<KantokuSettings[K]>
+    : KantokuSettings[K];
+};
+
+// -- Real-time events ---------------------------------------------------------
+
+export interface CourseCorrection {
+  id: string;
+  plan_id: string;
+  step_id: string;
+  step_position: number;
+  attempt: number;
+  deviations: {
+    kind: "daihon_drift" | "off_track_changes" | "worker_failed" | "no_progress" | "overseer_judgement";
+    detail: string;
+    files: string[];
+    scenario_id: string | null;
+  }[];
+  instruction: string;
+  offending_files: string[];
+  previous_worker: WorkerKind;
+  created_at: string;
 }
 
 export type OrchestratorEvent =
   | { type: "message_added"; message: Message }
   | { type: "plan_updated"; plan: Plan }
-  | { type: string; [key: string]: unknown };
+  | {
+      type: "step_started";
+      plan_id: string;
+      step_id: string;
+      position: number;
+      title: string;
+      worker: WorkerKind;
+      routing_reason: string;
+      attempt: number;
+    }
+  | { type: "step_finished"; plan_id: string; step_id: string; position: number; summary: string }
+  | { type: "daihon_checked"; plan_id: string; headline: string; drift_warnings: number }
+  | { type: "course_correction_issued"; correction: CourseCorrection }
+  | { type: "verification_finished"; plan_id: string; results: VerificationResult[] }
+  | { type: "plan_completed"; plan_id: string; report: FinalReport }
+  | { type: "plan_failed"; plan_id: string; reason: string };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
+// ---------------------------------------------------------------------------
+// API surface: one method per IPC command (23) plus the event subscription.
+// ---------------------------------------------------------------------------
+
 export interface KantokuApi {
+  /** `tauri` inside the desktop app, `mock` for browser previews and tests. */
+  readonly mode: "tauri" | "mock";
+  // projects
   listProjects(): Promise<Project[]>;
-  createProject(name: string, rootPath: string | null): Promise<Project>;
+  createProject(name: string, rootPath: string | null, description?: string | null): Promise<Project>;
   selectProject(projectId: string): Promise<Project>;
-  getSettings(): Promise<SettingsView>;
+  // sessions & chat
   listSessions(projectId: string): Promise<Session[]>;
+  createSession(projectId: string, title?: string | null): Promise<Session>;
   getMessages(sessionId: string): Promise<Message[]>;
   sendMessage(projectId: string, sessionId: string | null, content: string): Promise<ChatResponse>;
+  // plans & autonomous execution
   getActivePlan(projectId: string): Promise<Plan | null>;
+  listPlans(projectId: string): Promise<Plan[]>;
   approvePlan(planId: string, autoRun: boolean): Promise<Plan>;
+  runPlanAutonomous(planId: string): Promise<RunStarted>;
+  getWorkerRuns(projectId: string, planId?: string | null): Promise<WorkerRun[]>;
+  getOverseerContext(planId: string): Promise<OverseerContext>;
+  // memory & Q&A
+  searchMemory(query: string, projectHint?: string | null, limit?: number): Promise<SearchHit[]>;
+  recordDecision(input: NewDecision): Promise<Decision>;
+  recordTerm(input: NewTerm): Promise<GlossaryTerm>;
+  listDecisions(projectId?: string | null): Promise<Decision[]>;
+  listTerms(projectId?: string | null): Promise<GlossaryTerm[]>;
+  // Daihon & context graph
+  getDaihonSnapshot(projectRoot: string): Promise<DaihonSnapshot>;
+  runDaihonWatch(projectRoot: string, scenario?: string | null): Promise<WatchOutcome>;
+  getContextGraph(filter?: GraphFilter | null): Promise<ContextGraph>;
+  // settings
+  getSettings(): Promise<SettingsView>;
+  updateSettings(patch: SettingsPatch): Promise<SettingsView>;
+  // events
   onOrchestratorEvent(handler: (event: OrchestratorEvent) => void): Promise<UnlistenFn>;
 }
 
 export const tauriApi: KantokuApi = {
+  mode: "tauri",
   listProjects: () => invoke("list_projects"),
-  createProject: (name, rootPath) => invoke("create_project", { name, rootPath, description: null }),
+  createProject: (name, rootPath, description = null) =>
+    invoke("create_project", { name, rootPath, description }),
   selectProject: (projectId) => invoke("select_project", { projectId }),
-  getSettings: () => invoke("get_settings"),
   listSessions: (projectId) => invoke("list_sessions", { projectId }),
+  createSession: (projectId, title = null) => invoke("create_session", { projectId, title }),
   getMessages: (sessionId) => invoke("get_messages", { sessionId }),
   sendMessage: (projectId, sessionId, content) =>
     invoke("send_message", { projectId, sessionId, content }),
   getActivePlan: (projectId) => invoke("get_active_plan", { projectId }),
+  listPlans: (projectId) => invoke("list_plans", { projectId }),
   approvePlan: (planId, autoRun) => invoke("approve_plan", { planId, autoRun }),
+  runPlanAutonomous: (planId) => invoke("run_plan_autonomous", { planId }),
+  getWorkerRuns: (projectId, planId = null) => invoke("get_worker_runs", { projectId, planId }),
+  getOverseerContext: (planId) => invoke("get_overseer_context", { planId }),
+  searchMemory: (query, projectHint = null, limit = 20) =>
+    invoke("search_memory", { query, projectHint, limit }),
+  recordDecision: (input) => invoke("record_decision", { input }),
+  recordTerm: (input) => invoke("record_term", { input }),
+  listDecisions: (projectId = null) => invoke("list_decisions", { projectId }),
+  listTerms: (projectId = null) => invoke("list_terms", { projectId }),
+  getDaihonSnapshot: (projectRoot) => invoke("get_daihon_snapshot", { projectRoot }),
+  runDaihonWatch: (projectRoot, scenario = null) => invoke("run_daihon_watch", { projectRoot, scenario }),
+  getContextGraph: (filter = null) => invoke("get_context_graph", { filter }),
+  getSettings: () => invoke("get_settings"),
+  updateSettings: (patch) => invoke("update_settings", { patch }),
   onOrchestratorEvent: (handler) =>
     listen<OrchestratorEvent>(ORCHESTRATOR_EVENT, (e) => handler(e.payload)),
 };
+
+/** True when running inside the Tauri webview (IPC bridge present). */
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers shared by views
+// ---------------------------------------------------------------------------
+
+export function planDetails(plan: Plan | null | undefined): PlanDetails {
+  if (!plan?.details_json) return {};
+  try {
+    return JSON.parse(plan.details_json) as PlanDetails;
+  } catch {
+    return {};
+  }
+}
+
+export function errorText(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  if (typeof e === "string") return e;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}
+
+/** Short label of the overseer brain, e.g. `CLI: claude opus (high)`. */
+export function brainLabel(view: SettingsView | null): string {
+  if (!view) return "Offline";
+  const b = view.settings.brain;
+  switch (b.provider) {
+    case "cli":
+      return `CLI: ${b.cli_binary} ${b.cli_model} (${b.cli_effort})`;
+    case "anthropic_api":
+      return `API: ${b.anthropic_model}`;
+    case "openai_api":
+      return `API: ${b.openai_model}`;
+    case "deterministic":
+      return "Offline: 決定論モード";
+    default:
+      return String(b.provider);
+  }
+}

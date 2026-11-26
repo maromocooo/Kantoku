@@ -1,76 +1,202 @@
-import { useState } from "react";
-import { MessageSquare, Network, Database } from "lucide-react";
-import ChatView from "./ChatView";
-import { tauriApi, type KantokuApi } from "./api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Sparkles } from "lucide-react";
+import { brainLabel, errorText, isTauri, tauriApi, type KantokuApi, type Project, type Session, type SettingsView } from "./api";
+import { createMockApi } from "./mockApi";
+import Sidebar, { NAV_ITEMS, type ViewId } from "./components/Sidebar";
+import ProjectForm from "./components/ProjectForm";
+import ChatView from "./views/ChatView";
+import GraphView from "./views/GraphView";
+import MemoryView from "./views/MemoryView";
+import DaihonView from "./views/DaihonView";
+import SettingsScreen from "./views/SettingsView";
 
-export type ViewId = "chat" | "graph" | "memory";
+export type { ViewId };
 
-interface NavItem {
-  id: ViewId;
-  label: string;
-  icon: typeof MessageSquare;
-  description: string;
+/** Tauri IPC inside the desktop app, an in-memory mock in a plain browser. */
+export function defaultApi(): KantokuApi {
+  return isTauri() ? tauriApi : createMockApi();
 }
 
-const NAV_ITEMS: NavItem[] = [
-  {
-    id: "chat",
-    label: "俯瞰エージェント",
-    icon: MessageSquare,
-    description: "唯一の対話窓口。要望を伝えるとプランニングから自律開発まで進めます。",
-  },
-  {
-    id: "graph",
-    label: "コンテキストグラフ",
-    icon: Network,
-    description: "プロジェクト・設計判断・用語・Daihon シナリオの繋がりを探索します。",
-  },
-  {
-    id: "memory",
-    label: "記憶",
-    icon: Database,
-    description: "プロジェクト横断の設計判断と用語を出典付きで参照します。",
-  },
-];
+/** `#graph`, `#memory`, ... open a view directly (handy for previews). */
+function initialView(): ViewId {
+  const hash = typeof window !== "undefined" ? window.location.hash.replace(/^#/, "") : "";
+  return NAV_ITEMS.some((i) => i.id === hash) ? (hash as ViewId) : "chat";
+}
 
-/**
- * App shell. The chat view talks to the overseer through the IPC commands;
- * the graph and memory views are built in the next milestone.
- */
-export default function App({ api = tauriApi }: { api?: KantokuApi }) {
-  const [view, setView] = useState<ViewId>("chat");
-  const active = NAV_ITEMS.find((item) => item.id === view) ?? NAV_ITEMS[0];
+export default function App({ api: apiProp }: { api?: KantokuApi }) {
+  const api = useMemo(() => apiProp ?? defaultApi(), [apiProp]);
+  const [view, setView] = useState<ViewId>(initialView);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onHash = () => setView(initialView());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const project = projects.find((p) => p.id === projectId) ?? null;
+  const active = NAV_ITEMS.find((i) => i.id === view) ?? NAV_ITEMS[0];
+
+  const loadSessions = useCallback(
+    async (pid: string, preferSession?: string | null) => {
+      const list = await api.listSessions(pid);
+      setSessions(list);
+      if (preferSession !== undefined) {
+        setSessionId(preferSession);
+      } else {
+        const open = [...list].reverse().find((s) => !s.ended_at) ?? list[list.length - 1] ?? null;
+        setSessionId(open?.id ?? null);
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [list, s] = await Promise.all([api.listProjects(), api.getSettings().catch(() => null)]);
+        if (cancelled) return;
+        setProjects(list);
+        setSettings(s);
+        const current = list.find((p) => p.id === s?.settings.current_project_id) ?? list[0] ?? null;
+        if (current) {
+          setProjectId(current.id);
+          await loadSessions(current.id);
+        }
+      } catch (e) {
+        if (!cancelled) setError(errorText(e));
+      } finally {
+        if (!cancelled) setLoaded(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api, loadSessions]);
+
+  async function selectProject(id: string) {
+    try {
+      await api.selectProject(id);
+      setProjectId(id);
+      await loadSessions(id);
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  async function createProject(name: string, rootPath: string | null) {
+    const p = await api.createProject(name, rootPath);
+    setProjects(await api.listProjects());
+    await api.selectProject(p.id);
+    setProjectId(p.id);
+    await loadSessions(p.id);
+  }
+
+  async function newSession() {
+    if (!projectId) return;
+    try {
+      const s = await api.createSession(projectId, null);
+      await loadSessions(projectId, s.id);
+      setView("chat");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  const onSessionUsed = useCallback(
+    (id: string) => {
+      setSessionId(id);
+      if (projectId) void loadSessions(projectId, id);
+    },
+    [projectId, loadSessions],
+  );
+
+  const connection: "online" | "offline" | "mock" = api.mode === "mock" ? "mock" : settings ? "online" : "offline";
+  const badge = brainLabel(settings);
 
   return (
     <div className="app-shell">
-      <aside className="sidebar" aria-label="ナビゲーション">
-        <h1 className="brand">Kantoku</h1>
-        <nav>
-          <ul>
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    className={item.id === view ? "nav-item active" : "nav-item"}
-                    aria-pressed={item.id === view}
-                    onClick={() => setView(item.id)}
-                  >
-                    <Icon size={16} aria-hidden="true" />
-                    <span>{item.label}</span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </nav>
-      </aside>
-      <main className="main" aria-labelledby="view-title">
-        <h2 id="view-title">{active.label}</h2>
-        <p className="view-description">{active.description}</p>
-        {view === "chat" && <ChatView api={api} />}
+      <Sidebar
+        view={view}
+        onView={setView}
+        brain={badge}
+        connection={connection}
+        projects={projects}
+        currentProjectId={projectId}
+        onSelectProject={selectProject}
+        onCreateProject={createProject}
+        sessions={sessions}
+        currentSessionId={sessionId}
+        onSelectSession={(id) => {
+          setSessionId(id);
+          setView("chat");
+        }}
+        onNewSession={newSession}
+      />
+      <main className={`main view-${view}`} aria-labelledby="view-title">
+        <header className="main-head" data-tauri-drag-region>
+          <div>
+            <h2 id="view-title">{active.label}</h2>
+            <p className="view-description">{active.description}</p>
+          </div>
+          {project && (
+            <span className="project-pill" title={project.root_path ?? undefined}>
+              {project.name}
+            </span>
+          )}
+        </header>
+        {api.mode === "mock" && (
+          <p className="preview-banner" role="note">
+            ブラウザプレビュー中です（Tauri 外のためデモデータで動作しています）。
+          </p>
+        )}
+        {error && (
+          <p className="banner error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="main-body">
+          {view === "settings" ? (
+            <SettingsScreen api={api} onSaved={setSettings} />
+          ) : view === "graph" ? (
+            <GraphView api={api} projects={projects} currentProjectId={projectId} />
+          ) : view === "memory" ? (
+            <MemoryView api={api} projects={projects} currentProjectId={projectId} />
+          ) : loaded && !project ? (
+            <Onboarding onCreate={createProject} />
+          ) : view === "daihon" ? (
+            project && <DaihonView api={api} project={project} />
+          ) : (
+            project && (
+              <ChatView key={project.id} api={api} project={project} projects={projects} sessionId={sessionId} onSessionUsed={onSessionUsed} />
+            )
+          )}
+        </div>
       </main>
     </div>
+  );
+}
+
+function Onboarding({ onCreate }: { onCreate: (name: string, root: string | null) => Promise<void> }) {
+  return (
+    <section className="onboarding" aria-label="はじめに">
+      <div className="onboarding-card">
+        <Sparkles size={22} aria-hidden="true" />
+        <h3>Kantoku へようこそ</h3>
+        <p>
+          まず作業するプロジェクトを登録してください。ローカルのリポジトリを指定すると、俯瞰エージェントが Daihon
+          シナリオを読み取り、作業エージェント（claude / codex / agy）を振り分けて開発を進めます。
+        </p>
+        <ProjectForm onCreate={onCreate} />
+      </div>
+    </section>
   );
 }

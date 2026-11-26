@@ -1,0 +1,78 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const invoke = vi.fn(async () => null);
+const listen = vi.fn(async () => () => {});
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...(a as [])) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: (...a: unknown[]) => listen(...(a as [])) }));
+
+const { tauriApi, ORCHESTRATOR_EVENT } = await import("./api");
+
+/** Commands registered in `tauri::generate_handler![...]` (src-tauri/src/lib.rs). */
+function registeredCommands(): string[] {
+  const lib = readFileSync(resolve(__dirname, "../src-tauri/src/lib.rs"), "utf8");
+  return [...lib.matchAll(/commands::(\w+),/g)].map((m) => m[1]);
+}
+
+describe("Tauri IPC contract", () => {
+  beforeEach(() => invoke.mockClear());
+
+  it("wraps every one of the 23 registered IPC commands with the right argument names", async () => {
+    const calls: [string, Record<string, unknown> | undefined][] = [];
+    invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push([cmd, args]);
+      return null;
+    }) as never);
+
+    await tauriApi.listProjects();
+    await tauriApi.createProject("p", "/r");
+    await tauriApi.selectProject("pid");
+    await tauriApi.listSessions("pid");
+    await tauriApi.createSession("pid", "t");
+    await tauriApi.getMessages("sid");
+    await tauriApi.sendMessage("pid", null, "hi");
+    await tauriApi.getActivePlan("pid");
+    await tauriApi.listPlans("pid");
+    await tauriApi.approvePlan("plan", false);
+    await tauriApi.runPlanAutonomous("plan");
+    await tauriApi.getWorkerRuns("pid");
+    await tauriApi.getOverseerContext("plan");
+    await tauriApi.searchMemory("q", "pid", 5);
+    await tauriApi.recordDecision({ project_id: "p", session_id: null, title: "t", conclusion: "c", rationale: null, tradeoffs: null, source_ref: null });
+    await tauriApi.recordTerm({ project_id: "p", session_id: null, term: "t", meaning: "m", context: null, source_ref: null });
+    await tauriApi.listDecisions(null);
+    await tauriApi.listTerms("pid");
+    await tauriApi.getDaihonSnapshot("/r");
+    await tauriApi.runDaihonWatch("/r", "s");
+    await tauriApi.getContextGraph({ keyword: "x" });
+    await tauriApi.getSettings();
+    await tauriApi.updateSettings({ daihon_binary: "d" });
+
+    const used = calls.map(([c]) => c);
+    const registered = registeredCommands();
+    expect(registered).toHaveLength(23);
+    expect(new Set(used)).toEqual(new Set(registered));
+
+    const args = Object.fromEntries(calls);
+    expect(args.create_project).toEqual({ name: "p", rootPath: "/r", description: null });
+    expect(args.send_message).toEqual({ projectId: "pid", sessionId: null, content: "hi" });
+    expect(args.approve_plan).toEqual({ planId: "plan", autoRun: false });
+    expect(args.run_plan_autonomous).toEqual({ planId: "plan" });
+    expect(args.get_worker_runs).toEqual({ projectId: "pid", planId: null });
+    expect(args.search_memory).toEqual({ query: "q", projectHint: "pid", limit: 5 });
+    expect(args.record_term).toHaveProperty("input.term", "t");
+    expect(args.run_daihon_watch).toEqual({ projectRoot: "/r", scenario: "s" });
+    expect(args.get_context_graph).toEqual({ filter: { keyword: "x" } });
+    expect(args.update_settings).toEqual({ patch: { daihon_binary: "d" } });
+    expect(args.list_plans).toEqual({ projectId: "pid" });
+  });
+
+  it("subscribes to the orchestrator event channel", async () => {
+    const handler = vi.fn();
+    await tauriApi.onOrchestratorEvent(handler);
+    expect(listen).toHaveBeenCalledWith(ORCHESTRATOR_EVENT, expect.any(Function));
+    const cb = (listen.mock.calls[0] as unknown as [string, (e: { payload: unknown }) => void])[1];
+    cb({ payload: { type: "plan_failed", plan_id: "x", reason: "r" } });
+    expect(handler).toHaveBeenCalledWith({ type: "plan_failed", plan_id: "x", reason: "r" });
+  });
+});

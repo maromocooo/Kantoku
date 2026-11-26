@@ -62,6 +62,25 @@ fn s1_c1_chat_round_trip_through_ipc_state() {
     assert_eq!(resp2.session_id, resp.session_id);
 }
 
+/// The `list_plans` IPC command returns the project's plan history (the
+/// Daihon & workers screen and the chat's final report card read it).
+#[test]
+fn list_plans_returns_plan_history_through_ipc_state() {
+    let e = E2e::new();
+    let state = AppState::new(MemoryStore::open(&e.db).unwrap(), &e.state_dir)
+        .with_overrides(Some(Arc::new(DeterministicBrain::new())), Some(e.cli_workers()));
+    let project = state
+        .create_project("greet", Some(&e.root.to_string_lossy()), None)
+        .unwrap();
+    assert!(state.list_plans(&project.id).unwrap().is_empty());
+    let resp = state.send_message(&project.id, None, REQUEST, Arc::new(NullSink)).unwrap();
+    let plan = resp.plan.expect("a dev request yields a plan");
+    let plans = state.list_plans(&project.id).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].id, plan.id);
+    assert_eq!(plans[0].status, "planning");
+}
+
 /// s1-c1 (launch verification): the built `kantoku` app binary starts in
 /// headless mode and completes a send / receive with the overseer.
 #[test]

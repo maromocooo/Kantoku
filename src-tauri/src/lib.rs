@@ -58,6 +58,7 @@ pub fn run() {
             commands::send_message,
             // plans & autonomous execution
             commands::get_active_plan,
+            commands::list_plans,
             commands::approve_plan,
             commands::run_plan_autonomous,
             commands::get_worker_runs,

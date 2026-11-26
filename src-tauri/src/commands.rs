@@ -198,6 +198,10 @@ impl AppState {
         self.orchestrator(Arc::new(NullSink))?.active_plan(project_id).map_err(err)
     }
 
+    pub fn list_plans(&self, project_id: &str) -> Result<Vec<Plan>, String> {
+        self.with_store(|s| s.list_plans(project_id).map_err(err))
+    }
+
     pub fn get_overseer_context(&self, plan_id: &str) -> Result<OverseerContext, String> {
         self.orchestrator(Arc::new(NullSink))?.overseer_context(plan_id).map_err(err)
     }
@@ -296,6 +300,12 @@ pub async fn send_message(
 #[tauri::command]
 pub fn get_active_plan(state: State<'_, AppState>, project_id: String) -> Result<Option<Plan>, String> {
     state.get_active_plan(&project_id)
+}
+
+/// Every plan of a project, oldest first (plan history, final reports).
+#[tauri::command]
+pub fn list_plans(state: State<'_, AppState>, project_id: String) -> Result<Vec<Plan>, String> {
+    state.list_plans(&project_id)
 }
 
 #[tauri::command]
