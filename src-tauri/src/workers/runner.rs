@@ -1,0 +1,465 @@
+//! Worker runners: real CLI processes and an in-process mock.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use super::workspace;
+use super::WorkerKind;
+use crate::memory::ChangedFile;
+use crate::process::{self, CommandSpec};
+use crate::settings::WorkerSettings;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerTask {
+    pub worker: WorkerKind,
+    pub prompt: String,
+    pub workdir: PathBuf,
+    pub timeout: Duration,
+}
+
+/// Structured lines a worker may print so the overseer can pick up results
+/// without anyone copy-pasting them:
+/// `KANTOKU_SUMMARY: ...`, `KANTOKU_VERIFY: <command>`, `KANTOKU_USAGE: <command>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerMarkers {
+    pub summary: Option<String>,
+    pub verify_commands: Vec<String>,
+    pub usage_commands: Vec<String>,
+}
+
+pub fn parse_markers(stdout: &str) -> WorkerMarkers {
+    let mut m = WorkerMarkers::default();
+    for line in stdout.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', ' ', '`']);
+        let take = |prefix: &str| {
+            line.strip_prefix(prefix)
+                .map(|rest| rest.trim().trim_matches('`').trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(s) = take("KANTOKU_SUMMARY:") {
+            m.summary = Some(match m.summary.take() {
+                Some(prev) => format!("{prev} {s}"),
+                None => s,
+            });
+        } else if let Some(c) = take("KANTOKU_VERIFY:") {
+            if !m.verify_commands.contains(&c) {
+                m.verify_commands.push(c);
+            }
+        } else if let Some(c) = take("KANTOKU_USAGE:") {
+            if !m.usage_commands.contains(&c) {
+                m.usage_commands.push(c);
+            }
+        }
+    }
+    m
+}
+
+/// Raw outcome of executing a worker (before workspace diffing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecOutcome {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    /// The CLI could not be launched at all (e.g. not installed).
+    pub spawn_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRunResult {
+    pub worker: WorkerKind,
+    pub command: String,
+    pub workdir: String,
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub timed_out: bool,
+    pub spawn_error: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub changed_files: Vec<ChangedFile>,
+    pub duration_ms: u64,
+    pub started_at: String,
+    pub finished_at: String,
+    pub markers: WorkerMarkers,
+}
+
+pub trait WorkerRunner: Send + Sync {
+    fn kind(&self) -> WorkerKind;
+    /// Execute the task in `task.workdir` (no diffing; see [`run_worker`]).
+    fn execute(&self, task: &WorkerTask) -> ExecOutcome;
+}
+
+/// Run a worker and collect the structured result, including the files this
+/// run changed in the working directory.
+pub fn run_worker(runner: &dyn WorkerRunner, task: &WorkerTask) -> WorkerRunResult {
+    let started_at = Utc::now().to_rfc3339();
+    let before = workspace::capture(&task.workdir);
+    let out = runner.execute(task);
+    let after = workspace::capture(&task.workdir);
+    let changed_files = workspace::diff(&before, &after, &task.workdir);
+    let markers = parse_markers(&out.stdout);
+    WorkerRunResult {
+        worker: runner.kind(),
+        command: out.command,
+        workdir: task.workdir.to_string_lossy().into_owned(),
+        success: out.spawn_error.is_none() && !out.timed_out && out.exit_code == Some(0),
+        exit_code: out.exit_code,
+        timed_out: out.timed_out,
+        spawn_error: out.spawn_error,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        changed_files,
+        duration_ms: out.duration_ms,
+        started_at,
+        finished_at: Utc::now().to_rfc3339(),
+        markers,
+    }
+}
+
+fn execute_spec(spec: &CommandSpec, timeout: Duration) -> ExecOutcome {
+    let command = spec.display();
+    match process::run(spec, timeout) {
+        Ok(o) => ExecOutcome {
+            command,
+            exit_code: o.exit_code,
+            stdout: o.stdout,
+            stderr: o.stderr,
+            timed_out: o.timed_out,
+            duration_ms: o.duration_ms,
+            spawn_error: None,
+        },
+        Err(e) => ExecOutcome {
+            command,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: e.to_string(),
+            timed_out: false,
+            duration_ms: 0,
+            spawn_error: Some(e.to_string()),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real CLI runners
+// ---------------------------------------------------------------------------
+
+/// `claude -p --permission-mode acceptEdits --model <m> --effort <e> <prompt>`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeWorkerRunner {
+    pub binary: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl ClaudeWorkerRunner {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn command(&self, task: &WorkerTask) -> CommandSpec {
+        let mut spec = CommandSpec::new(&self.binary)
+            .args(["-p", "--permission-mode", "acceptEdits"])
+            .cwd(&task.workdir);
+        if let Some(m) = &self.model {
+            spec = spec.args(["--model", m]);
+        }
+        if let Some(e) = &self.effort {
+            spec = spec.args(["--effort", e]);
+        }
+        spec.args(self.extra_args.clone()).arg(&task.prompt)
+    }
+}
+
+impl WorkerRunner for ClaudeWorkerRunner {
+    fn kind(&self) -> WorkerKind {
+        WorkerKind::Claude
+    }
+    fn execute(&self, task: &WorkerTask) -> ExecOutcome {
+        execute_spec(&self.command(task), task.timeout)
+    }
+}
+
+/// `codex exec -C <dir> -s workspace-write --skip-git-repo-check [-m <m>] <prompt>`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexWorkerRunner {
+    pub binary: String,
+    pub model: Option<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl CodexWorkerRunner {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            model: None,
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn command(&self, task: &WorkerTask) -> CommandSpec {
+        let mut spec = CommandSpec::new(&self.binary)
+            .arg("exec")
+            .arg("-C")
+            .arg(task.workdir.to_string_lossy())
+            .args(["-s", "workspace-write", "--skip-git-repo-check"])
+            .cwd(&task.workdir);
+        if let Some(m) = &self.model {
+            spec = spec.args(["-m", m]);
+        }
+        spec.args(self.extra_args.clone()).arg(&task.prompt)
+    }
+}
+
+impl WorkerRunner for CodexWorkerRunner {
+    fn kind(&self) -> WorkerKind {
+        WorkerKind::Codex
+    }
+    fn execute(&self, task: &WorkerTask) -> ExecOutcome {
+        execute_spec(&self.command(task), task.timeout)
+    }
+}
+
+/// `agy --disable-slash-commands --mode accept-edits [--model <m>] --print=<prompt>`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyWorkerRunner {
+    pub binary: String,
+    pub model: Option<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl AgyWorkerRunner {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            model: None,
+            extra_args: Vec::new(),
+        }
+    }
+
+    pub fn command(&self, task: &WorkerTask) -> CommandSpec {
+        let mut spec = CommandSpec::new(&self.binary)
+            .args(["--disable-slash-commands", "--mode", "accept-edits"])
+            .cwd(&task.workdir);
+        if let Some(m) = &self.model {
+            spec = spec.args(["--model", m]);
+        }
+        spec.args(self.extra_args.clone())
+            .arg(format!("--print={}", task.prompt))
+    }
+}
+
+impl WorkerRunner for AgyWorkerRunner {
+    fn kind(&self) -> WorkerKind {
+        WorkerKind::Agy
+    }
+    fn execute(&self, task: &WorkerTask) -> ExecOutcome {
+        execute_spec(&self.command(task), task.timeout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker set
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct WorkerSet {
+    runners: BTreeMap<WorkerKind, Arc<dyn WorkerRunner>>,
+}
+
+impl WorkerSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Real CLI runners configured from settings.
+    pub fn from_settings(s: &WorkerSettings) -> Self {
+        let mut claude = ClaudeWorkerRunner::new(&s.claude_binary);
+        claude.model = Some(s.claude_model.clone()).filter(|m| !m.is_empty());
+        claude.effort = Some(s.claude_effort.clone()).filter(|e| !e.is_empty());
+        let mut codex = CodexWorkerRunner::new(&s.codex_binary);
+        codex.model = s.codex_model.clone();
+        let mut agy = AgyWorkerRunner::new(&s.agy_binary);
+        agy.model = s.agy_model.clone();
+        Self::new().with(claude).with(codex).with(agy)
+    }
+
+    pub fn with(mut self, runner: impl WorkerRunner + 'static) -> Self {
+        self.runners.insert(runner.kind(), Arc::new(runner));
+        self
+    }
+
+    pub fn with_arc(mut self, runner: Arc<dyn WorkerRunner>) -> Self {
+        self.runners.insert(runner.kind(), runner);
+        self
+    }
+
+    pub fn get(&self, kind: WorkerKind) -> Option<Arc<dyn WorkerRunner>> {
+        self.runners.get(&kind).cloned()
+    }
+
+    pub fn kinds(&self) -> Vec<WorkerKind> {
+        self.runners.keys().copied().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-process mock (tests / demos)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MockResponse {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    /// `(relative path, content)` written into the workdir.
+    pub writes: Vec<(String, String)>,
+    /// Relative paths removed from the workdir.
+    pub deletes: Vec<String>,
+}
+
+type MockHandler = dyn Fn(&WorkerTask, usize) -> MockResponse + Send + Sync;
+
+/// A worker that runs a closure instead of a process. The closure receives
+/// the task and the 0-based call index for this worker.
+pub struct MockWorkerRunner {
+    kind: WorkerKind,
+    handler: Box<MockHandler>,
+    calls: Mutex<Vec<WorkerTask>>,
+}
+
+impl MockWorkerRunner {
+    pub fn new(
+        kind: WorkerKind,
+        handler: impl Fn(&WorkerTask, usize) -> MockResponse + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind,
+            handler: Box::new(handler),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn calls(&self) -> Vec<WorkerTask> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+}
+
+fn apply_write(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, content);
+}
+
+impl WorkerRunner for MockWorkerRunner {
+    fn kind(&self) -> WorkerKind {
+        self.kind
+    }
+
+    fn execute(&self, task: &WorkerTask) -> ExecOutcome {
+        let index = {
+            let mut calls = self.calls.lock().expect("mock calls lock");
+            calls.push(task.clone());
+            calls.len() - 1
+        };
+        let resp = (self.handler)(task, index);
+        for (rel, content) in &resp.writes {
+            apply_write(&task.workdir, rel, content);
+        }
+        for rel in &resp.deletes {
+            let _ = std::fs::remove_file(task.workdir.join(rel));
+        }
+        ExecOutcome {
+            command: format!("mock-{}", self.kind),
+            exit_code: Some(resp.exit_code),
+            stdout: resp.stdout,
+            stderr: resp.stderr,
+            timed_out: false,
+            duration_ms: 1,
+            spawn_error: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(dir: &Path) -> WorkerTask {
+        WorkerTask {
+            worker: WorkerKind::Claude,
+            prompt: "do it".into(),
+            workdir: dir.to_path_buf(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn markers_are_parsed() {
+        let m = parse_markers(
+            "work...\nKANTOKU_SUMMARY: added greet.sh\n- KANTOKU_VERIFY: `sh tests/t.sh`\nKANTOKU_USAGE: ./greet.sh Bob\nKANTOKU_VERIFY: sh tests/t.sh\n",
+        );
+        assert_eq!(m.summary.as_deref(), Some("added greet.sh"));
+        assert_eq!(m.verify_commands, vec!["sh tests/t.sh"]);
+        assert_eq!(m.usage_commands, vec!["./greet.sh Bob"]);
+    }
+
+    #[test]
+    fn cli_commands_match_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = task(dir.path());
+        let c = ClaudeWorkerRunner::new("claude").command(&t);
+        assert_eq!(
+            c.args,
+            ["-p", "--permission-mode", "acceptEdits", "--model", "opus", "--effort", "high", "do it"]
+        );
+        let c = CodexWorkerRunner::new("codex").command(&t);
+        assert_eq!(c.args[..2], ["exec", "-C"]);
+        assert!(c.args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        assert_eq!(c.args.last().unwrap(), "do it");
+        let c = AgyWorkerRunner::new("agy").command(&t);
+        assert_eq!(
+            c.args,
+            ["--disable-slash-commands", "--mode", "accept-edits", "--print=do it"]
+        );
+        assert_eq!(c.cwd.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn missing_cli_is_reported_not_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = run_worker(&ClaudeWorkerRunner::new("/nonexistent/claude"), &task(dir.path()));
+        assert!(!r.success);
+        assert!(r.spawn_error.is_some());
+    }
+
+    #[test]
+    fn mock_runner_writes_files_and_records_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockWorkerRunner::new(WorkerKind::Codex, |_, i| MockResponse {
+            stdout: format!("call {i}\nKANTOKU_SUMMARY: ok"),
+            writes: vec![("a/b.txt".into(), "x".into())],
+            ..Default::default()
+        });
+        let r = run_worker(&mock, &task(dir.path()));
+        assert!(r.success);
+        assert_eq!(r.changed_files.len(), 1);
+        assert_eq!(r.markers.summary.as_deref(), Some("ok"));
+        assert_eq!(mock.calls().len(), 1);
+    }
+}

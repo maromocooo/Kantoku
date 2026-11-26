@@ -21,7 +21,7 @@ stagnant_runs_threshold = 3
 code_changes_threshold = 2
 
 [environment]
-notes = "Tauri v2 (Rust backend in src-tauri + React/TypeScript frontend). CLI tests can run via cargo test in src-tauri and npm test/build in root."
+notes = "Tauri v2 (Rust backend in src-tauri + React/TypeScript frontend). サンドボックス環境内では macOS GUI (.app) の直接起動が LaunchServices 制約で SIGABRT するため、[auto] の起動・チャット送受信確認は `cargo test` / `npm test` / `npm run build` およびヘッドレスモード `src-tauri/target/debug/kantoku --headless-chat`（または `cargo run --manifest-path src-tauri/Cargo.toml -- --headless-chat`）で行い、実機 GUI 画面起動と見た目は [manual] チェックに委ねること。"
 hosts = []
 setup_commands = []
 

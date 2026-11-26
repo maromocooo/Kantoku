@@ -1,6 +1,8 @@
 //! Shared helpers for integration tests.
 #![allow(dead_code)]
 
+pub mod e2e;
+
 use std::path::{Path, PathBuf};
 
 use kantoku_lib::memory::{MemoryStore, NewDecision, NewTerm, Project, Session};

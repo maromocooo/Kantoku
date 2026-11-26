@@ -1,0 +1,429 @@
+//! Prompt construction and structured-response parsing shared by every
+//! LLM-backed brain. Transports implement [`TextCompleter`].
+
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+
+use super::types::*;
+use super::{BrainError, BrainResult, OverseerBrain};
+use crate::workers::{TaskKind, WorkerKind};
+
+/// One-shot text completion: `system` instructions + `user` content → text.
+pub trait TextCompleter: Send + Sync {
+    fn label(&self) -> String;
+    fn complete(&self, system: &str, user: &str) -> BrainResult<String>;
+}
+
+pub struct LlmBrain<C: TextCompleter> {
+    completer: C,
+}
+
+impl<C: TextCompleter> LlmBrain<C> {
+    pub fn new(completer: C) -> Self {
+        Self { completer }
+    }
+
+    pub fn completer(&self) -> &C {
+        &self.completer
+    }
+
+    fn structured<T: DeserializeOwned>(&self, task: &str, schema: &str, user: &str) -> BrainResult<T> {
+        let system = format!("{SYSTEM_PREAMBLE}\n\n## タスク\n{task}\n\n## 出力形式（この JSON オブジェクトだけを出力）\n{schema}");
+        let text = self.completer.complete(&system, user)?;
+        let json = extract_json_object(&text)
+            .ok_or_else(|| BrainError::BadResponse(format!("JSON が見つかりません: {}", preview(&text))))?;
+        serde_json::from_str(json)
+            .map_err(|e| BrainError::BadResponse(format!("JSON を解釈できません ({e}): {}", preview(json))))
+    }
+}
+
+const SYSTEM_PREAMBLE: &str = "あなたは開発支援デスクトップアプリ Kantoku の「俯瞰エージェント」です。\
+ユーザーとの唯一の対話窓口として、高レベルの文脈（要望・承認済みプラン・成果要約・記憶・Daihon の状態）だけを持ち、\
+実装の細部は作業エージェント（claude / codex / agy）に任せます。\
+リポジトリを読んだりコマンドを実行したりせず、与えられた情報だけで判断してください。\
+記憶の出典（どのプロジェクト・どの記録か）を混同しないこと。与えられていない事実を作らないこと。日本語で書くこと。";
+
+fn preview(s: &str) -> String {
+    let p: String = s.chars().take(300).collect();
+    if s.chars().count() > 300 {
+        format!("{p}…")
+    } else {
+        p
+    }
+}
+
+/// Find the first balanced top-level JSON object in `text` (handles code
+/// fences and prose around it; braces inside strings are ignored).
+pub fn extract_json_object(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if start.is_none() {
+            if b == b'{' {
+                start = Some(i);
+                depth = 1;
+            }
+            continue;
+        }
+        if in_str {
+            match (escaped, b) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let s = start.unwrap();
+                    let candidate = &text[s..=i];
+                    if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                        return Some(candidate);
+                    }
+                    // Not valid JSON (e.g. `{...}` in prose): keep scanning.
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn memories_section(memories: &[MemorySnippet]) -> String {
+    if memories.is_empty() {
+        return "（関連する記憶なし）".into();
+    }
+    memories.iter().map(MemorySnippet::prompt_line).collect::<Vec<_>>().join("\n")
+}
+
+fn daihon_section(d: &Option<DaihonBrief>) -> String {
+    match d {
+        None => "（Daihon 情報なし）".into(),
+        Some(d) => {
+            let mut s = format!("最優先の未達シナリオ: {}", d.headline());
+            for w in &d.drift_warnings {
+                s.push_str(&format!("\n{w}"));
+            }
+            s
+        }
+    }
+}
+
+fn conversation_section(c: &[(String, String)]) -> String {
+    if c.is_empty() {
+        return "（なし）".into();
+    }
+    c.iter()
+        .map(|(r, t)| format!("{r}: {}", preview(t)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// --- lenient wire formats --------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StepWire {
+    title: String,
+    kind: String,
+    instructions: String,
+    expected_paths: Vec<String>,
+    recommended_worker: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlanWire {
+    goal: String,
+    summary: String,
+    approach: String,
+    steps: Vec<StepWire>,
+    verification_commands: Vec<String>,
+    usage_commands: Vec<String>,
+    deliverable: Option<String>,
+    memory_references: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReviewWire {
+    verdict: String,
+    step_summary: String,
+    correction_instruction: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct QaWire {
+    answer: String,
+    cited_record_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReportWire {
+    overview: String,
+    usage_steps: Vec<String>,
+}
+
+const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約", "approach": "実装方針（参照した記憶があれば出典付きで言及）",
+ "steps": [{"title": "...", "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
+            "instructions": "作業エージェントへの具体的な指示", "expected_paths": ["変更してよいパスの glob"],
+            "recommended_worker": "claude|codex|agy"}],
+ "verification_commands": ["完成後に実行する検証コマンド"], "usage_commands": ["成果物の起動・利用コマンド"],
+ "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
+
+impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
+    fn name(&self) -> String {
+        self.completer.label()
+    }
+
+    fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft> {
+        let user = format!(
+            "## プロジェクト\n{} (root: {})\n\n## ユーザーの要望（原文）\n{}\n\n## 直近の会話\n{}\n\n## 関連する記憶（出典付き）\n{}\n\n## Daihon の状態\n{}",
+            req.project_name,
+            req.project_root.as_deref().unwrap_or("未設定"),
+            req.request,
+            conversation_section(&req.conversation),
+            memories_section(&req.memories),
+            daihon_section(&req.daihon),
+        );
+        let w: PlanWire = self.structured(
+            "要望をすぐ実装せず、実装方針と 2〜6 個のステップから成るプランを作成してください。\
+             各ステップには推奨作業エージェント（設計・複雑な実装→claude、テスト・検証・修正→codex、定型・ドキュメント・調査→agy）を付けます。\
+             過去の決定や他プロジェクトの判断を使う場合は、どのプロジェクトのどの記録かを明記してください。\
+             Daihon に未達シナリオがあれば、その停止ステップの開通を本筋にしてください。",
+            PLAN_SCHEMA,
+            &user,
+        )?;
+        let steps: Vec<StepDraft> = w
+            .steps
+            .into_iter()
+            .filter(|s| !s.title.trim().is_empty())
+            .map(|s| StepDraft {
+                kind: TaskKind::parse(&s.kind),
+                instructions: if s.instructions.trim().is_empty() {
+                    s.title.clone()
+                } else {
+                    s.instructions
+                },
+                title: s.title,
+                expected_paths: s.expected_paths,
+                recommended_worker: WorkerKind::parse(&s.recommended_worker),
+            })
+            .collect();
+        if steps.is_empty() {
+            return Err(BrainError::BadResponse("プランにステップがありません".into()));
+        }
+        Ok(PlanDraft {
+            goal: if w.goal.trim().is_empty() {
+                super::deterministic::goal_from_request(&req.request)
+            } else {
+                w.goal
+            },
+            summary: w.summary,
+            approach: w.approach,
+            steps,
+            verification_commands: w.verification_commands,
+            usage_commands: w.usage_commands,
+            deliverable: w.deliverable,
+            memory_references: w.memory_references,
+        })
+    }
+
+    fn review_and_decide_next(&self, req: &ReviewRequest) -> BrainResult<ReviewDecision> {
+        let deviations = if req.deviations.is_empty() {
+            "（検知なし）".to_string()
+        } else {
+            req.deviations
+                .iter()
+                .map(|d| format!("- {}: {}", d.kind.label_ja(), d.detail))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let user = format!(
+            "{}\n\n## 今回のステップ\nStep {}/{}: {}\n指示: {}\n変更してよい範囲: {}\n\n## 作業エージェントの結果\nworker: {} / exit: {:?} / timeout: {}\n変更ファイル: {}\n報告: {}\nstdout(末尾):\n{}\nstderr(末尾):\n{}\n\n## 検知された逸脱\n{}\n\n## Daihon\n{}\n\n再実行回数: {}/{}",
+            req.context_prompt,
+            req.step.position,
+            req.step.total,
+            req.step.title,
+            req.step.instructions,
+            if req.step.expected_paths.is_empty() { "制限なし".into() } else { req.step.expected_paths.join(", ") },
+            req.result.worker,
+            req.result.exit_code,
+            req.result.timed_out,
+            req.result.changed_files.join(", "),
+            req.result.marker_summary.as_deref().unwrap_or("-"),
+            req.result.stdout_tail,
+            req.result.stderr_tail,
+            deviations,
+            daihon_section(&req.daihon),
+            req.attempt,
+            req.max_attempts,
+        );
+        let w: ReviewWire = self.structured(
+            "作業エージェントの結果を解釈し、次の行動を決めてください。逸脱があれば retry とし、本筋へ引き戻す明確な軌道修正指示を書きます。\
+             回復不能なら abort、問題がなければ continue です。step_summary は後続ステップへ引き継ぐ簡潔な成果要約にしてください。",
+            r#"{"verdict": "continue|retry|abort", "step_summary": "成果の要約", "correction_instruction": "retry 時の軌道修正指示（不要なら null）"}"#,
+            &user,
+        )?;
+        let verdict = match w.verdict.trim().to_ascii_lowercase().as_str() {
+            "retry" => ReviewVerdict::Retry,
+            "abort" => ReviewVerdict::Abort,
+            "continue" => ReviewVerdict::Continue,
+            other => return Err(BrainError::BadResponse(format!("unknown verdict {other:?}"))),
+        };
+        Ok(ReviewDecision {
+            verdict,
+            step_summary: w.step_summary,
+            correction_instruction: w.correction_instruction.filter(|s| !s.trim().is_empty()),
+        })
+    }
+
+    fn answer_cross_project_qa(&self, req: &QaRequest) -> BrainResult<QaDraft> {
+        let records = req
+            .groups
+            .iter()
+            .flat_map(|g| g.hits.iter())
+            .map(MemorySnippet::prompt_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let user = format!(
+            "## 質問\n{}\n\n## 現在作業中のプロジェクト\n{}\n\n## 検索で見つかった記録（これ以外の事実は使わない）\n{}",
+            req.question, req.current_project_name, records
+        );
+        let w: QaWire = self.structured(
+            "記録だけを根拠に質問へ答えてください。「意味・内容」「出典プロジェクト名と記録の参照」「決まった背景・文脈」を必ず含めます。\
+             複数プロジェクトに同名の記録があればプロジェクト別に分けて示します。記録にないことは書かないこと。\
+             cited_record_ids には根拠にした記録の id を列挙します。",
+            r#"{"answer": "回答本文（Markdown）", "cited_record_ids": ["記録の id"]}"#,
+            &user,
+        )?;
+        if w.answer.trim().is_empty() {
+            return Err(BrainError::BadResponse("empty answer".into()));
+        }
+        Ok(QaDraft {
+            answer: w.answer,
+            cited_record_ids: w.cited_record_ids,
+        })
+    }
+
+    fn compose_final_report(&self, req: &ReportRequest) -> BrainResult<ReportDraft> {
+        let steps = req
+            .steps
+            .iter()
+            .map(|s| {
+                format!(
+                    "- Step {} {} [{}] 試行 {} 回: {}",
+                    s.position,
+                    s.title,
+                    s.worker.as_deref().unwrap_or("-"),
+                    s.attempts,
+                    s.summary
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let verifs = req
+            .verifications
+            .iter()
+            .map(|v| format!("- `{}` ({}) → exit {:?}", v.command, v.purpose, v.exit_code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let user = format!(
+            "## 要望\n{}\n## プラン\n{}\n{}\n## 成果物\n{}\n## 実行したステップ\n{}\n## 検証結果\n{}\n## 動作確認済みの利用コマンド\n{}\n## 作業ディレクトリ\n{}",
+            req.request,
+            req.plan_summary,
+            req.approach,
+            req.deliverable.as_deref().unwrap_or("-"),
+            steps,
+            verifs,
+            req.usage_commands.join("\n"),
+            req.project_root.as_deref().unwrap_or("-"),
+        );
+        let w: ReportWire = self.structured(
+            "完成した成果物についてユーザー向けの完了報告を書いてください。overview は成果物の概要、usage_steps は具体的な使い方手順です。\
+             コマンドは「動作確認済みの利用コマンド」と検証結果で成功したものだけを使い、新しいコマンドを作らないこと。",
+            r#"{"overview": "成果物の概要", "usage_steps": ["手順1", "手順2"]}"#,
+            &user,
+        )?;
+        Ok(ReportDraft {
+            overview: w.overview,
+            usage_steps: w.usage_steps,
+        })
+    }
+
+    fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
+        let system = format!(
+            "{SYSTEM_PREAMBLE}\n\n## タスク\nユーザーと自然に会話してください。開発の要望であれば、すぐ実装せずプランを提案できることを伝えます。プレーンテキストで答えます。"
+        );
+        let user = format!(
+            "## プロジェクト\n{}\n## 現在のプラン\n{}\n## Daihon\n{}\n## 関連する記憶\n{}\n## 直近の会話\n{}\n## ユーザーのメッセージ\n{}",
+            req.project_name,
+            req.active_plan.as_deref().unwrap_or("なし"),
+            daihon_section(&req.daihon),
+            memories_section(&req.memories),
+            conversation_section(&req.conversation),
+            req.message
+        );
+        let text = self.completer.complete(&system, &user)?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(BrainError::BadResponse("empty chat reply".into()));
+        }
+        Ok(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn extracts_json_from_fences_and_prose() {
+        let t = "考えた結果です。\n```json\n{\"a\": \"}{\", \"b\": {\"c\": 1}}\n```\n以上";
+        assert_eq!(extract_json_object(t), Some("{\"a\": \"}{\", \"b\": {\"c\": 1}}"));
+        assert_eq!(extract_json_object("no json {here} {\"x\":1}"), Some("{\"x\":1}"));
+        assert_eq!(extract_json_object("nothing"), None);
+    }
+
+    struct Canned(Mutex<Vec<String>>);
+    impl TextCompleter for Canned {
+        fn label(&self) -> String {
+            "canned".into()
+        }
+        fn complete(&self, _s: &str, _u: &str) -> BrainResult<String> {
+            Ok(self.0.lock().unwrap().remove(0))
+        }
+    }
+
+    #[test]
+    fn parses_plan_and_rejects_empty_plan() {
+        let brain = LlmBrain::new(Canned(Mutex::new(vec![
+            r#"{"goal":"g","summary":"s","approach":"a","steps":[{"title":"実装","kind":"implement","instructions":"do","recommended_worker":"claude"}]}"#.into(),
+            r#"{"goal":"g","steps":[]}"#.into(),
+        ])));
+        let req = PlanRequest {
+            project_name: "p".into(),
+            project_root: None,
+            request: "r".into(),
+            conversation: vec![],
+            memories: vec![],
+            daihon: None,
+        };
+        let p = brain.plan(&req).unwrap();
+        assert_eq!(p.steps[0].kind, Some(TaskKind::Implement));
+        assert_eq!(p.steps[0].recommended_worker, Some(WorkerKind::Claude));
+        assert!(brain.plan(&req).is_err());
+    }
+}

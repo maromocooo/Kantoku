@@ -1,0 +1,1508 @@
+//! Kantoku's heart: the single overseer that talks to the user, plans,
+//! delegates to workers, keeps the work on track with Daihon and reports.
+//!
+//! Flow:
+//! 1. [`Orchestrator::handle_message`] — store the message (with memory
+//!    extraction), then route by intent: cross-project memory Q&A (never
+//!    touches the work context), a development request (→ a `planning` plan,
+//!    no implementation yet), plan refinement, approval, or chat.
+//! 2. [`Orchestrator::approve_plan`] → [`Orchestrator::run_plan`] — execute
+//!    every step without human relay: route → run worker → collect result →
+//!    detect deviations (Daihon drift, off-track changes, failures) → review
+//!    by the brain → course-correct and retry, or summarise and continue.
+//! 3. Verify the deliverable with real commands and publish a
+//!    [`FinalReport`] that only lists commands that actually passed.
+
+pub mod context;
+pub mod drift;
+pub mod intent;
+pub mod verify;
+
+pub use context::{build_worker_prompt, render_plan_message, FinalReport, OverseerContext, PlanDetails};
+pub use drift::{brief_from_snapshot, detect_drift_or_deviation, CourseCorrection, DriftInput};
+pub use intent::{classify_intent, Intent};
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::daihon::{DaihonClient, DaihonSnapshot, SnapshotMode, WatchOptions};
+use crate::llm::{
+    BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, MemorySnippet,
+    OverseerBrain, PlanRequest, QaProjectGroup, QaRequest, ReportRequest, ReviewRequest, ReviewVerdict,
+    StepBrief, StepOutcome, VerificationResult, WorkerResultBrief,
+};
+use crate::memory::{
+    group_by_project, normalize_text, parse_query, Decision, GlossaryTerm, HitKind, MemoryError,
+    MemoryStore, Message, NewEvent, NewPlan, NewPlanStep, NewWorkerRun, Plan, Session, StepUpdate,
+    WorkerRun, WorkerRunCompletion,
+};
+use crate::process::tail_lines;
+use crate::settings::KantokuSettings;
+use crate::workers::{
+    run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
+    WorkerSet, WorkerTask,
+};
+use context::{ApprovedPlanView, CorrectionBrief, StepState, StepSummaryEntry};
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    /// Waiting for the user's approval; nothing is implemented yet.
+    Planning,
+    Approved,
+    Executing,
+    Verifying,
+    Completed,
+    NeedsAttention,
+    Failed,
+    Superseded,
+}
+
+impl PlanStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanStatus::Planning => "planning",
+            PlanStatus::Approved => "approved",
+            PlanStatus::Executing => "executing",
+            PlanStatus::Verifying => "verifying",
+            PlanStatus::Completed => "completed",
+            PlanStatus::NeedsAttention => "needs_attention",
+            PlanStatus::Failed => "failed",
+            PlanStatus::Superseded => "superseded",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OrchestratorError {
+    #[error(transparent)]
+    Memory(#[from] MemoryError),
+    #[error(transparent)]
+    Brain(#[from] BrainError),
+    #[error("{0}")]
+    InvalidState(String),
+    #[error("{0}")]
+    Config(String),
+}
+
+pub type Result<T> = std::result::Result<T, OrchestratorError>;
+
+#[derive(Debug, Clone)]
+pub struct OrchestratorConfig {
+    /// Where context dumps are written (`<state_dir>/contexts/<plan>.json`).
+    pub state_dir: PathBuf,
+    pub daihon_binary: String,
+    pub daihon_mode: SnapshotMode,
+    pub daihon_watch_after_plan: bool,
+    pub max_course_corrections: u32,
+    pub max_fix_rounds: u32,
+    pub worker_timeout: Duration,
+    pub verify_timeout: Duration,
+    pub usage_timeout: Duration,
+    pub enabled_workers: Vec<WorkerKind>,
+}
+
+impl OrchestratorConfig {
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            daihon_binary: "daihon".into(),
+            daihon_mode: SnapshotMode::Auto,
+            daihon_watch_after_plan: false,
+            max_course_corrections: 2,
+            max_fix_rounds: 1,
+            worker_timeout: Duration::from_secs(1800),
+            verify_timeout: Duration::from_secs(600),
+            usage_timeout: Duration::from_secs(60),
+            enabled_workers: WorkerKind::ALL.to_vec(),
+        }
+    }
+
+    pub fn from_settings(s: &KantokuSettings, state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            daihon_binary: s.daihon_binary.clone(),
+            daihon_watch_after_plan: s.daihon_watch_after_plan,
+            max_course_corrections: s.max_course_corrections,
+            worker_timeout: Duration::from_secs(s.workers.timeout_secs.max(1)),
+            verify_timeout: Duration::from_secs(s.verify_timeout_secs.max(1)),
+            enabled_workers: s.workers.enabled.clone(),
+            ..Self::new(state_dir)
+        }
+    }
+}
+
+/// Real-time progress notifications (Tauri events in the app).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OrchestratorEvent {
+    MessageAdded { message: Message },
+    PlanUpdated { plan: Plan },
+    StepStarted {
+        plan_id: String,
+        step_id: String,
+        position: i64,
+        title: String,
+        worker: WorkerKind,
+        routing_reason: String,
+        attempt: u32,
+    },
+    StepFinished {
+        plan_id: String,
+        step_id: String,
+        position: i64,
+        summary: String,
+    },
+    DaihonChecked {
+        plan_id: String,
+        headline: String,
+        drift_warnings: usize,
+    },
+    CourseCorrectionIssued { correction: CourseCorrection },
+    VerificationFinished {
+        plan_id: String,
+        results: Vec<VerificationResult>,
+    },
+    PlanCompleted { plan_id: String, report: FinalReport },
+    PlanFailed { plan_id: String, reason: String },
+}
+
+pub trait ProgressSink: Send + Sync {
+    fn emit(&self, event: &OrchestratorEvent);
+}
+
+pub struct NullSink;
+
+impl ProgressSink for NullSink {
+    fn emit(&self, _event: &OrchestratorEvent) {}
+}
+
+/// Collects events in memory (tests, headless runs).
+#[derive(Default)]
+pub struct CollectingSink {
+    events: Mutex<Vec<OrchestratorEvent>>,
+}
+
+impl CollectingSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn events(&self) -> Vec<OrchestratorEvent> {
+        self.events.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+}
+
+impl ProgressSink for CollectingSink {
+    fn emit(&self, event: &OrchestratorEvent) {
+        if let Ok(mut e) = self.events.lock() {
+            e.push(event.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Citation {
+    pub record_id: String,
+    pub kind: HitKind,
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: Option<String>,
+    pub title: String,
+    pub source_ref: String,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaAnswer {
+    pub found: bool,
+    pub answer: String,
+    pub citations: Vec<Citation>,
+    /// Source projects of the cited records.
+    pub projects: Vec<String>,
+    /// Project named in the question that does not exist in memory.
+    pub unknown_project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatResponse {
+    pub session_id: String,
+    pub intent: Intent,
+    pub user_message: Message,
+    pub reply: Message,
+    pub plan: Option<Plan>,
+    pub qa: Option<QaAnswer>,
+    pub extracted_decisions: Vec<Decision>,
+    pub extracted_terms: Vec<GlossaryTerm>,
+    pub notices: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub plan: Plan,
+    pub report: Option<FinalReport>,
+    pub corrections: Vec<CourseCorrection>,
+    pub worker_runs: Vec<WorkerRun>,
+    pub failure: Option<String>,
+}
+
+enum StepExit {
+    Completed,
+    Failed(String),
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------------
+
+pub struct Orchestrator {
+    store: Arc<Mutex<MemoryStore>>,
+    brain: Arc<dyn OverseerBrain>,
+    workers: WorkerSet,
+    config: OrchestratorConfig,
+    sink: Arc<dyn ProgressSink>,
+}
+
+const RECALL_LIMIT: usize = 6;
+const QA_LIMIT: usize = 12;
+
+impl Orchestrator {
+    pub fn new(
+        store: Arc<Mutex<MemoryStore>>,
+        brain: Arc<dyn OverseerBrain>,
+        workers: WorkerSet,
+        config: OrchestratorConfig,
+    ) -> Self {
+        Self {
+            store,
+            brain,
+            workers,
+            config,
+            sink: Arc::new(NullSink),
+        }
+    }
+
+    pub fn with_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
+        self.sink = sink;
+        self
+    }
+
+    pub fn config(&self) -> &OrchestratorConfig {
+        &self.config
+    }
+
+    pub fn brain_name(&self) -> String {
+        self.brain.name()
+    }
+
+    fn db<T>(&self, f: impl FnOnce(&MemoryStore) -> std::result::Result<T, MemoryError>) -> Result<T> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| OrchestratorError::InvalidState("memory store lock poisoned".into()))?;
+        Ok(f(&guard)?)
+    }
+
+    fn emit(&self, e: OrchestratorEvent) {
+        self.sink.emit(&e);
+    }
+
+    fn log_event(
+        &self,
+        project_id: &str,
+        plan_id: Option<&str>,
+        step_id: Option<&str>,
+        kind: &str,
+        summary: &str,
+        payload: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.db(|s| {
+            s.append_event(NewEvent {
+                project_id: project_id.to_string(),
+                plan_id: plan_id.map(str::to_string),
+                step_id: step_id.map(str::to_string),
+                kind: kind.to_string(),
+                summary: summary.to_string(),
+                payload: payload.map(|p| p.to_string()),
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Post an overseer message to the chat.
+    fn post(&self, session_id: &str, kind: &str, content: &str) -> Result<Message> {
+        let m = self.db(|s| s.append_message_kind(session_id, "assistant", kind, content))?;
+        self.emit(OrchestratorEvent::MessageAdded { message: m.clone() });
+        Ok(m)
+    }
+
+    /// Use `session_id`, or the latest open session of the project, or a new one.
+    pub fn ensure_session(&self, project_id: &str, session_id: Option<&str>) -> Result<Session> {
+        self.db(|s| {
+            s.get_project(project_id)?;
+            if let Some(id) = session_id {
+                let session = s.get_session(id)?;
+                if session.project_id != project_id {
+                    return Err(MemoryError::ProjectMismatch {
+                        session_id: id.to_string(),
+                        expected: project_id.to_string(),
+                        actual: session.project_id,
+                    });
+                }
+                return Ok(session);
+            }
+            match s.list_sessions(project_id)?.into_iter().rev().find(|x| x.ended_at.is_none()) {
+                Some(open) => Ok(open),
+                None => s.start_session(project_id, Some("俯瞰エージェントとの対話")),
+            }
+        })
+    }
+
+    /// Latest plan of the project that has not been superseded.
+    pub fn active_plan(&self, project_id: &str) -> Result<Option<Plan>> {
+        self.db(|s| {
+            Ok(s.list_plans(project_id)?
+                .into_iter()
+                .rev()
+                .find(|p| p.status != PlanStatus::Superseded.as_str()))
+        })
+    }
+
+    fn pending_plan(&self, project_id: &str) -> Result<Option<Plan>> {
+        Ok(self
+            .active_plan(project_id)?
+            .filter(|p| p.status == PlanStatus::Planning.as_str()))
+    }
+
+    // -- Daihon -------------------------------------------------------------
+
+    fn daihon_client(&self, root: &Path) -> DaihonClient {
+        DaihonClient::new(root)
+            .with_binary(&self.config.daihon_binary)
+            .with_mode(self.config.daihon_mode)
+    }
+
+    /// Daihon snapshot of a project root (None if it cannot be read).
+    pub fn daihon_snapshot(&self, root: &Path) -> Option<DaihonSnapshot> {
+        if !root.is_dir() {
+            return None;
+        }
+        self.daihon_client(root).snapshot().ok()
+    }
+
+    fn daihon_brief_for(&self, root: Option<&str>) -> Option<DaihonBrief> {
+        let snap = self.daihon_snapshot(Path::new(root?))?;
+        if snap.scenarios.is_empty() && snap.drift_warnings.is_empty() {
+            return None;
+        }
+        Some(brief_from_snapshot(&snap))
+    }
+
+    // -- chat ---------------------------------------------------------------
+
+    /// The single entry point for user messages.
+    pub fn handle_message(&self, project_id: &str, session_id: Option<&str>, text: &str) -> Result<ChatResponse> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(OrchestratorError::InvalidState("メッセージが空です".into()));
+        }
+        let session = self.ensure_session(project_id, session_id)?;
+        let pending = self.pending_plan(project_id)?;
+        let intent = classify_intent(text, pending.is_some());
+
+        let mut extracted_decisions = Vec::new();
+        let mut extracted_terms = Vec::new();
+        let mut plan = None;
+        let mut qa = None;
+
+        let (user_message, reply_kind, mut reply_text) = match intent {
+            Intent::MemoryQuestion => {
+                // Q&A is kept out of the work context: stored as `qa`, no
+                // extraction, no plan / context changes.
+                let um = self.db(|s| s.append_message_kind(&session.id, "user", "qa", text))?;
+                let answer = self.answer_question(project_id, text)?;
+                let body = answer.answer.clone();
+                qa = Some(answer);
+                (um, "qa", body)
+            }
+            Intent::ApprovePlan => {
+                let um = self.db(|s| s.append_message(&session.id, "user", text))?;
+                let p = self.approve_plan(&pending.as_ref().expect("pending plan").id)?;
+                plan = Some(p);
+                (
+                    um,
+                    "plan",
+                    "✅ プランを承認しました。ここからは作業エージェントへの委譲・結果の確認・次ステップへの継続を自動で進めます。進捗と軌道修正はこのチャットに簡潔にお知らせします。".to_string(),
+                )
+            }
+            Intent::DevRequest | Intent::RefinePlan => {
+                let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
+                extracted_decisions = out.decisions;
+                extracted_terms = out.terms;
+                let request = match (&intent, &pending) {
+                    (Intent::RefinePlan, Some(p)) => format!(
+                        "{}\n\n追加の要望・修正: {text}",
+                        p.request.as_deref().unwrap_or(&p.goal)
+                    ),
+                    _ => text.to_string(),
+                };
+                let p = self.create_plan_from_request(project_id, Some(&session.id), &request)?;
+                let body = render_plan_message(&p, &PlanDetails::from_plan(&p));
+                plan = Some(p);
+                (out.message, "plan", body)
+            }
+            Intent::Chat => {
+                let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
+                extracted_decisions = out.decisions;
+                extracted_terms = out.terms;
+                let project = self.db(|s| s.get_project(project_id))?;
+                let bundle = self.db(|s| s.recall_for_project(project_id, text, RECALL_LIMIT))?;
+                let memories = snippets_from_bundle(&bundle, project_id);
+                let active = self.active_plan(project_id)?.map(|p| {
+                    format!("{}（状態: {}）", p.goal, p.status)
+                });
+                let req = ChatRequest {
+                    project_name: project.name.clone(),
+                    message: text.to_string(),
+                    conversation: self.recent_conversation(&session.id, 10)?,
+                    memories,
+                    active_plan: active,
+                    daihon: self.daihon_brief_for(project.root_path.as_deref()),
+                };
+                let reply = self.brain.chat(&req).or_else(|_| DeterministicBrain::new().chat(&req))?;
+                (out.message, "chat", reply)
+            }
+        };
+
+        let notices = self.brain.take_notices();
+        for n in &notices {
+            reply_text.push_str(&format!("\n\n> ℹ️ {n}"));
+        }
+        let reply = self.post(&session.id, reply_kind, &reply_text)?;
+        Ok(ChatResponse {
+            session_id: session.id,
+            intent,
+            user_message,
+            reply,
+            plan,
+            qa,
+            extracted_decisions,
+            extracted_terms,
+            notices,
+        })
+    }
+
+    fn recent_conversation(&self, session_id: &str, n: usize) -> Result<Vec<(String, String)>> {
+        let msgs = self.db(|s| s.list_messages(session_id))?;
+        let msgs: Vec<_> = msgs.into_iter().filter(|m| m.kind != "qa").collect();
+        let start = msgs.len().saturating_sub(n);
+        Ok(msgs[start..]
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect())
+    }
+
+    // -- cross-project Q&A --------------------------------------------------
+
+    /// Answer a memory question from records only. With no matching record
+    /// the brain is not consulted at all, so nothing can be fabricated.
+    pub fn answer_question(&self, current_project_id: &str, question: &str) -> Result<QaAnswer> {
+        let (current, projects, hits) = self.db(|s| {
+            Ok((
+                s.get_project(current_project_id)?,
+                s.list_projects()?,
+                s.search_cross_project(question, None, QA_LIMIT)?,
+            ))
+        })?;
+        let unknown_project = parse_query(question).project_hint.filter(|hint| {
+            let h = normalize_text(hint);
+            !projects.iter().any(|p| {
+                let n = normalize_text(&p.name);
+                n == h || n.contains(&h) || h.contains(&n)
+            })
+        });
+        if hits.is_empty() {
+            return Ok(QaAnswer {
+                found: false,
+                answer: crate::llm::render_not_found_answer(question, unknown_project.as_deref()),
+                citations: vec![],
+                projects: vec![],
+                unknown_project,
+            });
+        }
+        let groups: Vec<QaProjectGroup> = group_by_project(&hits)
+            .into_iter()
+            .map(|g| QaProjectGroup {
+                project_id: g.project_id.clone(),
+                project_name: g.project_name.clone(),
+                hits: g
+                    .hits
+                    .iter()
+                    .map(|h| MemorySnippet::from_hit(h, Some(current_project_id)))
+                    .collect(),
+            })
+            .collect();
+        let req = QaRequest {
+            question: question.to_string(),
+            current_project_name: current.name.clone(),
+            groups,
+        };
+        let draft = self
+            .brain
+            .answer_cross_project_qa(&req)
+            .or_else(|_| DeterministicBrain::new().answer_cross_project_qa(&req))?;
+        let mut cited: Vec<&crate::memory::SearchHit> = draft
+            .cited_record_ids
+            .iter()
+            .filter_map(|id| hits.iter().find(|h| &h.id == id))
+            .collect();
+        cited.dedup_by(|a, b| a.id == b.id);
+        let answer = if cited.is_empty() {
+            // Ungrounded draft: replace with the grounded rendering.
+            let (a, ids) = crate::llm::render_grounded_answer(question, &req.groups);
+            cited = ids.iter().filter_map(|id| hits.iter().find(|h| &h.id == id)).collect();
+            a
+        } else {
+            let mut a = draft.answer;
+            if !cited.iter().all(|h| a.contains(&h.source_ref)) {
+                a.push_str("\n\n---\n**参照した記録**\n");
+                for h in &cited {
+                    a.push_str(&format!(
+                        "- プロジェクト「{}」の{}「{}」— 参照 `{}`\n",
+                        h.project_name,
+                        h.kind.label_ja(),
+                        h.title,
+                        h.source_ref
+                    ));
+                }
+            }
+            a
+        };
+        let citations: Vec<Citation> = cited
+            .iter()
+            .map(|h| Citation {
+                record_id: h.id.clone(),
+                kind: h.kind,
+                project_id: h.project_id.clone(),
+                project_name: h.project_name.clone(),
+                session_id: h.session_id.clone(),
+                title: h.title.clone(),
+                source_ref: h.source_ref.clone(),
+                recorded_at: h.recorded_at.clone(),
+            })
+            .collect();
+        let mut projects_cited: Vec<String> = Vec::new();
+        for c in &citations {
+            if !projects_cited.contains(&c.project_name) {
+                projects_cited.push(c.project_name.clone());
+            }
+        }
+        Ok(QaAnswer {
+            found: true,
+            answer,
+            citations,
+            projects: projects_cited,
+            unknown_project,
+        })
+    }
+
+    // -- planning -----------------------------------------------------------
+
+    /// Ask the brain for a plan grounded in recalled memories and Daihon
+    /// state, route each step, and store it as `planning` (awaiting approval).
+    pub fn create_plan_from_request(&self, project_id: &str, session_id: Option<&str>, request: &str) -> Result<Plan> {
+        let project = self.db(|s| s.get_project(project_id))?;
+        let bundle = self.db(|s| s.recall_for_project(project_id, request, RECALL_LIMIT))?;
+        let memories = snippets_from_bundle(&bundle, project_id);
+        let daihon = self.daihon_brief_for(project.root_path.as_deref());
+        let conversation = match session_id {
+            Some(sid) => self.recent_conversation(sid, 10)?,
+            None => vec![],
+        };
+        let req = PlanRequest {
+            project_name: project.name.clone(),
+            project_root: project.root_path.clone(),
+            request: request.to_string(),
+            conversation,
+            memories: memories.clone(),
+            daihon: daihon.clone(),
+        };
+        let draft = self.brain.plan(&req)?;
+
+        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let steps: Vec<NewPlanStep> = draft
+            .steps
+            .iter()
+            .map(|d| {
+                let decision = router.route(&RoutingInput {
+                    title: &d.title,
+                    instructions: &d.instructions,
+                    kind: d.kind,
+                    expected_paths: &d.expected_paths,
+                    previous: None,
+                });
+                let (worker, reason) = match d.recommended_worker {
+                    Some(w) if w != decision.worker && self.config.enabled_workers.contains(&w) => (
+                        w,
+                        format!("俯瞰エージェントの推奨: {w}（{}）; ルーター評価: {}", w.strength_ja(), decision.reason),
+                    ),
+                    _ => (decision.worker, decision.reason),
+                };
+                eprintln!("[kantoku] routing 「{}」 → {worker}: {reason}", d.title);
+                NewPlanStep {
+                    title: d.title.clone(),
+                    kind: Some(d.kind.unwrap_or(decision.task_kind).as_str().to_string()),
+                    instructions: Some(d.instructions.clone()),
+                    expected_paths: d.expected_paths.clone(),
+                    assigned_agent: Some(worker.as_str().to_string()),
+                    routing_reason: Some(reason),
+                }
+            })
+            .collect();
+        let details = PlanDetails {
+            verification_commands: draft.verification_commands.clone(),
+            usage_commands: draft.usage_commands.clone(),
+            deliverable: draft.deliverable.clone(),
+            memory_references: draft.memory_references.clone(),
+            related_memories: memories,
+            daihon_focus: daihon,
+            brain: self.brain.name(),
+            final_report: None,
+        };
+        let plan = self.db(|s| {
+            for old in s.list_plans(project_id)? {
+                if old.status == PlanStatus::Planning.as_str() {
+                    s.set_plan_status(&old.id, PlanStatus::Superseded.as_str())?;
+                }
+            }
+            s.create_detailed_plan(NewPlan {
+                project_id: project_id.to_string(),
+                session_id: session_id.map(str::to_string),
+                goal: draft.goal.clone(),
+                status: PlanStatus::Planning.as_str().to_string(),
+                request: Some(request.to_string()),
+                summary: Some(draft.summary.clone()),
+                approach: Some(draft.approach.clone()),
+                details_json: Some(details.to_json()),
+                steps,
+            })
+        })?;
+        self.log_event(
+            project_id,
+            Some(&plan.id),
+            None,
+            "plan_created",
+            &format!("プラン作成（{} ステップ, brain={}）: {}", plan.steps.len(), self.brain.name(), plan.goal),
+            Some(json!({"steps": plan.steps.iter().map(|s| json!({"title": s.title, "agent": s.assigned_agent, "routing_reason": s.routing_reason})).collect::<Vec<_>>()})),
+        )?;
+        self.persist_context(&plan.id)?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
+        Ok(plan)
+    }
+
+    /// `planning` → `approved`. Nothing runs before this.
+    pub fn approve_plan(&self, plan_id: &str) -> Result<Plan> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        if plan.status != PlanStatus::Planning.as_str() {
+            return Err(OrchestratorError::InvalidState(format!(
+                "承認できるのは承認待ち（planning）のプランだけです（現在: {}）",
+                plan.status
+            )));
+        }
+        let plan = self.db(|s| s.set_plan_status(plan_id, PlanStatus::Approved.as_str()))?;
+        self.log_event(&plan.project_id, Some(plan_id), None, "plan_approved", "ユーザーがプランを承認", None)?;
+        self.persist_context(plan_id)?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
+        Ok(plan)
+    }
+
+    pub fn approve_and_run_plan(&self, plan_id: &str) -> Result<RunOutcome> {
+        self.approve_plan(plan_id)?;
+        self.run_plan(plan_id)
+    }
+
+    // -- context ------------------------------------------------------------
+
+    pub fn overseer_context(&self, plan_id: &str) -> Result<OverseerContext> {
+        let (plan, project, runs, events) = self.db(|s| {
+            let plan = s.get_plan(plan_id)?;
+            let project = s.get_project(&plan.project_id)?;
+            let runs = s.list_worker_runs(&plan.project_id, Some(plan_id))?;
+            let events = s.list_events(plan_id)?;
+            Ok((plan, project, runs, events))
+        })?;
+        let details = PlanDetails::from_plan(&plan);
+        let step_summaries = plan
+            .steps
+            .iter()
+            .filter(|s| s.status == "completed")
+            .map(|s| {
+                let changed = runs
+                    .iter()
+                    .filter(|r| r.plan_step_id.as_deref() == Some(s.id.as_str()))
+                    .flat_map(|r| r.changed_files.iter().map(|c| c.path.clone()))
+                    .fold(Vec::<String>::new(), |mut acc, p| {
+                        if !acc.contains(&p) {
+                            acc.push(p);
+                        }
+                        acc
+                    });
+                StepSummaryEntry {
+                    position: s.position,
+                    title: s.title.clone(),
+                    worker: s.assigned_agent.clone(),
+                    summary: s.result_summary.clone().unwrap_or_default(),
+                    changed_files: changed,
+                }
+            })
+            .collect();
+        let course_corrections = events
+            .iter()
+            .filter(|e| e.kind == "course_correction")
+            .filter_map(|e| e.payload.as_deref().and_then(|p| serde_json::from_str::<CourseCorrection>(p).ok()))
+            .map(|c| CorrectionBrief {
+                step_position: c.step_position,
+                attempt: c.attempt,
+                summary: c.chat_summary(None),
+            })
+            .collect();
+        Ok(OverseerContext {
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            project_root: project.root_path.clone(),
+            plan_id: plan.id.clone(),
+            plan_status: plan.status.clone(),
+            original_request: plan.request.clone().unwrap_or_else(|| plan.goal.clone()),
+            approved_plan: ApprovedPlanView {
+                goal: plan.goal.clone(),
+                summary: plan.summary.clone().unwrap_or_default(),
+                approach: plan.approach.clone().unwrap_or_default(),
+                steps: plan
+                    .steps
+                    .iter()
+                    .map(|s| StepState {
+                        position: s.position,
+                        title: s.title.clone(),
+                        kind: s.kind.clone(),
+                        worker: s.assigned_agent.clone(),
+                        status: s.status.clone(),
+                        routing_reason: s.routing_reason.clone(),
+                        attempts: s.attempts,
+                    })
+                    .collect(),
+            },
+            step_summaries,
+            related_memories: details.related_memories,
+            memory_references: details.memory_references,
+            daihon_focus: details.daihon_focus,
+            course_corrections,
+        })
+    }
+
+    pub fn context_dump_path(&self, plan_id: &str) -> PathBuf {
+        self.config.state_dir.join("contexts").join(format!("{plan_id}.json"))
+    }
+
+    /// Write the structured context dump (also readable after a restart).
+    fn persist_context(&self, plan_id: &str) -> Result<OverseerContext> {
+        let ctx = self.overseer_context(plan_id)?;
+        let path = self.context_dump_path(plan_id);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| OrchestratorError::Config(format!("cannot create {}: {e}", dir.display())))?;
+        }
+        let json = serde_json::to_string_pretty(&ctx).map_err(|e| OrchestratorError::Config(e.to_string()))?;
+        std::fs::write(&path, json)
+            .map_err(|e| OrchestratorError::Config(format!("cannot write {}: {e}", path.display())))?;
+        Ok(ctx)
+    }
+
+    // -- autonomous execution ----------------------------------------------
+
+    /// Execute an approved plan to completion without human relay.
+    pub fn run_plan(&self, plan_id: &str) -> Result<RunOutcome> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        match plan.status.as_str() {
+            "approved" | "executing" => {}
+            "planning" => {
+                return Err(OrchestratorError::InvalidState(
+                    "このプランはまだ承認されていません。承認するまで作業エージェントは起動しません。".into(),
+                ))
+            }
+            other => {
+                return Err(OrchestratorError::InvalidState(format!(
+                    "このプランは実行できる状態ではありません（現在: {other}）"
+                )))
+            }
+        }
+        let project = self.db(|s| s.get_project(&plan.project_id))?;
+        let root = project
+            .root_path
+            .clone()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| {
+                OrchestratorError::Config(format!(
+                    "プロジェクト「{}」の作業ディレクトリ（root_path）が未設定か存在しません",
+                    project.name
+                ))
+            })?;
+        let session_id = match &plan.session_id {
+            Some(s) => s.clone(),
+            None => self.ensure_session(&project.id, None)?.id,
+        };
+        self.set_status(&plan, PlanStatus::Executing)?;
+        let details = PlanDetails::from_plan(&plan);
+        let focus = details.daihon_focus.as_ref().and_then(|d| d.scenario_id.clone());
+
+        let mut prev_snap = self.daihon_snapshot(&root);
+        if let Some(s) = &prev_snap {
+            self.record_daihon(&plan, s)?;
+        }
+        let mut corrections = Vec::new();
+        let total = plan.steps.len();
+        for step in plan.steps.iter().filter(|s| s.status != "completed") {
+            if let StepExit::Failed(reason) =
+                self.execute_step(&plan, &step.id, total, &root, &mut prev_snap, &session_id, focus.as_deref(), &mut corrections)?
+            {
+                return self.fail_plan(&plan, &session_id, &reason, corrections);
+            }
+        }
+
+        // Verification (+ one fix-up round when something fails).
+        self.set_status(&plan, PlanStatus::Verifying)?;
+        let (mut results, mut skipped) = self.verify(&plan, &root)?;
+        let mut fix_rounds = 0;
+        while results.iter().any(|r| !r.success) && fix_rounds < self.config.max_fix_rounds {
+            fix_rounds += 1;
+            let failing: Vec<String> = results
+                .iter()
+                .filter(|r| !r.success)
+                .map(|r| format!("`{}` → exit {:?}: {}", r.command, r.exit_code, r.stderr_tail.replace('\n', " / ")))
+                .collect();
+            let fix = self.db(|s| {
+                s.append_plan_step(
+                    &plan.id,
+                    NewPlanStep {
+                        title: "検証失敗の修正".into(),
+                        kind: Some(TaskKind::Fix.as_str().into()),
+                        instructions: Some(format!(
+                            "成果物の自動検証で次のコマンドが失敗しました。原因を特定して修正し、全て exit 0 で通るようにしてください。\n{}",
+                            failing.join("\n")
+                        )),
+                        expected_paths: vec![],
+                        assigned_agent: Some(WorkerKind::Codex.as_str().into()),
+                        routing_reason: Some("検証失敗の差分修正 → codex（検証・テスト・差分修正に強い）".into()),
+                    },
+                )
+            })?;
+            let total = total + fix_rounds as usize;
+            if let StepExit::Failed(reason) =
+                self.execute_step(&plan, &fix.id, total, &root, &mut prev_snap, &session_id, focus.as_deref(), &mut corrections)?
+            {
+                return self.fail_plan(&plan, &session_id, &reason, corrections);
+            }
+            (results, skipped) = self.verify(&plan, &root)?;
+        }
+
+        let watch_note = if self.config.daihon_watch_after_plan {
+            Some(self.daihon_watch(&plan, &root, focus.as_deref())?)
+        } else {
+            None
+        };
+
+        let report = self.compose_report(plan_id, &results, &skipped, &corrections, watch_note)?;
+        let final_status = if report.status == "verified" || report.status == "unverified" {
+            PlanStatus::Completed
+        } else {
+            PlanStatus::NeedsAttention
+        };
+        self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            d.final_report = Some(report.clone());
+            s.set_plan_details(plan_id, &d.to_json())
+        })?;
+        let plan = self.set_status(&plan, final_status)?;
+        self.log_event(
+            &plan.project_id,
+            Some(plan_id),
+            None,
+            "final_report",
+            &format!("完了レポート（{}）", report.status),
+            Some(serde_json::to_value(&report).unwrap_or_default()),
+        )?;
+        self.post(&session_id, "report", &report.markdown)?;
+        self.persist_context(plan_id)?;
+        self.emit(OrchestratorEvent::PlanCompleted {
+            plan_id: plan_id.to_string(),
+            report: report.clone(),
+        });
+        let worker_runs = self.db(|s| s.list_worker_runs(&plan.project_id, Some(plan_id)))?;
+        Ok(RunOutcome {
+            plan,
+            report: Some(report),
+            corrections,
+            worker_runs,
+            failure: None,
+        })
+    }
+
+    fn set_status(&self, plan: &Plan, status: PlanStatus) -> Result<Plan> {
+        let p = self.db(|s| s.set_plan_status(&plan.id, status.as_str()))?;
+        self.log_event(&plan.project_id, Some(&plan.id), None, "plan_status", status.as_str(), None)?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: p.clone() });
+        Ok(p)
+    }
+
+    fn fail_plan(
+        &self,
+        plan: &Plan,
+        session_id: &str,
+        reason: &str,
+        corrections: Vec<CourseCorrection>,
+    ) -> Result<RunOutcome> {
+        let p = self.set_status(plan, PlanStatus::Failed)?;
+        self.post(
+            session_id,
+            "progress",
+            &format!("⛔ 自律実行を停止しました: {reason}\n軌道修正の上限に達したため、状況を確認のうえ指示をください。"),
+        )?;
+        self.persist_context(&plan.id)?;
+        self.emit(OrchestratorEvent::PlanFailed {
+            plan_id: plan.id.clone(),
+            reason: reason.to_string(),
+        });
+        let worker_runs = self.db(|s| s.list_worker_runs(&plan.project_id, Some(&plan.id)))?;
+        Ok(RunOutcome {
+            plan: p,
+            report: None,
+            corrections,
+            worker_runs,
+            failure: Some(reason.to_string()),
+        })
+    }
+
+    fn record_daihon(&self, plan: &Plan, snap: &DaihonSnapshot) -> Result<DaihonBrief> {
+        let brief = brief_from_snapshot(snap);
+        let headline = brief.headline();
+        self.log_event(
+            &plan.project_id,
+            Some(&plan.id),
+            None,
+            "daihon_snapshot",
+            &format!(
+                "Daihon（{}）: {}{}",
+                brief.source,
+                headline,
+                if brief.drift_warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" / {}", brief.drift_warnings.join(" / "))
+                }
+            ),
+            Some(serde_json::to_value(&brief).unwrap_or_default()),
+        )?;
+        self.emit(OrchestratorEvent::DaihonChecked {
+            plan_id: plan.id.clone(),
+            headline,
+            drift_warnings: snap.drift_warnings.len(),
+        });
+        Ok(brief)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_step(
+        &self,
+        plan: &Plan,
+        step_id: &str,
+        total: usize,
+        root: &Path,
+        prev_snap: &mut Option<DaihonSnapshot>,
+        session_id: &str,
+        focus: Option<&str>,
+        corrections: &mut Vec<CourseCorrection>,
+    ) -> Result<StepExit> {
+        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let max = self.config.max_course_corrections;
+        let mut attempt: u32 = 0;
+        let mut previous: Option<PreviousAttempt> = None;
+        let mut correction: Option<CourseCorrection> = None;
+        loop {
+            let step = self.db(|s| s.get_plan_step(step_id))?;
+            let kind = step.kind.as_deref().and_then(TaskKind::parse);
+            let planned = step.assigned_agent.as_deref().and_then(WorkerKind::parse);
+            let (worker, reason) = match (attempt, planned) {
+                (0, Some(w)) if self.workers.get(w).is_some() => (
+                    w,
+                    step.routing_reason.clone().unwrap_or_else(|| "承認済みプランの割り当て".into()),
+                ),
+                _ => {
+                    let d = router.route(&RoutingInput {
+                        title: &step.title,
+                        instructions: step.instructions.as_deref().unwrap_or(""),
+                        kind,
+                        expected_paths: &step.expected_paths,
+                        previous: previous.clone(),
+                    });
+                    (d.worker, d.reason)
+                }
+            };
+            let runner = self
+                .workers
+                .get(worker)
+                .ok_or_else(|| OrchestratorError::Config(format!("作業エージェント {worker} のランナーが設定されていません")))?;
+            let ctx = self.overseer_context(&plan.id)?;
+            let prompt = build_worker_prompt(&ctx, &step, total, worker, correction.as_ref());
+            let step = self.db(|s| {
+                s.update_step(
+                    step_id,
+                    StepUpdate {
+                        status: Some("running".into()),
+                        assigned_agent: Some(worker.as_str().into()),
+                        routing_reason: Some(reason.clone()),
+                        attempts: Some(attempt as i64 + 1),
+                        ..Default::default()
+                    },
+                )
+            })?;
+            let run = self.db(|s| {
+                s.start_worker_run_detailed(NewWorkerRun {
+                    project_id: plan.project_id.clone(),
+                    plan_step_id: Some(step_id.to_string()),
+                    agent: worker.as_str().to_string(),
+                    prompt: prompt.clone(),
+                    workdir: Some(root.to_string_lossy().into_owned()),
+                    routing_reason: Some(reason.clone()),
+                    attempt: attempt as i64 + 1,
+                })
+            })?;
+            eprintln!(
+                "[kantoku] Step {}/{} 「{}」 attempt {} → {worker}: {reason}",
+                step.position,
+                total,
+                step.title,
+                attempt + 1
+            );
+            self.log_event(
+                &plan.project_id,
+                Some(&plan.id),
+                Some(step_id),
+                "step_started",
+                &format!("Step {}/{}「{}」を {worker} に委譲（試行 {}）", step.position, total, step.title, attempt + 1),
+                Some(json!({"worker": worker, "routing_reason": reason, "attempt": attempt + 1, "run_id": run.id})),
+            )?;
+            self.emit(OrchestratorEvent::StepStarted {
+                plan_id: plan.id.clone(),
+                step_id: step_id.to_string(),
+                position: step.position,
+                title: step.title.clone(),
+                worker,
+                routing_reason: reason.clone(),
+                attempt: attempt + 1,
+            });
+
+            let result = run_worker(
+                runner.as_ref(),
+                &WorkerTask {
+                    worker,
+                    prompt,
+                    workdir: root.to_path_buf(),
+                    timeout: self.config.worker_timeout,
+                },
+            );
+            self.db(|s| {
+                s.complete_worker_run(
+                    &run.id,
+                    WorkerRunCompletion {
+                        status: if result.success { "succeeded" } else { "failed" }.into(),
+                        exit_code: result.exit_code.map(i64::from),
+                        output_summary: Some(
+                            result
+                                .markers
+                                .summary
+                                .clone()
+                                .unwrap_or_else(|| tail_lines(&result.stdout, 3)),
+                        ),
+                        command: Some(result.command.clone()),
+                        stdout: Some(result.stdout.clone()),
+                        stderr: Some(result.stderr.clone()),
+                        changed_files: result.changed_files.clone(),
+                        duration_ms: Some(result.duration_ms as i64),
+                    },
+                )
+            })?;
+
+            let after = self.daihon_snapshot(root);
+            let after_brief = match &after {
+                Some(s) => Some(self.record_daihon(plan, s)?),
+                None => None,
+            };
+            let mut deviations = detect_drift_or_deviation(&DriftInput {
+                step: &step,
+                result: &result,
+                before: prev_snap.as_ref(),
+                after: after.as_ref(),
+                focus_scenario: focus,
+                previous_correction: correction.as_ref(),
+                workdir: root,
+            });
+            let review_req = ReviewRequest {
+                context_prompt: ctx.render_prompt(),
+                step: StepBrief {
+                    position: step.position,
+                    total,
+                    title: step.title.clone(),
+                    kind,
+                    instructions: step.instructions.clone().unwrap_or_default(),
+                    expected_paths: step.expected_paths.clone(),
+                },
+                result: result_brief(&result),
+                deviations: deviations.clone(),
+                attempt,
+                max_attempts: max,
+                daihon: after_brief,
+            };
+            let review = self
+                .brain
+                .review_and_decide_next(&review_req)
+                .or_else(|_| DeterministicBrain::new().review_and_decide_next(&review_req))?;
+            if review.verdict == ReviewVerdict::Retry && deviations.is_empty() {
+                deviations.push(Deviation {
+                    kind: DeviationKind::OverseerJudgement,
+                    detail: review
+                        .correction_instruction
+                        .clone()
+                        .unwrap_or_else(|| "結果が本筋から外れていると判断".into()),
+                    files: vec![],
+                    scenario_id: None,
+                });
+            }
+            if let Some(a) = after {
+                *prev_snap = Some(a);
+            }
+
+            if !deviations.is_empty() && attempt < max {
+                let req_for_text = ReviewRequest {
+                    deviations: deviations.clone(),
+                    ..review_req
+                };
+                let instruction = review
+                    .correction_instruction
+                    .clone()
+                    .unwrap_or_else(|| crate::llm::deterministic_correction(&req_for_text));
+                let offending = deviations
+                    .iter()
+                    .filter(|d| d.kind == DeviationKind::OffTrackChanges)
+                    .flat_map(|d| d.files.clone())
+                    .collect();
+                let cc = CourseCorrection {
+                    id: Uuid::new_v4().to_string(),
+                    plan_id: plan.id.clone(),
+                    step_id: step_id.to_string(),
+                    step_position: step.position,
+                    attempt: attempt + 1,
+                    deviations: deviations.clone(),
+                    instruction,
+                    offending_files: offending,
+                    previous_worker: worker,
+                    created_at: Utc::now().to_rfc3339(),
+                };
+                let next = PreviousAttempt {
+                    worker,
+                    failed: !result.success,
+                };
+                let next_worker = router
+                    .route(&RoutingInput {
+                        title: &step.title,
+                        instructions: step.instructions.as_deref().unwrap_or(""),
+                        kind,
+                        expected_paths: &step.expected_paths,
+                        previous: Some(next.clone()),
+                    })
+                    .worker;
+                self.db(|s| {
+                    s.update_step(
+                        step_id,
+                        StepUpdate {
+                            status: Some("retrying".into()),
+                            ..Default::default()
+                        },
+                    )
+                })?;
+                self.log_event(
+                    &plan.project_id,
+                    Some(&plan.id),
+                    Some(step_id),
+                    "course_correction",
+                    &cc.chat_summary(Some(next_worker)),
+                    Some(serde_json::to_value(&cc).unwrap_or_default()),
+                )?;
+                self.post(session_id, "course_correction", &cc.chat_summary(Some(next_worker)))?;
+                self.emit(OrchestratorEvent::CourseCorrectionIssued { correction: cc.clone() });
+                corrections.push(cc.clone());
+                correction = Some(cc);
+                previous = Some(next);
+                attempt += 1;
+                continue;
+            }
+
+            if review.verdict == ReviewVerdict::Abort || !result.success {
+                let reason = format!(
+                    "Step {}「{}」を完了できませんでした（{}）",
+                    step.position,
+                    step.title,
+                    deviations
+                        .iter()
+                        .map(|d| d.detail.clone())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                );
+                self.db(|s| {
+                    s.update_step(
+                        step_id,
+                        StepUpdate {
+                            status: Some("failed".into()),
+                            result_summary: Some(review.step_summary.clone()),
+                            ..Default::default()
+                        },
+                    )
+                })?;
+                self.log_event(&plan.project_id, Some(&plan.id), Some(step_id), "step_failed", &reason, None)?;
+                return Ok(StepExit::Failed(reason));
+            }
+
+            let step = self.db(|s| {
+                s.update_step(
+                    step_id,
+                    StepUpdate {
+                        status: Some("completed".into()),
+                        result_summary: Some(review.step_summary.clone()),
+                        ..Default::default()
+                    },
+                )
+            })?;
+            self.log_event(
+                &plan.project_id,
+                Some(&plan.id),
+                Some(step_id),
+                "step_completed",
+                &review.step_summary,
+                Some(json!({"worker": worker, "changed_files": result.changed_files})),
+            )?;
+            self.post(
+                session_id,
+                "progress",
+                &format!("✔️ Step {}/{}「{}」完了（{worker}）: {}", step.position, total, step.title, review.step_summary),
+            )?;
+            self.persist_context(&plan.id)?;
+            self.emit(OrchestratorEvent::StepFinished {
+                plan_id: plan.id.clone(),
+                step_id: step_id.to_string(),
+                position: step.position,
+                summary: review.step_summary,
+            });
+            return Ok(StepExit::Completed);
+        }
+    }
+
+    fn plan_marker_commands(&self, plan: &Plan) -> Result<(Vec<String>, Vec<String>)> {
+        let runs = self.db(|s| s.list_worker_runs(&plan.project_id, Some(&plan.id)))?;
+        let mut verify = Vec::new();
+        let mut usage = Vec::new();
+        for r in runs.iter().filter(|r| r.status == "succeeded") {
+            let m = crate::workers::parse_markers(r.stdout.as_deref().unwrap_or(""));
+            verify.extend(m.verify_commands);
+            usage.extend(m.usage_commands);
+        }
+        Ok((verify, usage))
+    }
+
+    /// Run the validated verification commands. Commands that fail the
+    /// safety check (shell metacharacters, programs outside the workdir or
+    /// the allow-list) are returned as skipped and never executed.
+    fn verify(&self, plan: &Plan, root: &Path) -> Result<(Vec<VerificationResult>, Vec<String>)> {
+        let plan = self.db(|s| s.get_plan(&plan.id))?;
+        let details = PlanDetails::from_plan(&plan);
+        let (wv, wu) = self.plan_marker_commands(&plan)?;
+        let (cmds, rejected) =
+            verify::collect_commands(&details.verification_commands, &wv, &details.usage_commands, &wu, root);
+        let results = verify::run_commands(&cmds, root, self.config.verify_timeout, self.config.usage_timeout);
+        let skipped: Vec<String> = rejected.iter().map(|r| format!("`{}` — {}", r.command, r.reason)).collect();
+        let ok = results.iter().filter(|r| r.success).count();
+        self.log_event(
+            &plan.project_id,
+            Some(&plan.id),
+            None,
+            "verification",
+            &format!(
+                "成果物の自動検証: {ok}/{} 成功{}",
+                results.len(),
+                if skipped.is_empty() { String::new() } else { format!("（安全確認で未実行 {} 件）", skipped.len()) }
+            ),
+            Some(json!({"results": results, "skipped": skipped})),
+        )?;
+        self.emit(OrchestratorEvent::VerificationFinished {
+            plan_id: plan.id.clone(),
+            results: results.clone(),
+        });
+        Ok((results, skipped))
+    }
+
+    fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<String> {
+        let outcome = self.daihon_client(root).watch(&WatchOptions {
+            scenario: focus.map(str::to_string),
+            dry_run_notify: true,
+        });
+        let note = match outcome {
+            Ok(o) => {
+                let runs: Vec<String> = o
+                    .new_runs
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}: {} → {}{}",
+                            r.scenario_id,
+                            r.previous_status.as_deref().unwrap_or("?"),
+                            r.new_status.as_deref().unwrap_or("?"),
+                            r.stopped_check.as_deref().map(|c| format!("（停止 {c}）")).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                format!(
+                    "`daihon watch` exit {:?}{}",
+                    o.exit_code,
+                    if runs.is_empty() { String::new() } else { format!(" — {}", runs.join(" / ")) }
+                )
+            }
+            Err(e) => format!("`daihon watch` を実行できませんでした: {e}"),
+        };
+        self.log_event(&plan.project_id, Some(&plan.id), None, "daihon_watch", &note, None)?;
+        Ok(note)
+    }
+
+    fn compose_report(
+        &self,
+        plan_id: &str,
+        results: &[VerificationResult],
+        skipped: &[String],
+        corrections: &[CourseCorrection],
+        daihon_watch: Option<String>,
+    ) -> Result<FinalReport> {
+        let (plan, project, runs) = self.db(|s| {
+            let plan = s.get_plan(plan_id)?;
+            let project = s.get_project(&plan.project_id)?;
+            let runs = s.list_worker_runs(&plan.project_id, Some(plan_id))?;
+            Ok((plan, project, runs))
+        })?;
+        let details = PlanDetails::from_plan(&plan);
+        let steps: Vec<StepOutcome> = plan
+            .steps
+            .iter()
+            .map(|s| StepOutcome {
+                position: s.position,
+                title: s.title.clone(),
+                worker: s.assigned_agent.clone(),
+                summary: s.result_summary.clone().unwrap_or_default(),
+                attempts: s.attempts,
+                changed_files: runs
+                    .iter()
+                    .filter(|r| r.plan_step_id.as_deref() == Some(s.id.as_str()))
+                    .flat_map(|r| r.changed_files.iter().map(|c| c.path.clone()))
+                    .collect(),
+            })
+            .collect();
+        let verified: Vec<VerificationResult> = results.iter().filter(|r| r.success).cloned().collect();
+        let failed: Vec<VerificationResult> = results.iter().filter(|r| !r.success).cloned().collect();
+        let (_, worker_usage) = self.plan_marker_commands(&plan)?;
+        let usage_commands: Vec<String> = details
+            .usage_commands
+            .iter()
+            .chain(worker_usage.iter())
+            .filter(|c| verified.iter().any(|v| v.command == c.trim()))
+            .fold(Vec::new(), |mut acc, c| {
+                if !acc.contains(&c.trim().to_string()) {
+                    acc.push(c.trim().to_string());
+                }
+                acc
+            });
+        let correction_lines: Vec<String> = corrections.iter().map(|c| c.chat_summary(None)).collect();
+        let req = ReportRequest {
+            project_name: project.name.clone(),
+            project_root: project.root_path.clone(),
+            request: plan.request.clone().unwrap_or_else(|| plan.goal.clone()),
+            plan_summary: plan.summary.clone().unwrap_or_default(),
+            approach: plan.approach.clone().unwrap_or_default(),
+            deliverable: details.deliverable.clone(),
+            steps: steps.clone(),
+            verifications: results.to_vec(),
+            usage_commands: usage_commands.clone(),
+            course_corrections: correction_lines.clone(),
+        };
+        let draft = self
+            .brain
+            .compose_final_report(&req)
+            .or_else(|_| DeterministicBrain::new().compose_final_report(&req))?;
+        let status = if results.is_empty() {
+            "unverified"
+        } else if failed.is_empty() {
+            "verified"
+        } else {
+            "needs_attention"
+        };
+        let mut report = FinalReport {
+            plan_id: plan_id.to_string(),
+            status: status.into(),
+            goal: plan.goal.clone(),
+            overview: draft.overview,
+            deliverable: details.deliverable,
+            workdir: project.root_path.clone(),
+            verified_commands: verified,
+            failed_commands: failed,
+            skipped_commands: skipped.to_vec(),
+            usage_commands,
+            usage_steps: draft.usage_steps,
+            steps,
+            course_corrections: correction_lines,
+            daihon_watch,
+            markdown: String::new(),
+        };
+        report.render_markdown();
+        Ok(report)
+    }
+}
+
+fn snippets_from_bundle(bundle: &crate::memory::ContextBundle, project_id: &str) -> Vec<MemorySnippet> {
+    bundle
+        .current
+        .iter()
+        .chain(bundle.other_projects.iter())
+        .filter(|h| h.kind != HitKind::Message && h.kind != HitKind::Project)
+        .map(|h| MemorySnippet::from_hit(h, Some(project_id)))
+        .collect()
+}
+
+fn result_brief(r: &WorkerRunResult) -> WorkerResultBrief {
+    WorkerResultBrief {
+        worker: r.worker,
+        exit_code: r.exit_code,
+        success: r.success,
+        timed_out: r.timed_out,
+        changed_files: r
+            .changed_files
+            .iter()
+            .map(|c| format!("{} ({})", c.path, format!("{:?}", c.change).to_lowercase()))
+            .collect(),
+        stdout_tail: tail_lines(&r.stdout, 20),
+        stderr_tail: tail_lines(&r.stderr, 20),
+        marker_summary: r.markers.summary.clone(),
+    }
+}

@@ -1,0 +1,195 @@
+//! Worker agents (claude / codex / agy): routing and execution.
+//!
+//! * [`WorkerRouter`] picks the worker for a plan step from its task kind,
+//!   keywords, complexity and failure-recovery context, and records why
+//!   (`routing_reason`).
+//! * [`WorkerRunner`] implementations launch the real CLIs
+//!   ([`ClaudeWorkerRunner`], [`CodexWorkerRunner`], [`AgyWorkerRunner`]) and
+//!   collect a structured [`WorkerRunResult`] (output, exit code, changed
+//!   files, duration). [`MockWorkerRunner`] runs in-process for tests.
+
+mod router;
+mod runner;
+pub mod workspace;
+
+pub use router::{PreviousAttempt, RoutingDecision, RoutingInput, WorkerRouter};
+pub use runner::{
+    parse_markers, run_worker, AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, ExecOutcome,
+    MockResponse, MockWorkerRunner, WorkerMarkers, WorkerRunResult, WorkerRunner, WorkerSet,
+    WorkerTask,
+};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerKind {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl WorkerKind {
+    pub const ALL: [WorkerKind; 3] = [WorkerKind::Claude, WorkerKind::Codex, WorkerKind::Agy];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerKind::Claude => "claude",
+            WorkerKind::Codex => "codex",
+            WorkerKind::Agy => "agy",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(WorkerKind::Claude),
+            "codex" => Some(WorkerKind::Codex),
+            "agy" => Some(WorkerKind::Agy),
+            _ => None,
+        }
+    }
+
+    /// What this worker is good at (used in routing reasons).
+    pub fn strength_ja(self) -> &'static str {
+        match self {
+            WorkerKind::Claude => "設計・複雑な複数ファイル実装に強い",
+            WorkerKind::Codex => "検証・テスト・差分修正・見張りに強い",
+            WorkerKind::Agy => "定型生成・軽量調査・ドキュメントに強い",
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The nature of a plan step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Design,
+    Implement,
+    Refactor,
+    Test,
+    Verify,
+    Fix,
+    Review,
+    Docs,
+    Research,
+    Boilerplate,
+    Other,
+}
+
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskKind::Design => "design",
+            TaskKind::Implement => "implement",
+            TaskKind::Refactor => "refactor",
+            TaskKind::Test => "test",
+            TaskKind::Verify => "verify",
+            TaskKind::Fix => "fix",
+            TaskKind::Review => "review",
+            TaskKind::Docs => "docs",
+            TaskKind::Research => "research",
+            TaskKind::Boilerplate => "boilerplate",
+            TaskKind::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "design" => TaskKind::Design,
+            "implement" | "implementation" => TaskKind::Implement,
+            "refactor" => TaskKind::Refactor,
+            "test" | "tests" => TaskKind::Test,
+            "verify" | "verification" => TaskKind::Verify,
+            "fix" => TaskKind::Fix,
+            "review" => TaskKind::Review,
+            "docs" | "doc" | "documentation" => TaskKind::Docs,
+            "research" => TaskKind::Research,
+            "boilerplate" | "scaffold" => TaskKind::Boilerplate,
+            "other" => TaskKind::Other,
+            _ => return None,
+        })
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            TaskKind::Design => "設計",
+            TaskKind::Implement => "実装",
+            TaskKind::Refactor => "リファクタリング",
+            TaskKind::Test => "テスト",
+            TaskKind::Verify => "検証",
+            TaskKind::Fix => "修正",
+            TaskKind::Review => "レビュー",
+            TaskKind::Docs => "ドキュメント",
+            TaskKind::Research => "調査",
+            TaskKind::Boilerplate => "定型生成",
+            TaskKind::Other => "その他",
+        }
+    }
+
+    /// Steps of these kinds are expected to change files.
+    pub fn expects_changes(self) -> bool {
+        matches!(
+            self,
+            TaskKind::Implement | TaskKind::Refactor | TaskKind::Test | TaskKind::Fix | TaskKind::Docs
+                | TaskKind::Boilerplate
+        )
+    }
+
+    /// Infer the kind from free text (Japanese or English).
+    pub fn infer(text: &str) -> TaskKind {
+        let t = text.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+        if has(&["修正", "直す", "fix", "bug", "バグ"]) {
+            TaskKind::Fix
+        } else if has(&["テスト", "test"]) {
+            TaskKind::Test
+        } else if has(&["検証", "verify", "動作確認", "lint", "見張り"]) {
+            TaskKind::Verify
+        } else if has(&["レビュー", "review"]) {
+            TaskKind::Review
+        } else if has(&["readme", "ドキュメント", "docs", "使い方", "マニュアル", "document"]) {
+            TaskKind::Docs
+        } else if has(&["調査", "research", "investigate", "リサーチ"]) {
+            TaskKind::Research
+        } else if has(&["雛形", "定型", "boilerplate", "scaffold", "テンプレート"]) {
+            TaskKind::Boilerplate
+        } else if has(&["リファクタ", "refactor"]) {
+            TaskKind::Refactor
+        } else if has(&["設計", "design", "アーキテクチャ", "architecture"]) {
+            TaskKind::Design
+        } else if has(&["実装", "implement", "作成", "作る", "build", "追加", "create"]) {
+            TaskKind::Implement
+        } else {
+            TaskKind::Other
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_round_trip() {
+        for k in WorkerKind::ALL {
+            assert_eq!(WorkerKind::parse(k.as_str()), Some(k));
+        }
+        assert_eq!(TaskKind::parse("Implement"), Some(TaskKind::Implement));
+        assert_eq!(TaskKind::parse("??"), None);
+    }
+
+    #[test]
+    fn infer_task_kind() {
+        assert_eq!(TaskKind::infer("greet.sh のテストを書く"), TaskKind::Test);
+        assert_eq!(TaskKind::infer("README に使い方を書く"), TaskKind::Docs);
+        assert_eq!(TaskKind::infer("CLI を実装する"), TaskKind::Implement);
+        assert_eq!(TaskKind::infer("全体設計"), TaskKind::Design);
+        assert_eq!(TaskKind::infer("失敗したビルドを修正"), TaskKind::Fix);
+    }
+}

@@ -825,8 +825,10 @@ impl MemoryStore {
             .map(|k| format!("%{}%", escape_like(k)))
             .collect();
         let mut sql = format!(
-            "SELECT id, project_id, session_id, role, content, created_at FROM messages
-             WHERE ({like_clause})"
+            // Q&A exchanges and progress notices are not memories themselves
+            // (they only restate records), so they are never search hits.
+            "SELECT id, project_id, session_id, role, kind, content, created_at FROM messages
+             WHERE kind IN ('chat', 'plan', 'report') AND ({like_clause})"
         );
         if let Some(ids) = scope_ids {
             sql.push_str(&format!(" AND project_id IN ({})", placeholders(ids.len())));

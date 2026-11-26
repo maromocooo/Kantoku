@@ -6,10 +6,15 @@
 //! project can never be written into, or overwrite, another project.
 
 mod extract;
+mod orchestration;
 mod schema;
 mod search;
 
 pub use extract::{extract_from_text, DecisionDraft, Extracted, TermDraft};
+pub use orchestration::{
+    ChangedFile, EventRecord, FileChange, NewEvent, NewPlan, NewPlanStep, NewWorkerRun, StepUpdate,
+    WorkerRunCompletion, MESSAGE_KINDS,
+};
 pub use search::{
     contains_word, group_by_project, normalize_text, parse_query, ContextBundle, HitKind, ParsedQuery,
     ProjectHits, SearchHit,
@@ -40,15 +45,15 @@ pub enum MemoryError {
 
 pub type Result<T> = std::result::Result<T, MemoryError>;
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339()
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-fn require_non_empty(field: &str, value: &str) -> Result<()> {
+pub(crate) fn require_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(MemoryError::Invalid(format!("{field} must not be empty")));
     }
@@ -84,8 +89,16 @@ pub struct Message {
     pub project_id: String,
     pub session_id: String,
     pub role: String,
+    /// `chat`, `qa`, `plan`, `progress`, `course_correction` or `report`.
+    /// Q&A messages are excluded from the work context handed to workers.
+    #[serde(default = "default_message_kind")]
+    pub kind: String,
     pub content: String,
     pub created_at: String,
+}
+
+fn default_message_kind() -> String {
+    "chat".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +157,16 @@ pub struct Plan {
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
+    /// The user's original request, verbatim.
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub approach: Option<String>,
+    /// Orchestrator-owned JSON (related memories, verification commands, ...).
+    #[serde(default)]
+    pub details_json: Option<String>,
     pub steps: Vec<PlanStep>,
 }
 
@@ -156,6 +179,19 @@ pub struct PlanStep {
     pub status: String,
     pub assigned_agent: Option<String>,
     pub updated_at: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    /// Path globs this step is expected to touch (empty = unrestricted).
+    #[serde(default)]
+    pub expected_paths: Vec<String>,
+    #[serde(default)]
+    pub routing_reason: Option<String>,
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +206,26 @@ pub struct WorkerRun {
     pub output_summary: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub stdout: Option<String>,
+    #[serde(default)]
+    pub stderr: Option<String>,
+    #[serde(default)]
+    pub changed_files: Vec<ChangedFile>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub routing_reason: Option<String>,
+    #[serde(default = "default_attempt")]
+    pub attempt: i64,
+}
+
+fn default_attempt() -> i64 {
+    1
 }
 
 /// Explicit relation between two context-graph nodes (see `graph` module for
@@ -354,7 +410,7 @@ impl MemoryStore {
     }
 
     /// Ensure `session_id` (if any) belongs to `project_id`.
-    fn check_session_project(&self, project_id: &str, session_id: Option<&str>) -> Result<()> {
+    pub(crate) fn check_session_project(&self, project_id: &str, session_id: Option<&str>) -> Result<()> {
         self.get_project(project_id)?;
         if let Some(sid) = session_id {
             let session = self.get_session(sid)?;
@@ -373,13 +429,27 @@ impl MemoryStore {
 
     /// Append a message; the project is always derived from the session.
     pub fn append_message(&self, session_id: &str, role: &str, content: &str) -> Result<Message> {
+        self.append_message_kind(session_id, role, "chat", content)
+    }
+
+    /// Append a message with an explicit kind (see [`MESSAGE_KINDS`]).
+    pub fn append_message_kind(
+        &self,
+        session_id: &str,
+        role: &str,
+        kind: &str,
+        content: &str,
+    ) -> Result<Message> {
         require_non_empty("role", role)?;
+        if !MESSAGE_KINDS.contains(&kind) {
+            return Err(MemoryError::Invalid(format!("unknown message kind {kind:?}")));
+        }
         let session = self.get_session(session_id)?;
         let id = new_id();
         self.conn.execute(
-            "INSERT INTO messages (id, project_id, session_id, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, session.project_id, session_id, role, content, now()],
+            "INSERT INTO messages (id, project_id, session_id, role, kind, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, session.project_id, session_id, role, kind, content, now()],
         )?;
         self.get_message(&id)
     }
@@ -387,7 +457,7 @@ impl MemoryStore {
     pub fn get_message(&self, id: &str) -> Result<Message> {
         self.conn
             .query_row(
-                "SELECT id, project_id, session_id, role, content, created_at
+                "SELECT id, project_id, session_id, role, kind, content, created_at
                  FROM messages WHERE id = ?1",
                 [id],
                 message_from_row,
@@ -401,7 +471,7 @@ impl MemoryStore {
 
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, session_id, role, content, created_at
+            "SELECT id, project_id, session_id, role, kind, content, created_at
              FROM messages WHERE session_id = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map([session_id], message_from_row)?;
@@ -410,7 +480,7 @@ impl MemoryStore {
 
     pub fn list_project_messages(&self, project_id: &str) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, session_id, role, content, created_at
+            "SELECT id, project_id, session_id, role, kind, content, created_at
              FROM messages WHERE project_id = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map([project_id], message_from_row)?;
@@ -656,7 +726,8 @@ impl MemoryStore {
         let mut plan = self
             .conn
             .query_row(
-                "SELECT id, project_id, session_id, goal, status, created_at, updated_at
+                "SELECT id, project_id, session_id, goal, status, created_at, updated_at,
+                        request, summary, approach, details_json
                  FROM plans WHERE id = ?1",
                 [id],
                 |r| {
@@ -668,6 +739,10 @@ impl MemoryStore {
                         status: r.get(4)?,
                         created_at: r.get(5)?,
                         updated_at: r.get(6)?,
+                        request: r.get(7)?,
+                        summary: r.get(8)?,
+                        approach: r.get(9)?,
+                        details_json: r.get(10)?,
                         steps: Vec::new(),
                     })
                 },
@@ -677,22 +752,11 @@ impl MemoryStore {
                 kind: "plan",
                 id: id.to_string(),
             })?;
-        let mut stmt = self.conn.prepare(
-            "SELECT id, plan_id, position, title, status, assigned_agent, updated_at
-             FROM plan_steps WHERE plan_id = ?1 ORDER BY position",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PLAN_STEP_COLS} FROM plan_steps WHERE plan_id = ?1 ORDER BY position"
+        ))?;
         plan.steps = stmt
-            .query_map([id], |r| {
-                Ok(PlanStep {
-                    id: r.get(0)?,
-                    plan_id: r.get(1)?,
-                    position: r.get(2)?,
-                    title: r.get(3)?,
-                    status: r.get(4)?,
-                    assigned_agent: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
-            })?
+            .query_map([id], plan_step_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(plan)
     }
@@ -741,22 +805,7 @@ impl MemoryStore {
                 id: step_id.to_string(),
             });
         }
-        Ok(self.conn.query_row(
-            "SELECT id, plan_id, position, title, status, assigned_agent, updated_at
-             FROM plan_steps WHERE id = ?1",
-            [step_id],
-            |r| {
-                Ok(PlanStep {
-                    id: r.get(0)?,
-                    plan_id: r.get(1)?,
-                    position: r.get(2)?,
-                    title: r.get(3)?,
-                    status: r.get(4)?,
-                    assigned_agent: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
-            },
-        )?)
+        self.get_plan_step(step_id)
     }
 
     // -- worker runs --------------------------------------------------------
@@ -828,24 +877,9 @@ impl MemoryStore {
     pub fn get_worker_run(&self, id: &str) -> Result<WorkerRun> {
         self.conn
             .query_row(
-                "SELECT id, project_id, plan_step_id, agent, prompt, status, exit_code,
-                        output_summary, started_at, finished_at
-                 FROM worker_runs WHERE id = ?1",
+                &format!("SELECT {WORKER_RUN_COLS} FROM worker_runs WHERE id = ?1"),
                 [id],
-                |r| {
-                    Ok(WorkerRun {
-                        id: r.get(0)?,
-                        project_id: r.get(1)?,
-                        plan_step_id: r.get(2)?,
-                        agent: r.get(3)?,
-                        prompt: r.get(4)?,
-                        status: r.get(5)?,
-                        exit_code: r.get(6)?,
-                        output_summary: r.get(7)?,
-                        started_at: r.get(8)?,
-                        finished_at: r.get(9)?,
-                    })
-                },
+                worker_run_from_row,
             )
             .optional()?
             .ok_or_else(|| MemoryError::NotFound {
@@ -903,6 +937,59 @@ impl MemoryStore {
     }
 }
 
+pub(crate) const PLAN_STEP_COLS: &str = "id, plan_id, position, title, status, assigned_agent, \
+     updated_at, kind, instructions, expected_paths, routing_reason, result_summary, attempts";
+pub(crate) const WORKER_RUN_COLS: &str = "id, project_id, plan_step_id, agent, prompt, status, \
+     exit_code, output_summary, started_at, finished_at, workdir, command, stdout, stderr, \
+     changed_files, duration_ms, routing_reason, attempt";
+
+pub(crate) fn plan_step_from_row(r: &Row<'_>) -> rusqlite::Result<PlanStep> {
+    let expected: Option<String> = r.get(9)?;
+    Ok(PlanStep {
+        id: r.get(0)?,
+        plan_id: r.get(1)?,
+        position: r.get(2)?,
+        title: r.get(3)?,
+        status: r.get(4)?,
+        assigned_agent: r.get(5)?,
+        updated_at: r.get(6)?,
+        kind: r.get(7)?,
+        instructions: r.get(8)?,
+        expected_paths: expected
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        routing_reason: r.get(10)?,
+        result_summary: r.get(11)?,
+        attempts: r.get(12)?,
+    })
+}
+
+pub(crate) fn worker_run_from_row(r: &Row<'_>) -> rusqlite::Result<WorkerRun> {
+    let changed: Option<String> = r.get(14)?;
+    Ok(WorkerRun {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        plan_step_id: r.get(2)?,
+        agent: r.get(3)?,
+        prompt: r.get(4)?,
+        status: r.get(5)?,
+        exit_code: r.get(6)?,
+        output_summary: r.get(7)?,
+        started_at: r.get(8)?,
+        finished_at: r.get(9)?,
+        workdir: r.get(10)?,
+        command: r.get(11)?,
+        stdout: r.get(12)?,
+        stderr: r.get(13)?,
+        changed_files: changed
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        duration_ms: r.get(15)?,
+        routing_reason: r.get(16)?,
+        attempt: r.get(17)?,
+    })
+}
+
 const DECISION_COLS: &str =
     "id, project_id, session_id, title, conclusion, rationale, tradeoffs, source_ref, created_at";
 const TERM_COLS: &str =
@@ -935,8 +1022,9 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<Message> {
         project_id: r.get(1)?,
         session_id: r.get(2)?,
         role: r.get(3)?,
-        content: r.get(4)?,
-        created_at: r.get(5)?,
+        kind: r.get(4)?,
+        content: r.get(5)?,
+        created_at: r.get(6)?,
     })
 }
 

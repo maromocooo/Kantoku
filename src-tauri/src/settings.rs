@@ -1,0 +1,336 @@
+//! Persistent application settings (stored as one JSON document in the
+//! SQLite `settings` table).
+//!
+//! * Overseer brain provider: `cli` (default, local `claude` / `codex` /
+//!   `agy`), `anthropic_api`, `openai_api` or `deterministic` (offline).
+//! * Worker CLI binaries / model / effort, Daihon binary path and the
+//!   orchestration limits.
+//!
+//! API keys are optional; when not stored they fall back to the
+//! `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` environment variables. Keys are
+//! never returned to the UI in clear text (see [`SettingsView`]).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::memory::{MemoryError, MemoryStore};
+use crate::workers::WorkerKind;
+
+pub const SETTINGS_KEY: &str = "kantoku.settings";
+pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+const MASK: &str = "********";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    Cli,
+    AnthropicApi,
+    OpenaiApi,
+    Deterministic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliKind {
+    #[default]
+    Claude,
+    Codex,
+    Agy,
+    /// `cli_binary` + `cli_extra_args` only; the prompt goes to stdin.
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrainSettings {
+    pub provider: ProviderKind,
+    pub cli_kind: CliKind,
+    pub cli_binary: String,
+    pub cli_model: String,
+    pub cli_effort: String,
+    pub cli_permission_mode: String,
+    pub cli_extra_args: Vec<String>,
+    pub cli_timeout_secs: u64,
+    pub anthropic_api_key: Option<String>,
+    pub anthropic_model: String,
+    pub anthropic_base_url: String,
+    pub openai_api_key: Option<String>,
+    pub openai_model: String,
+    pub openai_base_url: String,
+    pub api_effort: String,
+    pub api_timeout_secs: u64,
+    /// Fall back to the offline deterministic brain when the provider fails.
+    pub fallback_to_deterministic: bool,
+}
+
+impl Default for BrainSettings {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::Cli,
+            cli_kind: CliKind::Claude,
+            cli_binary: "claude".into(),
+            cli_model: "opus".into(),
+            cli_effort: "high".into(),
+            cli_permission_mode: "plan".into(),
+            cli_extra_args: Vec::new(),
+            cli_timeout_secs: 600,
+            anthropic_api_key: None,
+            anthropic_model: "claude-opus-5-5".into(),
+            anthropic_base_url: "https://api.anthropic.com".into(),
+            openai_api_key: None,
+            openai_model: "gpt-5".into(),
+            openai_base_url: "https://api.openai.com".into(),
+            api_effort: "high".into(),
+            api_timeout_secs: 600,
+            fallback_to_deterministic: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerSettings {
+    pub claude_binary: String,
+    pub claude_model: String,
+    pub claude_effort: String,
+    pub codex_binary: String,
+    pub codex_model: Option<String>,
+    pub agy_binary: String,
+    pub agy_model: Option<String>,
+    pub enabled: Vec<WorkerKind>,
+    pub timeout_secs: u64,
+}
+
+impl Default for WorkerSettings {
+    fn default() -> Self {
+        Self {
+            claude_binary: "claude".into(),
+            claude_model: "opus".into(),
+            claude_effort: "high".into(),
+            codex_binary: "codex".into(),
+            codex_model: None,
+            agy_binary: "agy".into(),
+            agy_model: None,
+            enabled: vec![WorkerKind::Claude, WorkerKind::Codex, WorkerKind::Agy],
+            timeout_secs: 1800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KantokuSettings {
+    pub brain: BrainSettings,
+    pub workers: WorkerSettings,
+    pub daihon_binary: String,
+    /// Run `daihon watch` (separate watcher agent) after all steps finish.
+    pub daihon_watch_after_plan: bool,
+    pub max_course_corrections: u32,
+    pub verify_timeout_secs: u64,
+    pub current_project_id: Option<String>,
+}
+
+impl Default for KantokuSettings {
+    fn default() -> Self {
+        Self {
+            brain: BrainSettings::default(),
+            workers: WorkerSettings::default(),
+            daihon_binary: "daihon".into(),
+            daihon_watch_after_plan: false,
+            max_course_corrections: 2,
+            verify_timeout_secs: 600,
+            current_project_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    Settings,
+    Env,
+    None,
+}
+
+/// Settings as shown to the UI: API keys masked, with their source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsView {
+    pub settings: KantokuSettings,
+    pub anthropic_key_source: KeySource,
+    pub openai_key_source: KeySource,
+}
+
+impl KantokuSettings {
+    pub fn load(store: &MemoryStore) -> Result<Self, MemoryError> {
+        match store.get_setting(SETTINGS_KEY)? {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|e| MemoryError::Invalid(format!("corrupt settings: {e}"))),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn save(&self, store: &MemoryStore) -> Result<(), MemoryError> {
+        let json = serde_json::to_string(self).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+        store.set_setting(SETTINGS_KEY, &json)
+    }
+
+    /// Deep-merge a partial JSON document into these settings. Masked API
+    /// keys (as returned by [`Self::view`]) are ignored; `null` clears a key.
+    pub fn apply_patch(&self, patch: &Value) -> Result<Self, MemoryError> {
+        let mut base = serde_json::to_value(self).map_err(|e| MemoryError::Invalid(e.to_string()))?;
+        let mut patch = patch.clone();
+        if let Some(brain) = patch.get_mut("brain").and_then(Value::as_object_mut) {
+            for key in ["anthropic_api_key", "openai_api_key"] {
+                if brain.get(key).and_then(Value::as_str) == Some(MASK) {
+                    brain.remove(key);
+                }
+            }
+        }
+        merge(&mut base, &patch);
+        serde_json::from_value(base).map_err(|e| MemoryError::Invalid(format!("invalid settings: {e}")))
+    }
+
+    pub fn view_with_env(&self, env: &dyn Fn(&str) -> Option<String>) -> SettingsView {
+        let mut s = self.clone();
+        let anthropic_key_source = key_source(&s.brain.anthropic_api_key, ANTHROPIC_KEY_ENV, env);
+        let openai_key_source = key_source(&s.brain.openai_api_key, OPENAI_KEY_ENV, env);
+        if s.brain.anthropic_api_key.is_some() {
+            s.brain.anthropic_api_key = Some(MASK.into());
+        }
+        if s.brain.openai_api_key.is_some() {
+            s.brain.openai_api_key = Some(MASK.into());
+        }
+        SettingsView {
+            settings: s,
+            anthropic_key_source,
+            openai_key_source,
+        }
+    }
+
+    pub fn view(&self) -> SettingsView {
+        self.view_with_env(&system_env)
+    }
+
+    pub fn worker_enabled(&self, kind: WorkerKind) -> bool {
+        self.workers.enabled.contains(&kind)
+    }
+}
+
+pub fn system_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Stored key first, then the environment variable; blank values are ignored.
+pub fn resolve_api_key(
+    stored: &Option<String>,
+    env_name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    stored
+        .clone()
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| env(env_name).filter(|k| !k.trim().is_empty()))
+}
+
+fn key_source(stored: &Option<String>, env_name: &str, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
+    if stored.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+        KeySource::Settings
+    } else if env(env_name).is_some_and(|k| !k.trim().is_empty()) {
+        KeySource::Env
+    } else {
+        KeySource::None
+    }
+}
+
+fn merge(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            for (k, v) in p {
+                match b.get_mut(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => merge(existing, v),
+                    _ => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, p) => *b = p.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_match_spec() {
+        let s = KantokuSettings::default();
+        assert_eq!(s.brain.provider, ProviderKind::Cli);
+        assert_eq!(
+            (s.brain.cli_binary.as_str(), s.brain.cli_model.as_str(), s.brain.cli_effort.as_str()),
+            ("claude", "opus", "high")
+        );
+        assert_eq!(s.brain.cli_permission_mode, "plan");
+        assert_eq!(s.daihon_binary, "daihon");
+    }
+
+    #[test]
+    fn persist_patch_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("k.db");
+        {
+            let store = MemoryStore::open(&db).unwrap();
+            let s = KantokuSettings::load(&store).unwrap();
+            let s = s
+                .apply_patch(&json!({
+                    "brain": {"provider": "anthropic_api", "anthropic_api_key": "sk-test", "cli_kind": "agy"},
+                    "daihon_binary": "/opt/daihon"
+                }))
+                .unwrap();
+            s.save(&store).unwrap();
+        }
+        let store = MemoryStore::open(&db).unwrap();
+        let s = KantokuSettings::load(&store).unwrap();
+        assert_eq!(s.brain.provider, ProviderKind::AnthropicApi);
+        assert_eq!(s.brain.cli_kind, CliKind::Agy);
+        assert_eq!(s.brain.anthropic_api_key.as_deref(), Some("sk-test"));
+        assert_eq!(s.brain.cli_model, "opus", "untouched fields survive");
+        assert_eq!(s.daihon_binary, "/opt/daihon");
+
+        // The masked value from the UI does not overwrite the real key.
+        let view = s.view_with_env(&|_| None);
+        assert_eq!(view.settings.brain.anthropic_api_key.as_deref(), Some(MASK));
+        assert_eq!(view.anthropic_key_source, KeySource::Settings);
+        let round = s
+            .apply_patch(&serde_json::to_value(&view.settings).unwrap())
+            .unwrap();
+        assert_eq!(round.brain.anthropic_api_key.as_deref(), Some("sk-test"));
+        // null clears.
+        let cleared = s.apply_patch(&json!({"brain": {"anthropic_api_key": null}})).unwrap();
+        assert_eq!(cleared.brain.anthropic_api_key, None);
+    }
+
+    #[test]
+    fn api_key_falls_back_to_env() {
+        let env = |k: &str| (k == OPENAI_KEY_ENV).then(|| "sk-env".to_string());
+        assert_eq!(resolve_api_key(&None, OPENAI_KEY_ENV, &env).as_deref(), Some("sk-env"));
+        assert_eq!(
+            resolve_api_key(&Some("sk-set".into()), OPENAI_KEY_ENV, &env).as_deref(),
+            Some("sk-set")
+        );
+        assert_eq!(resolve_api_key(&Some(" ".into()), ANTHROPIC_KEY_ENV, &env), None);
+        let view = KantokuSettings::default().view_with_env(&env);
+        assert_eq!(view.openai_key_source, KeySource::Env);
+        assert_eq!(view.anthropic_key_source, KeySource::None);
+    }
+
+    #[test]
+    fn invalid_patch_is_rejected() {
+        assert!(KantokuSettings::default()
+            .apply_patch(&json!({"brain": {"provider": "nope"}}))
+            .is_err());
+    }
+}

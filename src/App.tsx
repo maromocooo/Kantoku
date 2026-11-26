@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { MessageSquare, Network, Database } from "lucide-react";
+import ChatView from "./ChatView";
+import { tauriApi, type KantokuApi } from "./api";
 
 export type ViewId = "chat" | "graph" | "memory";
 
@@ -32,10 +34,10 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 /**
- * Milestone 1 shell. The real chat, graph and memory views are built in the
- * next milestone; this only fixes the layout and navigation contract.
+ * App shell. The chat view talks to the overseer through the IPC commands;
+ * the graph and memory views are built in the next milestone.
  */
-export default function App() {
+export default function App({ api = tauriApi }: { api?: KantokuApi }) {
   const [view, setView] = useState<ViewId>("chat");
   const active = NAV_ITEMS.find((item) => item.id === view) ?? NAV_ITEMS[0];
 
@@ -67,6 +69,7 @@ export default function App() {
       <main className="main" aria-labelledby="view-title">
         <h2 id="view-title">{active.label}</h2>
         <p className="view-description">{active.description}</p>
+        {view === "chat" && <ChatView api={api} />}
       </main>
     </div>
   );

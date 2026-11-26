@@ -1,0 +1,335 @@
+//! The overseer's persistent context (original request, approved plan, step
+//! summaries, related memories, Daihon focus, corrections), plus the text
+//! renderings handed to workers and shown to the user.
+
+use serde::{Deserialize, Serialize};
+
+use super::drift::CourseCorrection;
+use crate::llm::{DaihonBrief, MemorySnippet, StepOutcome, VerificationResult};
+use crate::memory::{Plan, PlanStep};
+use crate::workers::{TaskKind, WorkerKind};
+
+/// Orchestrator-owned data stored in `plans.details_json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanDetails {
+    pub verification_commands: Vec<String>,
+    pub usage_commands: Vec<String>,
+    pub deliverable: Option<String>,
+    pub memory_references: Vec<String>,
+    pub related_memories: Vec<MemorySnippet>,
+    pub daihon_focus: Option<DaihonBrief>,
+    pub brain: String,
+    pub final_report: Option<FinalReport>,
+}
+
+impl PlanDetails {
+    pub fn from_plan(plan: &Plan) -> Self {
+        plan.details_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepState {
+    pub position: i64,
+    pub title: String,
+    pub kind: Option<String>,
+    pub worker: Option<String>,
+    pub status: String,
+    pub routing_reason: Option<String>,
+    pub attempts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedPlanView {
+    pub goal: String,
+    pub summary: String,
+    pub approach: String,
+    pub steps: Vec<StepState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepSummaryEntry {
+    pub position: i64,
+    pub title: String,
+    pub worker: Option<String>,
+    pub summary: String,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionBrief {
+    pub step_position: i64,
+    pub attempt: u32,
+    pub summary: String,
+}
+
+/// Everything the overseer keeps across steps and workers. Rebuilt from the
+/// database (so it survives restarts) and dumped as JSON after every change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverseerContext {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_root: Option<String>,
+    pub plan_id: String,
+    pub plan_status: String,
+    pub original_request: String,
+    pub approved_plan: ApprovedPlanView,
+    pub step_summaries: Vec<StepSummaryEntry>,
+    pub related_memories: Vec<MemorySnippet>,
+    pub memory_references: Vec<String>,
+    pub daihon_focus: Option<DaihonBrief>,
+    pub course_corrections: Vec<CorrectionBrief>,
+}
+
+impl OverseerContext {
+    /// Context section shared by worker prompts and brain reviews.
+    pub fn render_prompt(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("## 当初のユーザー要望\n{}\n\n", self.original_request.trim()));
+        out.push_str(&format!(
+            "## 承認済みプラン\n目標: {}\n要約: {}\n方針: {}\nステップ:\n",
+            self.approved_plan.goal, self.approved_plan.summary, self.approved_plan.approach
+        ));
+        for s in &self.approved_plan.steps {
+            out.push_str(&format!(
+                "{}. [{}] {}{}\n",
+                s.position,
+                status_ja(&s.status),
+                s.title,
+                s.worker.as_deref().map(|w| format!("（{w}）")).unwrap_or_default()
+            ));
+        }
+        out.push_str("\n## これまでの成果要約\n");
+        if self.step_summaries.is_empty() {
+            out.push_str("（まだ完了したステップはありません）\n");
+        }
+        for s in &self.step_summaries {
+            out.push_str(&format!(
+                "- Step {}「{}」（{}）: {}{}\n",
+                s.position,
+                s.title,
+                s.worker.as_deref().unwrap_or("-"),
+                s.summary,
+                if s.changed_files.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [変更: {}]", s.changed_files.join(", "))
+                }
+            ));
+        }
+        out.push_str("\n## 関連する記憶（出典付き。他プロジェクトのものは参考情報）\n");
+        if self.related_memories.is_empty() && self.memory_references.is_empty() {
+            out.push_str("（なし）\n");
+        }
+        for m in &self.related_memories {
+            out.push_str(&m.prompt_line());
+            out.push('\n');
+        }
+        for r in &self.memory_references {
+            out.push_str(&format!("- プランへの反映: {r}\n"));
+        }
+        out.push_str("\n## Daihon の現在地\n");
+        match &self.daihon_focus {
+            Some(d) => {
+                out.push_str(&d.headline());
+                out.push('\n');
+            }
+            None => out.push_str("（Daihon 情報なし）\n"),
+        }
+        if !self.course_corrections.is_empty() {
+            out.push_str("\n## これまでの軌道修正\n");
+            for c in &self.course_corrections {
+                out.push_str(&format!("- Step {} 試行 {}: {}\n", c.step_position, c.attempt, c.summary));
+            }
+        }
+        out
+    }
+}
+
+pub fn status_ja(status: &str) -> &str {
+    match status {
+        "pending" => "未着手",
+        "running" => "実行中",
+        "completed" => "完了",
+        "failed" => "失敗",
+        "retrying" => "軌道修正中",
+        other => other,
+    }
+}
+
+/// Full instruction text for one worker invocation.
+pub fn build_worker_prompt(
+    ctx: &OverseerContext,
+    step: &PlanStep,
+    total: usize,
+    worker: WorkerKind,
+    correction: Option<&CourseCorrection>,
+) -> String {
+    let kind = step.kind.as_deref().and_then(TaskKind::parse);
+    let mut out = format!(
+        "# Kantoku 俯瞰エージェントからの作業指示\n\
+         あなたは作業エージェント（{worker}）です。以下の文脈を踏まえ、「今回のステップ」だけを実行してください。\n\n"
+    );
+    out.push_str(&ctx.render_prompt());
+    out.push_str(&format!(
+        "\n## 今回のステップ: Step {}/{}「{}」\n種別: {}\n指示: {}\n変更してよい範囲: {}\n",
+        step.position,
+        total,
+        step.title,
+        kind.map(|k| k.label_ja()).unwrap_or("-"),
+        step.instructions.as_deref().unwrap_or(&step.title),
+        if step.expected_paths.is_empty() {
+            "このステップの目的に必要なファイルのみ".to_string()
+        } else {
+            step.expected_paths.join(", ")
+        }
+    ));
+    if let Some(c) = correction {
+        out.push_str(&format!("\n## 軌道修正（必ず従うこと）\n{}\n", c.instruction));
+    }
+    out.push_str(
+        "\n## 報告ルール\n\
+         - このステップの範囲外の作業（脇道・周辺の最適化）はしないこと。\n\
+         - 最後に `KANTOKU_SUMMARY: <何をしたかの1行要約>` を出力すること。\n\
+         - 成果物を検証するコマンドがあれば `KANTOKU_VERIFY: <command>`、使い方の実行例があれば `KANTOKU_USAGE: <command>` を出力すること（作業ディレクトリで実行できる形）。\n",
+    );
+    out
+}
+
+/// Chat message presenting a plan that waits for approval.
+pub fn render_plan_message(plan: &Plan, details: &PlanDetails) -> String {
+    let mut out = format!(
+        "📝 プランを作成しました（まだ実装は始めていません）\n\n### 目標\n{}\n\n### 実装方針\n{}\n\n### ステップ\n",
+        plan.goal,
+        plan.approach.as_deref().unwrap_or("-")
+    );
+    for s in &plan.steps {
+        out.push_str(&format!(
+            "{}. {} — 推奨: **{}**",
+            s.position,
+            s.title,
+            s.assigned_agent.as_deref().unwrap_or("-")
+        ));
+        if let Some(r) = &s.routing_reason {
+            out.push_str(&format!("（{r}）"));
+        }
+        out.push('\n');
+    }
+    if !details.memory_references.is_empty() {
+        out.push_str("\n### 参照した過去の判断・用語\n");
+        for r in &details.memory_references {
+            out.push_str(&format!("- {r}\n"));
+        }
+    }
+    if let Some(d) = details.daihon_focus.as_ref().filter(|d| d.scenario_id.is_some()) {
+        out.push_str(&format!("\n### Daihon の本筋\n{}\n", d.headline()));
+    }
+    if !details.verification_commands.is_empty() || !details.usage_commands.is_empty() {
+        out.push_str("\n### 完成後に自動実行する検証コマンド（承認の対象）\n");
+        for c in details.verification_commands.iter().chain(&details.usage_commands) {
+            out.push_str(&format!("- `{c}`\n"));
+        }
+    }
+    out.push_str("\n※ 作業エージェントが報告した検証コマンドは、シェルを介さず、作業ディレクトリ内のスクリプトか許可済みのビルド／テストツールの場合だけ自動実行します。\n");
+    out.push_str("\nこのプランで良ければ「承認」してください。承認するまで作業エージェントは起動しません。修正したい点があればそのまま伝えてください。");
+    out
+}
+
+/// Completion report built only from verified facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalReport {
+    pub plan_id: String,
+    /// `verified` (all commands passed), `needs_attention` or `unverified`.
+    pub status: String,
+    pub goal: String,
+    pub overview: String,
+    pub deliverable: Option<String>,
+    pub workdir: Option<String>,
+    /// Commands that were actually run and exited 0.
+    pub verified_commands: Vec<VerificationResult>,
+    pub failed_commands: Vec<VerificationResult>,
+    /// Declared commands that failed the safety check and were not run.
+    #[serde(default)]
+    pub skipped_commands: Vec<String>,
+    /// Usage commands that were run successfully (subset of verified).
+    pub usage_commands: Vec<String>,
+    pub usage_steps: Vec<String>,
+    pub steps: Vec<StepOutcome>,
+    pub course_corrections: Vec<String>,
+    pub daihon_watch: Option<String>,
+    pub markdown: String,
+}
+
+impl FinalReport {
+    pub fn render_markdown(&mut self) {
+        let mut out = match self.status.as_str() {
+            "verified" => format!("## ✅ 完了報告: {}\n\n", self.goal),
+            "unverified" => format!("## ☑️ 完了報告（自動検証コマンドなし）: {}\n\n", self.goal),
+            _ => format!("## ⚠️ 完了報告（要確認あり）: {}\n\n", self.goal),
+        };
+        out.push_str(&format!("### 成果物の概要\n{}\n", self.overview));
+        if let Some(d) = &self.deliverable {
+            out.push_str(&format!("\n成果物: {d}\n"));
+        }
+        out.push_str("\n### 実行確認済みのビルド／起動コマンド\n");
+        if self.verified_commands.is_empty() {
+            out.push_str("- （自動で実行確認できたコマンドはありません）\n");
+        }
+        for v in &self.verified_commands {
+            out.push_str(&format!("- `{}` — {}（exit 0 を確認）\n", v.command, v.purpose));
+        }
+        if !self.failed_commands.is_empty() {
+            out.push_str("\n### 要確認（失敗したコマンド）\n");
+            for v in &self.failed_commands {
+                out.push_str(&format!(
+                    "- `{}` — exit {}: {}\n",
+                    v.command,
+                    v.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+                    v.stderr_tail.lines().last().unwrap_or("")
+                ));
+            }
+        }
+        if !self.skipped_commands.is_empty() {
+            out.push_str("\n### 未実行のコマンド（安全確認のため自動実行していません）\n");
+            for c in &self.skipped_commands {
+                out.push_str(&format!("- {c}\n"));
+            }
+        }
+        out.push_str("\n### 使い方\n");
+        if let Some(w) = &self.workdir {
+            out.push_str(&format!("作業ディレクトリ: `{w}`\n"));
+        }
+        for (i, s) in self.usage_steps.iter().enumerate() {
+            out.push_str(&format!("{}. {s}\n", i + 1));
+        }
+        out.push_str("\n### 実行したステップ\n");
+        for s in &self.steps {
+            out.push_str(&format!(
+                "- Step {}「{}」— {}（試行 {} 回）: {}\n",
+                s.position,
+                s.title,
+                s.worker.as_deref().unwrap_or("-"),
+                s.attempts,
+                s.summary
+            ));
+        }
+        if !self.course_corrections.is_empty() {
+            out.push_str("\n### 軌道修正の記録\n");
+            for c in &self.course_corrections {
+                out.push_str(&format!("- {c}\n"));
+            }
+        }
+        if let Some(w) = &self.daihon_watch {
+            out.push_str(&format!("\n### Daihon 見張り\n{w}\n"));
+        }
+        self.markdown = out;
+    }
+}

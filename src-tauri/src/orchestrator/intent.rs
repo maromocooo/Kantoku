@@ -1,0 +1,99 @@
+//! Rule-based routing of a chat message to the right overseer behaviour.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    /// 「xxx プロジェクトの xxx ってどういう意味だっけ？」 — answered from memory
+    /// without touching the current work context.
+    MemoryQuestion,
+    /// 「こういう物が欲しい」 — produce a plan, do not implement yet.
+    DevRequest,
+    /// Feedback on a plan that is waiting for approval → re-plan.
+    RefinePlan,
+    /// Approval of the plan that is waiting for approval.
+    ApprovePlan,
+    Chat,
+}
+
+const QUESTION_MARKERS: &[&str] = &[
+    "どういう意味", "ってなに", "って何", "とは何", "とはなに", "なんだっけ", "何だっけ", "だっけ",
+    "でしたっけ", "教えて", "なぜ", "なんで", "どうして", "理由", "経緯", "背景", "意味", "what is",
+    "what's", "what does", "why did", "meaning",
+];
+const STRONG_QUESTION_MARKERS: &[&str] = &[
+    "どういう意味", "だっけ", "でしたっけ", "って何", "ってなに", "とは何", "とはなに", "理由は", "経緯",
+];
+const DEV_MARKERS: &[&str] = &[
+    "欲しい", "ほしい", "作って", "作りたい", "つくって", "実装して", "追加して", "開発して", "作成して",
+    "構築して", "を作る", "を実装", "build me", "i want", "i need", "please build", "please create",
+    "implement ",
+];
+const APPROVAL_PREFIXES: &[&str] = &[
+    "承認", "ok", "okay", "はい", "それで", "このプランで", "この内容で", "進めて", "お願いします",
+    "lgtm", "approve", "いいです", "良いです", "問題ない", "go",
+];
+
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
+/// Classify a user message. `plan_pending` is true when the current project
+/// has a plan waiting for approval.
+pub fn classify_intent(text: &str, plan_pending: bool) -> Intent {
+    let t = crate::memory::normalize_text(text.trim());
+    let is_question_form = t.ends_with('?') || t.ends_with('？');
+
+    if plan_pending
+        && t.chars().count() <= 40
+        && !is_question_form
+        && APPROVAL_PREFIXES.iter().any(|p| t.starts_with(p))
+    {
+        return Intent::ApprovePlan;
+    }
+
+    let dev = has_any(&t, DEV_MARKERS);
+    let question = has_any(&t, QUESTION_MARKERS);
+    if question && (!dev || (is_question_form && has_any(&t, STRONG_QUESTION_MARKERS))) {
+        return Intent::MemoryQuestion;
+    }
+    if dev {
+        return if plan_pending && !has_any(&t, &["別の", "新しく", "新規"]) {
+            Intent::RefinePlan
+        } else {
+            Intent::DevRequest
+        };
+    }
+    if plan_pending {
+        return Intent::RefinePlan;
+    }
+    Intent::Chat
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_typical_messages() {
+        assert_eq!(
+            classify_intent("seguito プロジェクトのト書きってどういう意味だっけ？", false),
+            Intent::MemoryQuestion
+        );
+        assert_eq!(classify_intent("SQLite を選んだ理由を教えて", false), Intent::MemoryQuestion);
+        assert_eq!(
+            classify_intent("名前を渡すと挨拶する CLI が欲しい", false),
+            Intent::DevRequest
+        );
+        assert_eq!(classify_intent("承認します", true), Intent::ApprovePlan);
+        assert_eq!(classify_intent("OK、このプランで進めて", true), Intent::ApprovePlan);
+        assert_eq!(classify_intent("承認します", false), Intent::Chat);
+        assert_eq!(classify_intent("ステップ 3 は不要です", true), Intent::RefinePlan);
+        assert_eq!(classify_intent("こんにちは", false), Intent::Chat);
+        assert_eq!(
+            classify_intent("ト書きを表示する機能が欲しいけど、ト書きってどういう意味だっけ？", false),
+            Intent::MemoryQuestion
+        );
+    }
+}

@@ -1,15 +1,26 @@
 //! Kantoku backend.
 //!
 //! * [`memory`] — SQLite persistent context store (projects, sessions,
-//!   messages, decisions, glossary, plans, worker runs, graph links) with
-//!   Japanese-aware cross-project search.
+//!   messages, decisions, glossary, plans, worker runs, settings, events)
+//!   with Japanese-aware cross-project search.
 //! * [`daihon`] — bridge to the Daihon scenario harness (CLI + file fallback).
 //! * [`graph`] — context graph over memory and Daihon scenarios.
+//! * [`llm`] — the overseer brain (local CLI, HTTP API, deterministic).
+//! * [`workers`] — claude / codex / agy routing and runners.
+//! * [`orchestrator`] — planning → autonomous execution → Daihon course
+//!   correction → verified completion report, and cross-project Q&A.
+//! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
 
 pub mod commands;
 pub mod daihon;
 pub mod graph;
+pub mod headless;
+pub mod llm;
 pub mod memory;
+pub mod orchestrator;
+pub mod process;
+pub mod settings;
+pub mod workers;
 
 use std::path::PathBuf;
 
@@ -26,18 +37,44 @@ fn database_path(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let store = memory::MemoryStore::open(database_path(app)?)?;
-            app.manage(commands::AppState::new(store));
+            let db = database_path(app)?;
+            let state_dir = db
+                .parent()
+                .map(|p| p.join("state"))
+                .unwrap_or_else(|| PathBuf::from("state"));
+            let store = memory::MemoryStore::open(&db)?;
+            app.manage(commands::AppState::new(store, state_dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // projects
             commands::list_projects,
-            commands::upsert_project,
-            commands::record_decision,
-            commands::upsert_term,
+            commands::create_project,
+            commands::select_project,
+            // sessions & chat
+            commands::list_sessions,
+            commands::create_session,
+            commands::get_messages,
+            commands::send_message,
+            // plans & autonomous execution
+            commands::get_active_plan,
+            commands::approve_plan,
+            commands::run_plan_autonomous,
+            commands::get_worker_runs,
+            commands::get_overseer_context,
+            // memory & Q&A
             commands::search_memory,
-            commands::daihon_snapshot,
-            commands::context_graph,
+            commands::record_decision,
+            commands::record_term,
+            commands::list_decisions,
+            commands::list_terms,
+            // Daihon & context graph
+            commands::get_daihon_snapshot,
+            commands::run_daihon_watch,
+            commands::get_context_graph,
+            // settings
+            commands::get_settings,
+            commands::update_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kantoku");

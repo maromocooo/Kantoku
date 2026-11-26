@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -110,6 +110,54 @@ CREATE TABLE IF NOT EXISTS graph_links (
 );
 "#;
 
+/// Milestone 2: settings, orchestration detail on plans / steps / worker runs,
+/// message kinds (so Q&A never leaks into the work context) and an
+/// orchestration event log.
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat';
+
+ALTER TABLE plans ADD COLUMN request TEXT;
+ALTER TABLE plans ADD COLUMN summary TEXT;
+ALTER TABLE plans ADD COLUMN approach TEXT;
+ALTER TABLE plans ADD COLUMN details_json TEXT;
+
+ALTER TABLE plan_steps ADD COLUMN kind TEXT;
+ALTER TABLE plan_steps ADD COLUMN instructions TEXT;
+ALTER TABLE plan_steps ADD COLUMN expected_paths TEXT;
+ALTER TABLE plan_steps ADD COLUMN routing_reason TEXT;
+ALTER TABLE plan_steps ADD COLUMN result_summary TEXT;
+ALTER TABLE plan_steps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE worker_runs ADD COLUMN workdir TEXT;
+ALTER TABLE worker_runs ADD COLUMN command TEXT;
+ALTER TABLE worker_runs ADD COLUMN stdout TEXT;
+ALTER TABLE worker_runs ADD COLUMN stderr TEXT;
+ALTER TABLE worker_runs ADD COLUMN changed_files TEXT;
+ALTER TABLE worker_runs ADD COLUMN duration_ms INTEGER;
+ALTER TABLE worker_runs ADD COLUMN routing_reason TEXT;
+ALTER TABLE worker_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_worker_runs_step ON worker_runs(plan_step_id);
+
+CREATE TABLE IF NOT EXISTS orchestration_events (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    plan_id    TEXT REFERENCES plans(id) ON DELETE CASCADE,
+    step_id    TEXT,
+    kind       TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    payload    TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_plan ON orchestration_events(plan_id, seq);
+"#;
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -122,8 +170,48 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if version < 1 {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(SCHEMA_V1)?;
+        tx.execute_batch("PRAGMA user_version = 1")?;
+        tx.commit()?;
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA_V2)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A milestone-1 database (schema v1) upgrades in place and keeps data.
+    #[test]
+    fn v1_database_upgrades_to_v2_without_data_loss() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO projects VALUES ('p', 'old', NULL, NULL, 't', 't');
+             INSERT INTO sessions VALUES ('s', 'p', NULL, 't', NULL);
+             INSERT INTO messages (id, project_id, session_id, role, content, created_at)
+                 VALUES ('m', 'p', 's', 'user', 'hello', 't');
+             INSERT INTO plans VALUES ('pl', 'p', NULL, 'g', 'draft', 't', 't');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let kind: String = conn
+            .query_row("SELECT kind FROM messages WHERE id = 'm'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kind, "chat");
+        let request: Option<String> = conn
+            .query_row("SELECT request FROM plans WHERE id = 'pl'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(request, None);
+        migrate(&conn).unwrap(); // idempotent
+    }
 }

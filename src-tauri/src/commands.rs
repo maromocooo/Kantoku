@@ -1,67 +1,335 @@
-//! Tauri commands exposed to the React UI. Each command is a thin wrapper
-//! over the library API so that behaviour stays testable without a window.
+//! Tauri IPC commands. Each command is a thin wrapper over [`AppState`],
+//! whose methods hold the behaviour so it is testable without a window.
 
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use tauri::State;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
 
-use crate::daihon::{DaihonClient, DaihonSnapshot};
+use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
 use crate::graph::{self, ContextGraph, GraphFilter};
+use crate::llm::{build_brain, OverseerBrain};
 use crate::memory::{
-    Decision, GlossaryTerm, MemoryStore, NewDecision, NewTerm, Project, SearchHit,
+    Decision, GlossaryTerm, MemoryStore, Message, NewDecision, NewTerm, Plan, Project, SearchHit, Session,
+    WorkerRun,
 };
+use crate::orchestrator::{
+    ChatResponse, Intent, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext,
+    ProgressSink, RunOutcome,
+};
+use crate::settings::{system_env, KantokuSettings, SettingsView};
+use crate::workers::WorkerSet;
+
+/// Event name the UI listens to for orchestration progress.
+pub const ORCHESTRATOR_EVENT: &str = "kantoku://orchestrator";
 
 pub struct AppState {
-    pub memory: Mutex<MemoryStore>,
+    pub memory: Arc<Mutex<MemoryStore>>,
+    /// Directory for context dumps and other orchestrator state.
+    pub state_dir: PathBuf,
+    running: Arc<Mutex<HashSet<String>>>,
+    brain_override: Option<Arc<dyn OverseerBrain>>,
+    workers_override: Option<WorkerSet>,
 }
 
-impl AppState {
-    pub fn new(memory: MemoryStore) -> Self {
-        Self {
-            memory: Mutex::new(memory),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStarted {
+    pub plan_id: String,
+    pub started: bool,
+    pub message: String,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn with_store<T>(
-    state: &State<'_, AppState>,
-    f: impl FnOnce(&MemoryStore) -> Result<T, String>,
-) -> Result<T, String> {
-    let guard = state.memory.lock().map_err(|_| "memory store lock poisoned".to_string())?;
-    f(&guard)
+impl AppState {
+    pub fn new(memory: MemoryStore, state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            memory: Arc::new(Mutex::new(memory)),
+            state_dir: state_dir.into(),
+            running: Arc::new(Mutex::new(HashSet::new())),
+            brain_override: None,
+            workers_override: None,
+        }
+    }
+
+    /// Replace the brain / workers built from settings (tests, demos).
+    pub fn with_overrides(mut self, brain: Option<Arc<dyn OverseerBrain>>, workers: Option<WorkerSet>) -> Self {
+        self.brain_override = brain;
+        self.workers_override = workers;
+        self
+    }
+
+    pub fn with_store<T>(&self, f: impl FnOnce(&MemoryStore) -> Result<T, String>) -> Result<T, String> {
+        let guard = self.memory.lock().map_err(|_| "memory store lock poisoned".to_string())?;
+        f(&guard)
+    }
+
+    pub fn settings(&self) -> Result<KantokuSettings, String> {
+        self.with_store(|s| KantokuSettings::load(s).map_err(err))
+    }
+
+    pub fn orchestrator(&self, sink: Arc<dyn ProgressSink>) -> Result<Orchestrator, String> {
+        let settings = self.settings()?;
+        let brain = match &self.brain_override {
+            Some(b) => b.clone(),
+            None => build_brain(&settings, &system_env).map_err(err)?,
+        };
+        let workers = self
+            .workers_override
+            .clone()
+            .unwrap_or_else(|| WorkerSet::from_settings(&settings.workers));
+        Ok(Orchestrator::new(
+            self.memory.clone(),
+            brain,
+            workers,
+            OrchestratorConfig::from_settings(&settings, &self.state_dir),
+        )
+        .with_sink(sink))
+    }
+
+    // -- projects -------------------------------------------------------
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        root_path: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<Project, String> {
+        if let Some(root) = root_path {
+            if !Path::new(root).is_dir() {
+                return Err(format!("作業ディレクトリが存在しません: {root}"));
+            }
+        }
+        self.with_store(|s| s.upsert_project(name, root_path, description).map_err(err))
+    }
+
+    pub fn select_project(&self, project_id: &str) -> Result<Project, String> {
+        self.with_store(|s| {
+            let p = s.get_project(project_id).map_err(err)?;
+            let mut settings = KantokuSettings::load(s).map_err(err)?;
+            settings.current_project_id = Some(p.id.clone());
+            settings.save(s).map_err(err)?;
+            Ok(p)
+        })
+    }
+
+    // -- chat -----------------------------------------------------------
+
+    /// Send a chat message to the overseer. An approval message also starts
+    /// the autonomous run in the background.
+    pub fn send_message(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        content: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<ChatResponse, String> {
+        let orch = self.orchestrator(sink.clone())?;
+        let resp = orch.handle_message(project_id, session_id, content).map_err(err)?;
+        if resp.intent == Intent::ApprovePlan {
+            if let Some(plan) = &resp.plan {
+                self.spawn_run(&plan.id, sink)?;
+            }
+        }
+        Ok(resp)
+    }
+
+    pub fn approve_plan(&self, plan_id: &str, auto_run: bool, sink: Arc<dyn ProgressSink>) -> Result<Plan, String> {
+        let plan = self.orchestrator(sink.clone())?.approve_plan(plan_id).map_err(err)?;
+        if auto_run {
+            self.spawn_run(plan_id, sink)?;
+        }
+        Ok(plan)
+    }
+
+    /// Run synchronously (used by tests and the headless CLI).
+    pub fn run_plan_blocking(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunOutcome, String> {
+        self.orchestrator(sink)?.run_plan(plan_id).map_err(err)
+    }
+
+    /// Start the autonomous run on a background thread and return at once.
+    pub fn spawn_run(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunStarted, String> {
+        {
+            let mut running = self.running.lock().map_err(|_| "lock poisoned".to_string())?;
+            if !running.insert(plan_id.to_string()) {
+                return Ok(RunStarted {
+                    plan_id: plan_id.into(),
+                    started: false,
+                    message: "このプランは既に実行中です".into(),
+                });
+            }
+        }
+        let orch = match self.orchestrator(sink.clone()) {
+            Ok(o) => o,
+            Err(e) => {
+                self.running.lock().map_err(|_| "lock poisoned".to_string())?.remove(plan_id);
+                return Err(e);
+            }
+        };
+        let running = self.running.clone();
+        let id = plan_id.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = orch.run_plan(&id) {
+                sink.emit(&OrchestratorEvent::PlanFailed {
+                    plan_id: id.clone(),
+                    reason: e.to_string(),
+                });
+            }
+            if let Ok(mut r) = running.lock() {
+                r.remove(&id);
+            }
+        });
+        Ok(RunStarted {
+            plan_id: plan_id.into(),
+            started: true,
+            message: "自律実行を開始しました".into(),
+        })
+    }
+
+    pub fn is_running(&self, plan_id: &str) -> bool {
+        self.running.lock().map(|r| r.contains(plan_id)).unwrap_or(false)
+    }
+
+    pub fn get_active_plan(&self, project_id: &str) -> Result<Option<Plan>, String> {
+        self.orchestrator(Arc::new(NullSink))?.active_plan(project_id).map_err(err)
+    }
+
+    pub fn get_overseer_context(&self, plan_id: &str) -> Result<OverseerContext, String> {
+        self.orchestrator(Arc::new(NullSink))?.overseer_context(plan_id).map_err(err)
+    }
+
+    // -- settings -------------------------------------------------------
+
+    pub fn update_settings(&self, patch: &serde_json::Value) -> Result<SettingsView, String> {
+        self.with_store(|s| {
+            let next = KantokuSettings::load(s).map_err(err)?.apply_patch(patch).map_err(err)?;
+            next.save(s).map_err(err)?;
+            Ok(next.view())
+        })
+    }
 }
+
+/// Forwards orchestrator events to the webview.
+pub struct TauriSink(pub AppHandle);
+
+impl ProgressSink for TauriSink {
+    fn emit(&self, event: &OrchestratorEvent) {
+        let _ = self.0.emit(ORCHESTRATOR_EVENT, event);
+    }
+}
+
+fn sink(app: &AppHandle) -> Arc<dyn ProgressSink> {
+    Arc::new(TauriSink(app.clone()))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(err)?
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
-    with_store(&state, |s| s.list_projects().map_err(err))
+    state.with_store(|s| s.list_projects().map_err(err))
 }
 
 #[tauri::command]
-pub fn upsert_project(
+pub fn create_project(
     state: State<'_, AppState>,
     name: String,
     root_path: Option<String>,
     description: Option<String>,
 ) -> Result<Project, String> {
-    with_store(&state, |s| {
-        s.upsert_project(&name, root_path.as_deref(), description.as_deref())
-            .map_err(err)
+    state.create_project(&name, root_path.as_deref(), description.as_deref())
+}
+
+#[tauri::command]
+pub fn select_project(state: State<'_, AppState>, project_id: String) -> Result<Project, String> {
+    state.select_project(&project_id)
+}
+
+// ---------------------------------------------------------------------------
+// Sessions & chat
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_sessions(state: State<'_, AppState>, project_id: String) -> Result<Vec<Session>, String> {
+    state.with_store(|s| s.list_sessions(&project_id).map_err(err))
+}
+
+#[tauri::command]
+pub fn create_session(state: State<'_, AppState>, project_id: String, title: Option<String>) -> Result<Session, String> {
+    state.with_store(|s| s.start_session(&project_id, title.as_deref()).map_err(err))
+}
+
+#[tauri::command]
+pub fn get_messages(state: State<'_, AppState>, session_id: String) -> Result<Vec<Message>, String> {
+    state.with_store(|s| s.list_messages(&session_id).map_err(err))
+}
+
+#[tauri::command]
+pub async fn send_message(
+    app: AppHandle,
+    project_id: String,
+    session_id: Option<String>,
+    content: String,
+) -> Result<ChatResponse, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || {
+        let state = app2.state::<AppState>();
+        state.send_message(&project_id, session_id.as_deref(), &content, sink(&app2))
     })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Plans & autonomous execution
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_active_plan(state: State<'_, AppState>, project_id: String) -> Result<Option<Plan>, String> {
+    state.get_active_plan(&project_id)
 }
 
 #[tauri::command]
-pub fn record_decision(state: State<'_, AppState>, input: NewDecision) -> Result<Decision, String> {
-    with_store(&state, |s| s.record_decision(input).map_err(err))
+pub fn approve_plan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan_id: String,
+    auto_run: Option<bool>,
+) -> Result<Plan, String> {
+    state.approve_plan(&plan_id, auto_run.unwrap_or(false), sink(&app))
 }
 
 #[tauri::command]
-pub fn upsert_term(state: State<'_, AppState>, input: NewTerm) -> Result<GlossaryTerm, String> {
-    with_store(&state, |s| s.upsert_term(input).map_err(err))
+pub fn run_plan_autonomous(app: AppHandle, state: State<'_, AppState>, plan_id: String) -> Result<RunStarted, String> {
+    state.spawn_run(&plan_id, sink(&app))
 }
+
+#[tauri::command]
+pub fn get_worker_runs(
+    state: State<'_, AppState>,
+    project_id: String,
+    plan_id: Option<String>,
+) -> Result<Vec<WorkerRun>, String> {
+    state.with_store(|s| s.list_worker_runs(&project_id, plan_id.as_deref()).map_err(err))
+}
+
+#[tauri::command]
+pub fn get_overseer_context(state: State<'_, AppState>, plan_id: String) -> Result<OverseerContext, String> {
+    state.get_overseer_context(&plan_id)
+}
+
+// ---------------------------------------------------------------------------
+// Memory & Q&A
+// ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub fn search_memory(
@@ -70,26 +338,72 @@ pub fn search_memory(
     project_hint: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<SearchHit>, String> {
-    with_store(&state, |s| {
+    state.with_store(|s| {
         s.search_cross_project(&query, project_hint.as_deref(), limit.unwrap_or(20))
             .map_err(err)
     })
 }
 
 #[tauri::command]
-pub async fn daihon_snapshot(project_root: String) -> Result<DaihonSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || DaihonClient::new(project_root).snapshot())
-        .await
-        .map_err(err)?
-        .map_err(err)
+pub fn record_decision(state: State<'_, AppState>, input: NewDecision) -> Result<Decision, String> {
+    state.with_store(|s| s.record_decision(input).map_err(err))
 }
 
 #[tauri::command]
-pub fn context_graph(
-    state: State<'_, AppState>,
-    filter: Option<GraphFilter>,
-) -> Result<ContextGraph, String> {
-    with_store(&state, |s| {
+pub fn record_term(state: State<'_, AppState>, input: NewTerm) -> Result<GlossaryTerm, String> {
+    state.with_store(|s| s.upsert_term(input).map_err(err))
+}
+
+#[tauri::command]
+pub fn list_decisions(state: State<'_, AppState>, project_id: Option<String>) -> Result<Vec<Decision>, String> {
+    state.with_store(|s| match project_id {
+        Some(p) => s.list_decisions(&p).map_err(err),
+        None => s.list_all_decisions().map_err(err),
+    })
+}
+
+#[tauri::command]
+pub fn list_terms(state: State<'_, AppState>, project_id: Option<String>) -> Result<Vec<GlossaryTerm>, String> {
+    state.with_store(|s| match project_id {
+        Some(p) => s.list_terms(&p).map_err(err),
+        None => s.list_all_terms().map_err(err),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Daihon & context graph
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_daihon_snapshot(app: AppHandle, project_root: String) -> Result<DaihonSnapshot, String> {
+    use tauri::Manager;
+    let binary = app.state::<AppState>().settings()?.daihon_binary;
+    blocking(move || DaihonClient::new(project_root).with_binary(binary).snapshot().map_err(err)).await
+}
+
+#[tauri::command]
+pub async fn run_daihon_watch(
+    app: AppHandle,
+    project_root: String,
+    scenario: Option<String>,
+) -> Result<WatchOutcome, String> {
+    use tauri::Manager;
+    let binary = app.state::<AppState>().settings()?.daihon_binary;
+    blocking(move || {
+        DaihonClient::new(project_root)
+            .with_binary(binary)
+            .watch(&WatchOptions {
+                scenario,
+                dry_run_notify: false,
+            })
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_context_graph(state: State<'_, AppState>, filter: Option<GraphFilter>) -> Result<ContextGraph, String> {
+    state.with_store(|s| {
         let (snapshots, _failed) =
             graph::load_project_snapshots(s, crate::daihon::SnapshotMode::FilesOnly).map_err(err)?;
         let g = graph::build_context_graph(s, &snapshots).map_err(err)?;
@@ -98,4 +412,18 @@ pub fn context_graph(
             None => g,
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> {
+    Ok(state.settings()?.view())
+}
+
+#[tauri::command]
+pub fn update_settings(state: State<'_, AppState>, patch: serde_json::Value) -> Result<SettingsView, String> {
+    state.update_settings(&patch)
 }
