@@ -3,7 +3,7 @@ import { Check, Info, Loader2, Play, ShieldCheck, Workflow, X } from "lucide-rea
 import { planDetails, type Plan, type PlanStep } from "../api";
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
-import Markdown from "./Markdown";
+import Markdown, { inline } from "./Markdown";
 import { describeCommand, formatApproachMarkdown, type CommandKind } from "./planFormat";
 
 export const PLAN_STATUS_LABEL: Record<string, string> = {
@@ -108,7 +108,7 @@ function CommandList({ commands, purposes }: { commands: PlannedCommand[]; purpo
             <span className="command-no" aria-hidden="true">
               {i + 1}
             </span>
-            <span className={`command-kind kind-${c.kind}`}>{c.kind === "verify" ? "自動検証" : "利用例"}</span>
+            <span className={`command-kind kind-${c.kind}`}>{c.kind === "verify" ? "自動検証" : "完成後検証"}</span>
             <code className="command-text">{c.command}</code>
             <span className="command-info" aria-hidden="true">
               <Info size={13} />
@@ -151,7 +151,7 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
       <header className="plan-card-head">
         <div>
           <p className="eyebrow">実装プラン</p>
-          <h3>{plan.goal}</h3>
+          <h3>{inline(plan.goal)}</h3>
         </div>
         <span className={`status-pill pill-${plan.status}`}>{PLAN_STATUS_LABEL[plan.status] ?? plan.status}</span>
       </header>
@@ -161,7 +161,7 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
           Daihon 連携済み: <code>{linked}</code>
         </p>
       )}
-      {plan.summary && <p className="plan-summary">{plan.summary}</p>}
+      {plan.summary && <p className="plan-summary">{inline(plan.summary)}</p>}
       {plan.approach && (
         <div className="plan-approach" data-testid="plan-approach">
           <span className="label">方針</span>
@@ -189,11 +189,11 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
               <StepMarker step={s} />
               <div className="plan-step-body">
                 <div className="plan-step-title">
-                  <span className="plan-step-name">{s.title}</span>
+                  <span className="plan-step-name">{inline(s.title)}</span>
                   <AgentBadge agent={s.assigned_agent} role="担当" />
                 </div>
-                {s.routing_reason && <p className="routing-reason">選定理由: {s.routing_reason}</p>}
-                {s.result_summary && s.status === "completed" && <p className="step-result">{s.result_summary}</p>}
+                {s.routing_reason && <p className="routing-reason">選定理由: {inline(s.routing_reason)}</p>}
+                {s.result_summary && s.status === "completed" && <p className="step-result">{inline(s.result_summary)}</p>}
               </div>
             </li>
           ))}
@@ -203,9 +203,9 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
         <div className="plan-commands">
           <div className="plan-commands-head">
             <span className="label">
-              <ShieldCheck size={13} aria-hidden="true" /> 完成後に自動実行する検証コマンド
+              <ShieldCheck size={13} aria-hidden="true" /> 完成後に検証で使用するコマンド
             </span>
-            <span className="hint">上から順に実行・行にカーソルを合わせると意図を表示</span>
+            <span className="hint">自動検証 → 完成後検証（基本動作チェック）の順に実行・カーソルで意図を表示</span>
           </div>
           <CommandList commands={commands} purposes={details.command_purposes} />
         </div>

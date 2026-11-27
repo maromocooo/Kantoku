@@ -20,8 +20,9 @@ use crate::process::{self, tail_lines, CommandSpec};
 
 /// Programs that may be invoked by name (build / test tooling).
 pub const ALLOWED_PROGRAMS: &[&str] = &[
-    "sh", "bash", "zsh", "make", "cargo", "npm", "pnpm", "yarn", "bun", "deno", "node", "python3",
-    "python", "pytest", "go", "swift", "ruby", "bundle", "rake", "gradle", "mvn", "dotnet",
+    "sh", "bash", "zsh", "make", "just", "cargo", "npm", "pnpm", "yarn", "bun", "deno", "node",
+    "uv", "poetry", "pip", "pip3", "python3", "python", "pytest", "ruff", "mypy", "ffmpeg",
+    "ffprobe", "go", "swift", "ruby", "bundle", "rake", "gradle", "mvn", "dotnet",
 ];
 
 const FORBIDDEN_CHARS: &[char] = &[
@@ -254,6 +255,8 @@ mod tests {
         assert_eq!(validate_command("./greet.sh Kantoku", d.path()).unwrap(), ["./greet.sh", "Kantoku"]);
         assert!(validate_command("sh tests/t.sh", d.path()).is_ok());
         assert!(validate_command("cargo test --all", d.path()).is_ok());
+        assert!(validate_command("uv sync", d.path()).is_ok());
+        assert!(validate_command("uv run pytest -q", d.path()).is_ok());
         assert!(validate_command("tests/t.sh", d.path()).is_ok());
     }
 

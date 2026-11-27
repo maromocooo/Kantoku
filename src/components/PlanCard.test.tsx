@@ -70,6 +70,22 @@ describe("PlanCard — approach", () => {
 });
 
 describe("PlanCard — verification commands", () => {
+  it("renders inline code pills inside goal, summary, and step titles", () => {
+    render(
+      <PlanCard
+        plan={plan({
+          goal: "Daihon の `veilvoice-stream-video-e2e` を通す",
+          summary: "未達シナリオ `veilvoice-stream-video-e2e` を本筋にします。",
+        })}
+      />,
+    );
+    const heading = screen.getByRole("heading", { level: 3 });
+    expect(heading.querySelector("code")?.textContent).toBe("veilvoice-stream-video-e2e");
+    expect(heading.textContent).not.toContain("`");
+    const summaryEl = screen.getByText(/未達シナリオ/).closest("p")!;
+    expect(summaryEl.querySelector("code")?.textContent).toBe("veilvoice-stream-video-e2e");
+  });
+
   it("lists commands top to bottom as a numbered <ol>, verification first, then usage", () => {
     render(<PlanCard plan={plan()} />);
     const list = screen.getByRole("list", { name: "検証コマンド（実行順）" });
@@ -82,7 +98,7 @@ describe("PlanCard — verification commands", () => {
       "uv run voicekit devices",
     ]);
     expect(rows.map((r) => r.querySelector(".command-no")?.textContent)).toEqual(["1", "2", "3", "4"]);
-    expect(rows.map((r) => r.querySelector(".command-kind")?.textContent)).toEqual(["自動検証", "自動検証", "自動検証", "利用例"]);
+    expect(rows.map((r) => r.querySelector(".command-kind")?.textContent)).toEqual(["自動検証", "自動検証", "自動検証", "完成後検証"]);
     expect(within(rows[0]).getByRole("button", { name: "コマンド 1 をコピー" })).toBeInTheDocument();
   });
 

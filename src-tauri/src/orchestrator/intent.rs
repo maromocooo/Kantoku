@@ -25,6 +25,10 @@ const QUESTION_MARKERS: &[&str] = &[
 const STRONG_QUESTION_MARKERS: &[&str] = &[
     "どういう意味", "だっけ", "でしたっけ", "って何", "ってなに", "とは何", "とはなに", "理由は", "経緯",
 ];
+const MEMORY_LOOKUP_MARKERS: &[&str] = &[
+    "プロジェクト", "だっけ", "でしたっけ", "どういう意味", "って何", "ってなに", "とは何", "とはなに",
+    "理由は", "経緯", "背景", "決めた理由", "選んだ理由", "what is", "what's", "meaning",
+];
 const DEV_MARKERS: &[&str] = &[
     "欲しい", "ほしい", "作って", "作りたい", "つくって", "実装して", "追加して", "開発して", "作成して",
     "構築して", "を作る", "を実装", "build me", "i want", "i need", "please build", "please create",
@@ -56,7 +60,10 @@ pub fn classify_intent(text: &str, plan_pending: bool) -> Intent {
     let dev = has_any(&t, DEV_MARKERS);
     let question = has_any(&t, QUESTION_MARKERS);
     if question && (!dev || (is_question_form && has_any(&t, STRONG_QUESTION_MARKERS))) {
-        return Intent::MemoryQuestion;
+        if !plan_pending || has_any(&t, MEMORY_LOOKUP_MARKERS) {
+            return Intent::MemoryQuestion;
+        }
+        return Intent::RefinePlan;
     }
     if dev {
         return if plan_pending && !has_any(&t, &["別の", "新しく", "新規"]) {
@@ -90,6 +97,16 @@ mod tests {
         assert_eq!(classify_intent("OK、このプランで進めて", true), Intent::ApprovePlan);
         assert_eq!(classify_intent("承認します", false), Intent::Chat);
         assert_eq!(classify_intent("ステップ 3 は不要です", true), Intent::RefinePlan);
+        assert_eq!(classify_intent("なぜ Python を使うの？", true), Intent::RefinePlan);
+        assert_eq!(classify_intent("ステップ 3 について教えて", true), Intent::RefinePlan);
+        assert_eq!(
+            classify_intent("設定の永続化を SQLite にした理由は？", true),
+            Intent::MemoryQuestion
+        );
+        assert_eq!(
+            classify_intent("seguito プロジェクトのト書きってどういう意味だっけ？", true),
+            Intent::MemoryQuestion
+        );
         assert_eq!(classify_intent("こんにちは", false), Intent::Chat);
         assert_eq!(
             classify_intent("ト書きを表示する機能が欲しいけど、ト書きってどういう意味だっけ？", false),
