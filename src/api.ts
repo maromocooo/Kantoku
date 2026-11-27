@@ -440,6 +440,8 @@ export interface ModelOption {
   id: string;
   label: string;
   source: "cli" | "cache" | "builtin" | string;
+  /** Supported `--effort` levels when known (`[]` = fixed by the model). */
+  efforts?: string[] | null;
 }
 
 export interface ModelCatalog {

@@ -26,6 +26,10 @@ pub struct ModelOption {
     pub label: String,
     /// `"cli"`, `"cache"` or `"builtin"`.
     pub source: String,
+    /// Supported `--effort` levels when known. `None` = use the CLI's general
+    /// effort list; `Some([])` = effort is fixed by the model itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,11 +39,23 @@ pub struct ModelCatalog {
     pub agy: Vec<ModelOption>,
 }
 
+const EFFORT_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
 fn opt(id: &str, label: &str, source: &str) -> ModelOption {
     ModelOption {
         id: id.into(),
         label: label.into(),
         source: source.into(),
+        efforts: None,
+    }
+}
+
+fn opt_with_efforts(id: &str, label: &str, source: &str, efforts: &[&str]) -> ModelOption {
+    ModelOption {
+        id: id.into(),
+        label: label.into(),
+        source: source.into(),
+        efforts: Some(efforts.iter().map(|e| (*e).to_string()).collect()),
     }
 }
 
@@ -73,16 +89,60 @@ pub fn builtin_codex_models() -> Vec<ModelOption> {
 
 pub fn builtin_agy_models() -> Vec<ModelOption> {
     vec![
-        opt("gemini-4-neon-high", "Gemini 4 Neon (High)（gemini-4-neon-high）", "builtin"),
-        opt("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)（gemini-4-neon-xhigh）", "builtin"),
-        opt("gemini-4-neon-medium", "Gemini 4 Neon (Medium)（gemini-4-neon-medium）", "builtin"),
-        opt("gemini-4-carbon-high", "Gemini 4 Carbon (High)（gemini-4-carbon-high）", "builtin"),
-        opt("gemini-4-argon-high", "Gemini 4 Argon (High)（gemini-4-argon-high）", "builtin"),
-        opt("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)（gemini-4-hydrogen-high）", "builtin"),
-        opt("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)（gemini-3.8-flash-high）", "builtin"),
-        opt("claude-opus-5-5-high", "Claude Opus 5.5 (High)（claude-opus-5-5-high）", "builtin"),
-        opt("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)（claude-sonnet-5-5-high）", "builtin"),
-        opt("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)（gpt-oss-120b-medium）", "builtin"),
+        opt_with_efforts(
+            "gemini-4-neon",
+            "Gemini 4 Neon（gemini-4-neon）",
+            "builtin",
+            &["low", "medium", "high", "xhigh"],
+        ),
+        opt_with_efforts(
+            "gemini-4-carbon",
+            "Gemini 4 Carbon（gemini-4-carbon）",
+            "builtin",
+            &["low", "medium", "high"],
+        ),
+        opt_with_efforts(
+            "gemini-4-argon",
+            "Gemini 4 Argon（gemini-4-argon）",
+            "builtin",
+            &["low", "medium", "high"],
+        ),
+        opt_with_efforts(
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen（gemini-4-hydrogen）",
+            "builtin",
+            &["low", "medium", "high", "xhigh"],
+        ),
+        opt_with_efforts(
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash（gemini-3.8-flash）",
+            "builtin",
+            &["low", "medium", "high"],
+        ),
+        opt_with_efforts(
+            "claude-opus-5-5",
+            "Claude Opus 5.5（claude-opus-5-5）",
+            "builtin",
+            &["low", "medium", "high"],
+        ),
+        opt_with_efforts(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5（claude-sonnet-5-5）",
+            "builtin",
+            &["low", "medium", "high"],
+        ),
+        opt_with_efforts(
+            "gemini-pro-orchestrator-neon",
+            "Orchestrator (Neon)（gemini-pro-orchestrator-neon）",
+            "builtin",
+            &[],
+        ),
+        opt_with_efforts(
+            "gpt-oss-120b-medium",
+            "GPT-OSS 120B (Medium)（gpt-oss-120b-medium）",
+            "builtin",
+            &[],
+        ),
     ]
 }
 
@@ -133,11 +193,44 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Parse `<agy> models` output. Handles `\r` spinner overwrites on the first
-/// model line (e.g. `\r⠋ Fetching...\rgemini-4-neon-high  Gemini 4 Neon (High)`).
+fn split_effort_suffix(id: &str, display: &str) -> Option<(String, String, &'static str)> {
+    for &effort in EFFORT_ORDER {
+        let suffix = format!("-{effort}");
+        let Some(base_id) = id.strip_suffix(&suffix).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let paren = format!("({effort})");
+        let trimmed = display.trim();
+        let base_display = if trimmed.len() > paren.len()
+            && trimmed[trimmed.len() - paren.len()..].eq_ignore_ascii_case(&paren)
+        {
+            trimmed[..trimmed.len() - paren.len()].trim()
+        } else {
+            continue;
+        };
+        if !base_display.is_empty() {
+            return Some((base_id.to_string(), base_display.to_string(), effort));
+        }
+    }
+    None
+}
+
+/// Parse `<agy> models` output.
+///
+/// * Handles `\r` spinner overwrites on the first model line.
+/// * Collapses expanded `(model × effort)` variants (e.g. `gemini-4-neon-low` /
+///   `-medium` / `-high` / `-xhigh`) into a single base model (`gemini-4-neon`)
+///   with `efforts` populated, since `agy --model <base> --effort <level>`
+///   accepts model and effort separately.
+/// * Single-variant / fixed models (e.g. `gemini-pro-orchestrator-neon`,
+///   `gpt-oss-120b-medium`) stay as-is with `efforts: Some([])`.
 pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOption> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    struct RawEntry {
+        id: String,
+        display: String,
+    }
+    let mut raw_entries = Vec::new();
+    let mut seen_raw = HashSet::new();
     for raw_line in stdout.lines() {
         let segment = raw_line
             .split('\r')
@@ -159,11 +252,59 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOption> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
             && id.bytes().any(|b| b.is_ascii_alphanumeric())
             && !matches!(id.to_ascii_lowercase().as_str(), "usage" | "error" | "available" | "fetching");
-        if !valid_id || display.is_none() {
+        let Some(display) = display else {
+            continue;
+        };
+        if !valid_id {
             continue;
         }
-        if seen.insert(id.to_string()) {
-            out.push(opt(id, &format_label(display, id), "cli"));
+        if seen_raw.insert(id.to_string()) {
+            raw_entries.push(RawEntry {
+                id: id.to_string(),
+                display: display.to_string(),
+            });
+        }
+    }
+
+    // Group entries that share a base model ID across multiple effort suffixes.
+    let mut group_efforts: std::collections::HashMap<String, Vec<&'static str>> = std::collections::HashMap::new();
+    for e in &raw_entries {
+        if let Some((base_id, _, effort)) = split_effort_suffix(&e.id, &e.display) {
+            let list = group_efforts.entry(base_id).or_default();
+            if !list.contains(&effort) {
+                list.push(effort);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut emitted = HashSet::new();
+    for e in raw_entries {
+        if let Some((base_id, base_display, _)) = split_effort_suffix(&e.id, &e.display) {
+            if let Some(efforts) = group_efforts.get(&base_id).filter(|v| v.len() >= 2) {
+                if emitted.insert(base_id.clone()) {
+                    let ordered: Vec<String> = EFFORT_ORDER
+                        .iter()
+                        .filter(|lvl| efforts.contains(lvl))
+                        .map(|lvl| (*lvl).to_string())
+                        .collect();
+                    out.push(ModelOption {
+                        label: format_label(Some(&base_display), &base_id),
+                        id: base_id,
+                        source: "cli".into(),
+                        efforts: Some(ordered),
+                    });
+                }
+                continue;
+            }
+        }
+        if emitted.insert(e.id.clone()) {
+            out.push(ModelOption {
+                label: format_label(Some(&e.display), &e.id),
+                id: e.id,
+                source: "cli".into(),
+                efforts: Some(Vec::new()),
+            });
         }
     }
     out
@@ -265,14 +406,25 @@ mod tests {
 
     #[test]
     fn parses_agy_models_output_with_spinner_frames() {
-        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\nclaude-opus-5-5-high           Claude Opus 5.5 (High)\n\x1b[32mgpt-oss-120b-medium\x1b[0m            GPT-OSS 120B (Medium)\n";
+        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\ngemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\ngemini-4-neon-low              Gemini 4 Neon (Low)\nclaude-opus-5-5-high           Claude Opus 5.5 (High)\nclaude-opus-5-5-medium         Claude Opus 5.5 (Medium)\ngemini-pro-orchestrator-neon   Orchestrator (Neon)\n\x1b[32mgpt-oss-120b-medium\x1b[0m            GPT-OSS 120B (Medium)\n";
         let list = parse_agy_models_output(raw);
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].id, "gemini-4-neon-high");
-        assert_eq!(list[0].label, "Gemini 4 Neon (High)（gemini-4-neon-high）");
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].id, "gemini-4-neon");
+        assert_eq!(list[0].label, "Gemini 4 Neon（gemini-4-neon）");
         assert_eq!(list[0].source, "cli");
-        assert_eq!(list[1].id, "claude-opus-5-5-high");
-        assert_eq!(list[2].id, "gpt-oss-120b-medium");
+        assert_eq!(
+            list[0].efforts.as_deref(),
+            Some(&["low".to_string(), "high".to_string(), "xhigh".to_string()][..])
+        );
+        assert_eq!(list[1].id, "claude-opus-5-5");
+        assert_eq!(
+            list[1].efforts.as_deref(),
+            Some(&["medium".to_string(), "high".to_string()][..])
+        );
+        assert_eq!(list[2].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(list[2].efforts.as_deref(), Some(&[][..]));
+        assert_eq!(list[3].id, "gpt-oss-120b-medium");
+        assert_eq!(list[3].efforts.as_deref(), Some(&[][..]));
     }
 
     #[test]
@@ -299,6 +451,6 @@ mod tests {
         assert!(c.claude.iter().any(|m| m.id == "claude-opus-5-5" && m.label.contains("5.5")));
         assert!(c.claude.iter().any(|m| m.id == "opus" && m.label.contains("5.5")));
         assert!(c.codex.iter().any(|m| m.id == "gpt-6.1-sol"));
-        assert!(c.agy.iter().any(|m| m.id == "gemini-4-neon-high"));
+        assert!(c.agy.iter().any(|m| m.id == "gemini-4-neon" && m.efforts.is_some()));
     }
 }

@@ -96,17 +96,29 @@ describe("settings view", () => {
     });
   });
 
-  it("loads live models from listAvailableModels into the dropdowns", async () => {
-    const { api } = fakeApi();
+  it("loads live models from listAvailableModels and restricts effort per agy model", async () => {
+    const { api, user } = setup();
     vi.spyOn(api, "listAvailableModels").mockResolvedValue({
       claude: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5（claude-opus-5-5）", source: "builtin" }],
       codex: [{ id: "gpt-6.2-preview", label: "GPT-6.2 Preview（gpt-6.2-preview）", source: "cache" }],
-      agy: [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)（gemini-4-neon-high）", source: "cli" }],
+      agy: [
+        { id: "gemini-4-neon", label: "Gemini 4 Neon（gemini-4-neon）", source: "cli", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)（gemini-pro-orchestrator-neon）", source: "cli", efforts: [] },
+      ],
     });
-    render(<SettingsScreen api={api} />);
+    await user.click(await screen.findByRole("button", { name: "モデル一覧を再取得" }));
     await waitFor(() =>
       expect(screen.getByRole("option", { name: "GPT-6.2 Preview（gpt-6.2-preview）" })).toBeInTheDocument(),
     );
+    await user.selectOptions(screen.getByLabelText("agy のモデル"), "gemini-4-neon");
+    await user.selectOptions(screen.getByLabelText("agy の effort"), "xhigh");
+    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent("--model gemini-4-neon --effort xhigh");
+
+    // Switching to a fixed-effort model clears & disables the effort select.
+    await user.selectOptions(screen.getByLabelText("agy のモデル"), "gemini-pro-orchestrator-neon");
+    expect(screen.getByLabelText("agy の effort")).toBeDisabled();
+    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent("--model gemini-pro-orchestrator-neon");
+    expect(screen.getByTestId("worker-preview-agy")).not.toHaveTextContent("--effort");
   });
 
   it("shows the Daihon auto-registration toggle (on by default) and saves it", async () => {

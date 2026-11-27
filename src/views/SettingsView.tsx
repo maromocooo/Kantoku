@@ -26,8 +26,21 @@ const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 const WORKER_META: Record<WorkerKind, { role: string; customPlaceholder: string; efforts: readonly string[] }> = {
   claude: { role: "設計・複数ファイル実装", customPlaceholder: "例: claude-opus-5-5", efforts: EFFORTS },
   codex: { role: "テスト・検証・差分修正", customPlaceholder: "例: gpt-6.1-sol", efforts: CODEX_EFFORTS },
-  agy: { role: "定型生成・調査・文書", customPlaceholder: "例: gemini-4-neon-high", efforts: EFFORTS },
+  agy: { role: "定型生成・調査・文書", customPlaceholder: "例: gemini-4-neon", efforts: EFFORTS },
 };
+
+/** Effort choices for a selected model (`fixed: true` when the model disallows `--effort`). */
+function effortsForModel(
+  modelId: string,
+  options: { id: string; efforts?: string[] | null }[],
+  fallback: readonly string[],
+): { fixed: boolean; choices: readonly string[] } {
+  const found = options.find((o) => o.id === modelId);
+  if (found && Array.isArray(found.efforts)) {
+    return { fixed: found.efforts.length === 0, choices: found.efforts };
+  }
+  return { fixed: false, choices: fallback };
+}
 
 function brainCliPreview(b: BrainSettings): string {
   const bin = b.cli_binary.trim() || b.cli_kind;
@@ -208,7 +221,24 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const cliPreview = brainCliPreview(b);
   const cliModelOptions =
     b.cli_kind === "codex" ? catalog.codex : b.cli_kind === "agy" ? catalog.agy : catalog.claude;
-  const cliEfforts = b.cli_kind === "codex" ? CODEX_EFFORTS : EFFORTS;
+  const cliEffortSpec = effortsForModel(
+    b.cli_model,
+    cliModelOptions,
+    b.cli_kind === "codex" ? CODEX_EFFORTS : EFFORTS,
+  );
+  const cliEffortOptions =
+    !cliEffortSpec.fixed && b.cli_effort && !cliEffortSpec.choices.includes(b.cli_effort)
+      ? [b.cli_effort, ...cliEffortSpec.choices]
+      : cliEffortSpec.choices;
+
+  function setCliModel(model: string) {
+    const spec = effortsForModel(model, cliModelOptions, b.cli_kind === "codex" ? CODEX_EFFORTS : EFFORTS);
+    const patch: Partial<BrainSettings> = { cli_model: model };
+    if (spec.fixed || (b.cli_effort && !spec.choices.includes(b.cli_effort))) {
+      patch.cli_effort = "";
+    }
+    setBrain(patch);
+  }
 
   function setCliKind(kind: BrainSettings["cli_kind"]) {
     const patch: Partial<BrainSettings> = { cli_kind: kind };
@@ -217,7 +247,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     }
     if (kind === "claude") patch.cli_model = catalog.claude[0]?.id ?? "claude-opus-5-5";
     else if (kind === "codex") patch.cli_model = catalog.codex[0]?.id ?? "gpt-6.1-sol";
-    else if (kind === "agy") patch.cli_model = catalog.agy[0]?.id ?? "gemini-4-neon-high";
+    else if (kind === "agy") patch.cli_model = catalog.agy[0]?.id ?? "gemini-4-neon";
     setBrain(patch);
   }
 
@@ -274,14 +304,19 @@ export default function SettingsScreen({ api, onSaved }: Props) {
                 allowDefault={true}
                 defaultLabel="CLI 既定"
                 customPlaceholder="例: claude-opus-5-5"
-                onChange={(v) => setBrain({ cli_model: v })}
+                onChange={setCliModel}
               />
             </label>
             <label>
               <span>effort</span>
-              <select aria-label="CLI effort" value={b.cli_effort} onChange={(e) => setBrain({ cli_effort: e.target.value })}>
-                <option value="">CLI 既定</option>
-                {cliEfforts.map((x) => (
+              <select
+                aria-label="CLI effort"
+                value={cliEffortSpec.fixed ? "" : b.cli_effort}
+                disabled={cliEffortSpec.fixed}
+                onChange={(e) => setBrain({ cli_effort: e.target.value })}
+              >
+                <option value="">{cliEffortSpec.fixed ? "モデル固定（指定不可）" : "CLI 既定"}</option>
+                {cliEffortOptions.map((x) => (
                   <option key={x} value={x}>
                     {x}
                   </option>
@@ -428,12 +463,25 @@ export default function SettingsScreen({ api, onSaved }: Props) {
                 : w === "codex"
                   ? (draft.workers.codex_effort ?? "")
                   : (draft.workers.agy_effort ?? "");
+            const effortSpec = effortsForModel(modelValue, catalog[w], meta.efforts);
             const effortOptions =
-              effortValue && !meta.efforts.includes(effortValue) ? [effortValue, ...meta.efforts] : meta.efforts;
+              !effortSpec.fixed && effortValue && !effortSpec.choices.includes(effortValue)
+                ? [effortValue, ...effortSpec.choices]
+                : effortSpec.choices;
             const setModel = (value: string) => {
-              if (w === "claude") setWorkers({ claude_model: value });
-              else if (w === "codex") setWorkers({ codex_model: value || null });
-              else setWorkers({ agy_model: value || null });
+              const nextSpec = effortsForModel(value, catalog[w], meta.efforts);
+              const clearEffort = nextSpec.fixed || (effortValue !== "" && !nextSpec.choices.includes(effortValue));
+              if (w === "claude") {
+                setWorkers(clearEffort ? { claude_model: value, claude_effort: "" } : { claude_model: value });
+              } else if (w === "codex") {
+                setWorkers(
+                  clearEffort ? { codex_model: value || null, codex_effort: null } : { codex_model: value || null },
+                );
+              } else {
+                setWorkers(
+                  clearEffort ? { agy_model: value || null, agy_effort: null } : { agy_model: value || null },
+                );
+              }
             };
             const setEffort = (value: string) => {
               if (w === "claude") setWorkers({ claude_effort: value });
@@ -485,8 +533,13 @@ export default function SettingsScreen({ api, onSaved }: Props) {
                 </label>
                 <label className="worker-field">
                   <span>effort</span>
-                  <select aria-label={`${w} の effort`} value={effortValue} onChange={(e) => setEffort(e.target.value)}>
-                    <option value="">CLI 既定</option>
+                  <select
+                    aria-label={`${w} の effort`}
+                    value={effortSpec.fixed ? "" : effortValue}
+                    disabled={effortSpec.fixed}
+                    onChange={(e) => setEffort(e.target.value)}
+                  >
+                    <option value="">{effortSpec.fixed ? "モデル固定（指定不可）" : "CLI 既定"}</option>
                     {effortOptions.map((x) => (
                       <option key={x} value={x}>
                         {x}
