@@ -3,6 +3,8 @@ import { Compass, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, Scrol
 import {
   errorText,
   planDetails,
+  type ActiveAgent,
+  type AgentRole,
   type FinalReport,
   type KantokuApi,
   type Message,
@@ -21,10 +23,9 @@ import ReportCard from "../components/ReportCard";
 import RunStatusBar, { type RunActivity, type VerificationProgress } from "../components/RunStatusBar";
 import Composer from "../components/Composer";
 import RuntimeLogDrawer, {
-  logFilterForSource,
   RuntimeLogToggle,
   ThinkingStatus,
-  type LogFilterKey,
+  type LogRoleFilter,
 } from "../components/RuntimeLogDrawer";
 
 interface Props {
@@ -35,8 +36,10 @@ interface Props {
   onSessionUsed?: (sessionId: string) => void;
   /** The "auto-register approved plans in Daihon" setting. */
   daihonAutoSync?: boolean;
-  /** Opens the runtime log drawer filtered to a specific agent source. */
-  logFocus?: { source: string; seq: number } | null;
+  /** Currently running agents (shown in the per-instance runtime log selector). */
+  activeAgents?: ActiveAgent[];
+  /** Opens the runtime log drawer pinned to one specific agent instance. */
+  logFocus?: { agentId: string; role: AgentRole; seq: number } | null;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -75,6 +78,7 @@ export default function ChatView({
   sessionId,
   onSessionUsed,
   daihonAutoSync = true,
+  activeAgents = [],
   logFocus = null,
 }: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
@@ -96,11 +100,13 @@ export default function ChatView({
   // Behind-the-scenes runtime log (drawer closed by default).
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
-  const [logFilter, setLogFilter] = useState<LogFilterKey>("all");
+  const [logRoleFilter, setLogRoleFilter] = useState<LogRoleFilter>("all");
+  const [logAgentId, setLogAgentId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!logFocus) return;
-    setLogFilter(logFilterForSource(logFocus.source));
+    setLogRoleFilter(logFocus.role);
+    setLogAgentId(logFocus.agentId);
     setLogsOpen(true);
   }, [logFocus]);
   // The in-flight send: when it started and the last log id before it.
@@ -570,8 +576,11 @@ export default function ChatView({
         <RuntimeLogDrawer
           open={logsOpen}
           logs={logs}
-          filter={logFilter}
-          onFilterChange={setLogFilter}
+          activeAgents={activeAgents}
+          roleFilter={logRoleFilter}
+          onRoleFilterChange={setLogRoleFilter}
+          agentIdFilter={logAgentId}
+          onAgentIdFilterChange={setLogAgentId}
           onClose={() => setLogsOpen(false)}
           onClear={() => void clearLogs()}
         />

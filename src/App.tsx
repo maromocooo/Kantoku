@@ -43,7 +43,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [activeAgents, setActiveAgents] = useState<ActiveAgent[]>([]);
-  const [logFocus, setLogFocus] = useState<{ source: string; seq: number } | null>(null);
+  const [logFocus, setLogFocus] = useState<{ agentId: string; role: ActiveAgent["role"]; seq: number } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -193,8 +193,8 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
           <div className="main-head-right">
             <ActiveAgentsPopover
               agents={activeAgents}
-              onInspectLogs={(source) => {
-                setLogFocus({ source, seq: Date.now() });
+              onInspectLogs={(agent) => {
+                setLogFocus({ agentId: agent.id, role: agent.role, seq: Date.now() });
                 setView("chat");
               }}
             />
@@ -236,6 +236,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 sessionId={sessionId}
                 onSessionUsed={onSessionUsed}
                 daihonAutoSync={settings?.settings.daihon_auto_sync ?? true}
+                activeAgents={activeAgents}
                 logFocus={logFocus}
               />
             )

@@ -12,6 +12,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::runtime_log::{enter_log_scope, LogScope, LogScopeGuard};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
@@ -23,6 +25,16 @@ pub enum AgentRole {
 }
 
 impl AgentRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentRole::Overseer => "overseer",
+            AgentRole::Worker => "worker",
+            AgentRole::Subagent => "subagent",
+            AgentRole::Verify => "verify",
+            AgentRole::Daihon => "daihon",
+        }
+    }
+
     pub fn label_ja(self) -> &'static str {
         match self {
             AgentRole::Overseer => "俯瞰",
@@ -124,6 +136,16 @@ impl ActiveAgentRegistry {
             started_at: Utc::now().to_rfc3339(),
         };
         let id = entry.id.clone();
+        let label = if entry.agent == entry.role.as_str() {
+            format!("[{}] {}", entry.role.label_ja(), entry.task)
+        } else {
+            format!("[{} / {}] {}", entry.role.label_ja(), entry.agent, entry.task)
+        };
+        let log_scope = enter_log_scope(LogScope {
+            agent_id: id.clone(),
+            agent_role: entry.role.as_str().to_string(),
+            agent_label: label,
+        });
         let snapshot = {
             let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             g.push(entry);
@@ -133,6 +155,7 @@ impl ActiveAgentRegistry {
         ActiveAgentGuard {
             registry: Arc::clone(self),
             id,
+            _log_scope: log_scope,
         }
     }
 
@@ -176,10 +199,11 @@ impl ActiveAgentRegistry {
     }
 }
 
-/// RAII handle that removes the active agent entry when dropped.
+/// RAII handle that removes the active agent entry and pops its log scope when dropped.
 pub struct ActiveAgentGuard {
     registry: Arc<ActiveAgentRegistry>,
     id: String,
+    _log_scope: LogScopeGuard,
 }
 
 impl ActiveAgentGuard {
@@ -233,5 +257,59 @@ mod tests {
         }
         assert!(reg.list().is_empty());
         assert_eq!(notifications.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn guard_stamps_distinct_agent_ids_on_runtime_logs_per_thread() {
+        use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogger};
+
+        let reg = Arc::new(ActiveAgentRegistry::new("in_app"));
+        let buf = Arc::new(RuntimeLogBuffer::default());
+        let logger = RuntimeLogger::new(buf.clone());
+
+        let r1 = reg.clone();
+        let l1 = logger.clone();
+        let t1 = std::thread::spawn(move || {
+            let g = r1.register(ActiveAgentSpec {
+                role: AgentRole::Worker,
+                agent: "claude".into(),
+                log_source: "worker:claude".into(),
+                project_id: Some("p1".into()),
+                project_name: Some("demo".into()),
+                task: "Step 1/2「設計」".into(),
+            });
+            l1.info("worker:claude", "worker line");
+            g.id().to_string()
+        });
+
+        let r2 = reg.clone();
+        let l2 = logger.clone();
+        let t2 = std::thread::spawn(move || {
+            let g = r2.register(ActiveAgentSpec {
+                role: AgentRole::Subagent,
+                agent: "claude".into(),
+                log_source: "subagent:claude".into(),
+                project_id: Some("p1".into()),
+                project_name: Some("demo".into()),
+                task: "裏調査: 原因確認".into(),
+            });
+            l2.info("subagent:claude", "subagent line");
+            g.id().to_string()
+        });
+
+        let id1 = t1.join().unwrap();
+        let id2 = t2.join().unwrap();
+        assert_ne!(id1, id2);
+
+        let entries = buf.list();
+        assert_eq!(entries.len(), 2);
+        let worker_entry = entries.iter().find(|e| e.message == "worker line").unwrap();
+        let sub_entry = entries.iter().find(|e| e.message == "subagent line").unwrap();
+        assert_eq!(worker_entry.agent_id.as_deref(), Some(id1.as_str()));
+        assert_eq!(worker_entry.agent_role.as_deref(), Some("worker"));
+        assert!(worker_entry.agent_label.as_deref().unwrap().contains("[作業 / claude]"));
+        assert_eq!(sub_entry.agent_id.as_deref(), Some(id2.as_str()));
+        assert_eq!(sub_entry.agent_role.as_deref(), Some("subagent"));
+        assert!(sub_entry.agent_label.as_deref().unwrap().contains("[裏調査 / claude]"));
     }
 }

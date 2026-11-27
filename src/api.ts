@@ -507,6 +507,12 @@ export interface RuntimeLogEntry {
   source: string;
   message: string;
   elapsed_secs?: number | null;
+  /** Unique ID of the live agent instance that produced this log line. */
+  agent_id?: string | null;
+  /** Canonical non-overlapping role (`overseer`, `worker`, `subagent`, `verify`, `daihon`). */
+  agent_role?: AgentRole | string | null;
+  /** Human-readable instance label (e.g. `[作業 / claude] Step 1/6「設計」`). */
+  agent_label?: string | null;
 }
 
 export type AgentRole = "overseer" | "worker" | "subagent" | "verify" | "daihon";

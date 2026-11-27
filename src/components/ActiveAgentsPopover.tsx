@@ -32,7 +32,7 @@ function elapsedSince(startedAt: string, nowMs: number): string {
 
 interface Props {
   agents: ActiveAgent[];
-  onInspectLogs: (logSource: string) => void;
+  onInspectLogs: (agent: ActiveAgent) => void;
 }
 
 /**
@@ -153,7 +153,7 @@ export default function ActiveAgentsPopover({ agents, onInspectLogs }: Props) {
                         className="active-agent-log-btn"
                         onClick={() => {
                           setOpen(false);
-                          onInspectLogs(a.log_source);
+                          onInspectLogs(a);
                         }}
                       >
                         <ScrollText size={11} aria-hidden="true" />

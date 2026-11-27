@@ -1572,14 +1572,70 @@ input[type="radio"] {
   gap: 2px;
 }
 
+.runtime-log-controls {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
 .runtime-log-tabs {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
   padding: 5px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+}
+
+.runtime-instance-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.runtime-instance-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.runtime-instance-select {
+  flex: 1;
+  min-width: 0;
+  width: auto !important;
+  max-width: 100%;
+  padding: 3px 8px !important;
+  font-size: 11.5px;
+  border-radius: 7px;
+  background: var(--bg-elev);
+  color: var(--text);
+}
+
+.runtime-instance-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.runtime-instance-clear:hover {
+  border-color: var(--accent);
 }
 
 .runtime-log-tab {

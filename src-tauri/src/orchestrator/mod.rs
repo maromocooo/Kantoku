@@ -905,7 +905,6 @@ impl Orchestrator {
                 timeout: self.config.worker_timeout,
             },
         );
-        drop(_guard);
 
         let took = Duration::from_millis(result.duration_ms);
         if result.success {
@@ -933,6 +932,7 @@ impl Orchestrator {
                 Some(took),
             );
         }
+        drop(_guard);
 
         let summary = result
             .markers
@@ -1649,7 +1649,6 @@ impl Orchestrator {
                     timeout: self.config.worker_timeout,
                 },
             );
-            drop(_worker_guard);
             let took = Duration::from_millis(result.duration_ms);
             if result.success {
                 self.logger.log(
@@ -1681,6 +1680,7 @@ impl Orchestrator {
                     Some(took),
                 );
             }
+            drop(_worker_guard);
             self.db(|s| {
                 s.complete_worker_run(
                     &run.id,
@@ -1899,6 +1899,17 @@ impl Orchestrator {
         let collected =
             verify::collect_commands_detailed(&details.verification_commands, &wv, &details.usage_commands, &wu, root);
         let total = collected.commands.len();
+        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+        let verify_guard = (total > 0).then(|| {
+            self.active_agents.register(ActiveAgentSpec {
+                role: AgentRole::Verify,
+                agent: "verify".into(),
+                log_source: "verify".into(),
+                project_id: Some(plan.project_id.clone()),
+                project_name: project_name.clone(),
+                task: format!("成果物の自動検証（{total} 件）"),
+            })
+        });
         self.logger.info("verify", format!("検証コマンドを {total} 件実行します"));
         for r in &collected.rejected {
             self.logger.warn("verify", format!("安全確認で未実行: `{}` — {}", r.command, r.reason));
@@ -1906,18 +1917,12 @@ impl Orchestrator {
         for m in &collected.manual_usage {
             self.logger.info("verify", format!("手動確認用（自動実行対象外）: `{}` — {}", m.command, m.reason));
         }
-        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
         let mut results = Vec::with_capacity(total);
         for (idx, cmd) in collected.commands.iter().enumerate() {
             let index = idx + 1;
-            let _verify_guard = self.active_agents.register(ActiveAgentSpec {
-                role: AgentRole::Verify,
-                agent: "verify".into(),
-                log_source: "verify".into(),
-                project_id: Some(plan.project_id.clone()),
-                project_name: project_name.clone(),
-                task: format!("検証 ({index}/{total}): {}", cmd.command),
-            });
+            if let Some(g) = &verify_guard {
+                g.update_task(format!("検証 ({index}/{total}): {}", cmd.command));
+            }
             self.logger.info(
                 "verify",
                 format!("検証中 ({index}/{total}): `{}`（{}）", cmd.command, cmd.purpose),
@@ -1930,7 +1935,6 @@ impl Orchestrator {
                 purpose: cmd.purpose.clone(),
             });
             let r = verify::run_command(cmd, root, self.config.verify_timeout, self.config.usage_timeout);
-            drop(_verify_guard);
             let took = Duration::from_millis(r.duration_ms);
             let err_hint = if r.success {
                 String::new()
@@ -1962,6 +1966,7 @@ impl Orchestrator {
             });
             results.push(r);
         }
+        drop(verify_guard);
         let mut skipped: Vec<String> = collected
             .rejected
             .iter()

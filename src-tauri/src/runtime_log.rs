@@ -7,6 +7,7 @@
 //! the webview in real time through an optional listener
 //! ([`crate::orchestrator::OrchestratorEvent::RuntimeLog`]).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,46 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+
+/// Thread-local active agent context attached automatically to runtime logs
+/// emitted while an [`crate::active_agents::ActiveAgentGuard`] is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogScope {
+    pub agent_id: String,
+    pub agent_role: String,
+    pub agent_label: String,
+}
+
+thread_local! {
+    static LOG_SCOPES: RefCell<Vec<LogScope>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII handle that binds subsequent `RuntimeLogger` calls on this thread to a
+/// specific agent instance until dropped.
+pub struct LogScopeGuard {
+    agent_id: String,
+}
+
+pub fn enter_log_scope(scope: LogScope) -> LogScopeGuard {
+    let agent_id = scope.agent_id.clone();
+    LOG_SCOPES.with(|s| s.borrow_mut().push(scope));
+    LogScopeGuard { agent_id }
+}
+
+impl Drop for LogScopeGuard {
+    fn drop(&mut self) {
+        LOG_SCOPES.with(|s| {
+            let mut stack = s.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|x| x.agent_id == self.agent_id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+pub fn current_log_scope() -> Option<LogScope> {
+    LOG_SCOPES.with(|s| s.borrow().last().cloned())
+}
 
 /// How many entries the app keeps (oldest are dropped first).
 pub const RUNTIME_LOG_CAPACITY: usize = 200;
@@ -39,6 +80,15 @@ pub struct RuntimeLogEntry {
     /// Seconds since the operation the line belongs to started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_secs: Option<f64>,
+    /// Unique ID of the [`crate::active_agents::ActiveAgent`] instance that produced this line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Canonical role (`overseer`, `worker`, `subagent`, `verify`, `daihon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<String>,
+    /// Human-readable instance label (e.g. `[作業 / claude] Step 1/6「設計」`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
 }
 
 /// Bounded, thread-safe log storage.
@@ -70,6 +120,22 @@ impl RuntimeLogBuffer {
         message: &str,
         elapsed: Option<Duration>,
     ) -> RuntimeLogEntry {
+        let scope = current_log_scope();
+        self.push_with_scope(level, source, message, elapsed, scope)
+    }
+
+    pub fn push_with_scope(
+        &self,
+        level: LogLevel,
+        source: &str,
+        message: &str,
+        elapsed: Option<Duration>,
+        scope: Option<LogScope>,
+    ) -> RuntimeLogEntry {
+        let (agent_id, agent_role, agent_label) = match scope {
+            Some(s) => (Some(s.agent_id), Some(s.agent_role), Some(s.agent_label)),
+            None => (None, None, None),
+        };
         let entry = RuntimeLogEntry {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             timestamp: Utc::now().to_rfc3339(),
@@ -77,6 +143,9 @@ impl RuntimeLogBuffer {
             source: source.to_string(),
             message: message.to_string(),
             elapsed_secs: elapsed.map(|d| (d.as_secs_f64() * 10.0).round() / 10.0),
+            agent_id,
+            agent_role,
+            agent_label,
         };
         if let Ok(mut q) = self.entries.lock() {
             while q.len() >= self.capacity {

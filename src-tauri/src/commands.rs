@@ -616,11 +616,17 @@ pub fn spawn_daemon_event_bridge(
                         for ev in events {
                             cursor = cursor.max(ev.id);
                             if let OrchestratorEvent::RuntimeLog { entry } = &ev.event {
-                                runtime_logs.push(
+                                let scope = entry.agent_id.as_ref().map(|id| crate::runtime_log::LogScope {
+                                    agent_id: id.clone(),
+                                    agent_role: entry.agent_role.clone().unwrap_or_default(),
+                                    agent_label: entry.agent_label.clone().unwrap_or_default(),
+                                });
+                                runtime_logs.push_with_scope(
                                     entry.level,
                                     &entry.source,
                                     &entry.message,
                                     entry.elapsed_secs.map(std::time::Duration::from_secs_f64),
+                                    scope,
                                 );
                             }
                             let _ = app.emit(ORCHESTRATOR_EVENT, &ev.event);

@@ -3,11 +3,11 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ActiveAgent, RuntimeLogEntry } from "../api";
 import ActiveAgentsPopover from "./ActiveAgentsPopover";
-import RuntimeLogDrawer, { logFilterForSource } from "./RuntimeLogDrawer";
+import RuntimeLogDrawer, { roleForLogEntry } from "./RuntimeLogDrawer";
 
 const sampleAgents: ActiveAgent[] = [
   {
-    id: "a1",
+    id: "inst-worker-claude",
     role: "worker",
     agent: "claude",
     log_source: "worker:claude",
@@ -18,10 +18,10 @@ const sampleAgents: ActiveAgent[] = [
     started_at: new Date(Date.now() - 25_000).toISOString(),
   },
   {
-    id: "a2",
+    id: "inst-sub-claude",
     role: "subagent",
-    agent: "agy",
-    log_source: "subagent:agy",
+    agent: "claude",
+    log_source: "subagent:claude",
     project_id: "p1",
     project_name: "veilvoice",
     task: "裏調査: stream --dry-run のエラー原因",
@@ -42,7 +42,7 @@ describe("ActiveAgentsPopover", () => {
     expect(pop).toHaveTextContent("動いているエージェント・サブプロセスはありません");
   });
 
-  it("shows live count, hover tooltip summary, task details and jumps to that agent's log", async () => {
+  it("shows live count, hover tooltip summary, task details and passes the exact ActiveAgent instance", async () => {
     const user = userEvent.setup();
     const onInspect = vi.fn();
     render(<ActiveAgentsPopover agents={sampleAgents} onInspectLogs={onInspect} />);
@@ -60,40 +60,90 @@ describe("ActiveAgentsPopover", () => {
 
     const logButtons = within(pop).getAllByRole("button", { name: "このエージェントのログを見る" });
     await user.click(logButtons[1]);
-    expect(onInspect).toHaveBeenCalledWith("subagent:agy");
+    expect(onInspect).toHaveBeenCalledWith(sampleAgents[1]);
     expect(screen.queryByTestId("active-agents-popover")).toBeNull();
   });
 });
 
-describe("RuntimeLogDrawer per-agent filtering", () => {
+describe("RuntimeLogDrawer non-overlapping role tabs & per-instance filtering", () => {
   const logs: RuntimeLogEntry[] = [
-    { id: 1, timestamp: "2026-11-27T21:00:00+09:00", level: "info", source: "overseer/cli:claude", message: "思考開始" },
-    { id: 2, timestamp: "2026-11-27T21:00:02+09:00", level: "info", source: "worker:claude", message: "Step 1 起動" },
-    { id: 3, timestamp: "2026-11-27T21:00:05+09:00", level: "error", source: "subagent:agy", message: "裏調査タイムアウト" },
-    { id: 4, timestamp: "2026-11-27T21:00:06+09:00", level: "info", source: "verify", message: "pytest exit 0" },
+    {
+      id: 1,
+      timestamp: "2026-11-27T21:00:00+09:00",
+      level: "info",
+      source: "overseer/cli:claude",
+      message: "思考開始",
+      agent_id: "inst-overseer",
+      agent_role: "overseer",
+      agent_label: "[俯瞰 / claude] 会話を処理中",
+    },
+    {
+      id: 2,
+      timestamp: "2026-11-27T21:00:02+09:00",
+      level: "info",
+      source: "worker:claude",
+      message: "Step 3 実行中",
+      agent_id: "inst-worker-claude",
+      agent_role: "worker",
+      agent_label: "[作業 / claude] Step 3/6「音声変換」",
+    },
+    {
+      id: 3,
+      timestamp: "2026-11-27T21:00:05+09:00",
+      level: "error",
+      source: "subagent:claude",
+      message: "裏調査タイムアウト",
+      agent_id: "inst-sub-claude",
+      agent_role: "subagent",
+      agent_label: "[裏調査 / claude] 裏調査: stream --dry-run のエラー原因",
+    },
+    {
+      id: 4,
+      timestamp: "2026-11-27T21:00:06+09:00",
+      level: "info",
+      source: "verify",
+      message: "pytest exit 0",
+      agent_id: "inst-verify",
+      agent_role: "verify",
+      agent_label: "[検証] 成果物の自動検証（1 件）",
+    },
   ];
 
-  it("maps agent log sources and filters runtime log lines per agent tab", async () => {
-    expect(logFilterForSource("worker:claude")).toBe("claude");
-    expect(logFilterForSource("subagent:agy")).toBe("subagent");
-    expect(logFilterForSource("overseer/cli:claude")).toBe("overseer");
-    expect(logFilterForSource("verify")).toBe("verify");
+  it("assigns every log entry to exactly one role (no double counting) and separates multiple claude instances", async () => {
+    expect(roleForLogEntry({ source: "overseer/cli:claude" })).toBe("overseer");
+    expect(roleForLogEntry({ source: "worker:claude" })).toBe("worker");
+    expect(roleForLogEntry({ source: "subagent:claude" })).toBe("subagent");
+    expect(roleForLogEntry({ source: "verify" })).toBe("verify");
 
     const user = userEvent.setup();
-    render(<RuntimeLogDrawer open logs={logs} onClose={vi.fn()} onClear={vi.fn()} />);
+    render(
+      <RuntimeLogDrawer
+        open
+        logs={logs}
+        activeAgents={sampleAgents}
+        onClose={vi.fn()}
+        onClear={vi.fn()}
+      />,
+    );
 
     const region = screen.getByRole("region", { name: "実行ログ" });
-    expect(within(region).getAllByRole("listitem")).toHaveLength(4);
+    // Role tabs are mutually exclusive: 1 + 1 + 1 + 1 === 4 (no overlap!).
+    expect(within(region).getByRole("tab", { name: /すべて/ })).toHaveTextContent("4");
+    expect(within(region).getByRole("tab", { name: /俯瞰/ })).toHaveTextContent("1");
+    expect(within(region).getByRole("tab", { name: /作業/ })).toHaveTextContent("1");
+    expect(within(region).getByRole("tab", { name: /裏調査/ })).toHaveTextContent("1");
+    expect(within(region).getByRole("tab", { name: /検証/ })).toHaveTextContent("1");
 
-    await user.click(within(region).getByRole("tab", { name: /裏調査/ }));
+    // Pick ONE specific `claude` instance (the subagent) out of three distinct `claude` instances.
+    const select = within(region).getByLabelText("個別エージェントを選択");
+    await user.selectOptions(select, "inst-sub-claude");
     expect(within(region).getAllByRole("listitem")).toHaveLength(1);
     expect(within(region).getByText("裏調査タイムアウト")).toBeInTheDocument();
+    expect(within(region).queryByText("Step 3 実行中")).toBeNull();
+    expect(within(region).queryByText("思考開始")).toBeNull();
 
-    await user.click(within(region).getByRole("tab", { name: /検証/ }));
-    expect(within(region).getAllByRole("listitem")).toHaveLength(1);
-    expect(within(region).getByText("pytest exit 0")).toBeInTheDocument();
-
-    await user.click(within(region).getByRole("tab", { name: /すべて/ }));
+    // Clear instance pin returns to full list.
+    await user.click(within(region).getByRole("button", { name: /絞り込み解除/ }));
     expect(within(region).getAllByRole("listitem")).toHaveLength(4);
   });
 });
