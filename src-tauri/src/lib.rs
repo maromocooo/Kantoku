@@ -138,6 +138,7 @@ pub fn run() {
             // Daihon & context graph
             commands::get_daihon_snapshot,
             commands::run_daihon_watch,
+            commands::ensure_daihon_watch,
             commands::get_context_graph,
             // behind-the-scenes runtime log & active agents
             commands::get_runtime_logs,

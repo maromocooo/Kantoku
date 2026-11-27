@@ -368,6 +368,7 @@ export interface DaihonSnapshot {
   next_task: NextTask | null;
   latest_runs: unknown[];
   drift_warnings: DriftWarning[];
+  stale_scenarios?: string[];
   cli_error: string | null;
   captured_at: string;
 }
@@ -635,6 +636,7 @@ export interface KantokuApi {
   // Daihon & context graph
   getDaihonSnapshot(projectRoot: string): Promise<DaihonSnapshot>;
   runDaihonWatch(projectRoot: string, scenario?: string | null): Promise<WatchOutcome>;
+  ensureDaihonWatch(projectId: string): Promise<boolean>;
   getContextGraph(filter?: GraphFilter | null): Promise<ContextGraph>;
   // behind-the-scenes runtime log & active agents
   getRuntimeLogs(): Promise<RuntimeLogEntry[]>;
@@ -679,6 +681,7 @@ export const tauriApi: KantokuApi = {
   listTerms: (projectId = null) => invoke("list_terms", { projectId }),
   getDaihonSnapshot: (projectRoot) => invoke("get_daihon_snapshot", { projectRoot }),
   runDaihonWatch: (projectRoot, scenario = null) => invoke("run_daihon_watch", { projectRoot, scenario }),
+  ensureDaihonWatch: (projectId) => invoke("ensure_daihon_watch", { projectId }),
   getContextGraph: (filter = null) => invoke("get_context_graph", { filter }),
   getRuntimeLogs: () => invoke("get_runtime_logs"),
   clearRuntimeLogs: () => invoke("clear_runtime_logs"),
@@ -706,7 +709,7 @@ export function isTauri(): boolean {
 
 /** Events after which Daihon scenarios (and the graph built from them) changed. */
 export function changesDaihonScenarios(event: OrchestratorEvent): boolean {
-  return event.type === "daihon_synced";
+  return event.type === "daihon_synced" || event.type === "daihon_checked";
 }
 
 export function planDetails(plan: Plan | null | undefined): PlanDetails {

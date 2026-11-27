@@ -268,6 +268,10 @@ pub struct DaihonSnapshot {
     /// Latest run per scenario, ordered like `scenarios`.
     pub latest_runs: Vec<RunRecord>,
     pub drift_warnings: Vec<DriftWarning>,
+    /// Scenario IDs that are `pending` or modified more recently than their
+    /// last watch check (so background `daihon watch` should refresh them).
+    #[serde(default)]
+    pub stale_scenarios: Vec<String>,
     /// Why the CLI path was not used, when the snapshot fell back to files.
     pub cli_error: Option<String>,
     pub captured_at: String,
@@ -510,25 +514,59 @@ impl DaihonClient {
     /// Run `daihon watch` (a separate watcher agent verifies scenarios) and
     /// return the run records it produced.
     pub fn watch(&self, opts: &WatchOptions) -> Result<WatchOutcome> {
+        self.watch_with_progress(opts, &mut |_| {})
+    }
+
+    /// Like [`Self::watch`], streaming periodic heartbeats and stderr lines
+    /// while the watcher agent runs so the UI can show live progress.
+    pub fn watch_with_progress(
+        &self,
+        opts: &WatchOptions,
+        on_progress: &mut dyn FnMut(crate::process::ProcessProgress),
+    ) -> Result<WatchOutcome> {
         self.check_root()?;
         let before: HashSet<String> = run_file_names(&self.project_root)?.into_iter().collect();
-        let mut args = vec!["watch"];
+        let mut spec = crate::process::CommandSpec::new(self.binary.to_string_lossy().into_owned())
+            .arg("--workdir")
+            .arg(self.project_root.to_string_lossy().into_owned())
+            .arg("watch")
+            .cwd(&self.project_root);
+        let mut display_args = vec!["watch"];
         if let Some(id) = opts.scenario.as_deref() {
-            args.push("--scenario");
-            args.push(id);
+            spec = spec.arg("--scenario").arg(id);
+            display_args.push("--scenario");
+            display_args.push(id);
         }
         if opts.dry_run_notify {
-            args.push("--dry-run-notify");
+            spec = spec.arg("--dry-run-notify");
+            display_args.push("--dry-run-notify");
         }
-        let out = self.run_cli(&args, self.watch_timeout)?;
+        let out = crate::process::run_with_progress(
+            &spec,
+            self.watch_timeout,
+            Some(Duration::from_secs(15)),
+            on_progress,
+        )
+        .map_err(|e| match e {
+            crate::process::ProcessError::Spawn { program, source } => DaihonError::Spawn {
+                binary: program,
+                source,
+            },
+        })?;
+        if out.timed_out {
+            return Err(DaihonError::Timeout {
+                command: display_args.join(" "),
+                secs: self.watch_timeout.as_secs(),
+            });
+        }
         let new_runs = read_runs(&self.project_root)?
             .into_iter()
             .filter(|(name, _)| !before.contains(name))
             .map(|(_, r)| r)
             .collect();
         Ok(WatchOutcome {
-            success: out.code == Some(0),
-            exit_code: out.code,
+            success: out.exit_code == Some(0),
+            exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
             new_runs,
@@ -712,17 +750,57 @@ fn snapshot_from_files(root: &Path, cli_error: Option<String>) -> Result<DaihonS
     ))
 }
 
+fn scenario_file_modified_after_check(s: &ScenarioState) -> bool {
+    let Some(path) = s.path.as_deref() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let Some(checked_raw) = s.last_checked_at.as_deref() else {
+        return true;
+    };
+    let Ok(checked) = chrono::DateTime::parse_from_rfc3339(checked_raw) else {
+        return false;
+    };
+    let mtime_dt: chrono::DateTime<chrono::Utc> = mtime.into();
+    // Allow 2 seconds of slack for `daihon watch` writing the scenario file itself.
+    mtime_dt > checked.with_timezone(&chrono::Utc) + chrono::Duration::seconds(2)
+}
+
 fn assemble(
     root: &Path,
     source: SnapshotSource,
-    scenarios: Vec<ScenarioState>,
-    next_task: Option<NextTask>,
+    mut scenarios: Vec<ScenarioState>,
+    mut next_task: Option<NextTask>,
     runs: Vec<(String, RunRecord)>,
     cli_error: Option<String>,
 ) -> DaihonSnapshot {
     let mut latest: BTreeMap<String, RunRecord> = BTreeMap::new();
     for (_, r) in runs {
         latest.insert(r.scenario_id.clone(), r);
+    }
+    let mut stale_scenarios = Vec::new();
+    for s in &mut scenarios {
+        let is_pending = s.status == "pending";
+        if is_pending {
+            // A pending/reset scenario has not been evaluated in its current form;
+            // suppress ghost drift warnings carried over from pre-edit run files.
+            s.drift = None;
+        }
+        if is_pending || (!s.is_passed() && scenario_file_modified_after_check(s)) {
+            stale_scenarios.push(s.id.clone());
+        }
+    }
+    if let Some(nt) = &next_task {
+        if let Some(sid) = nt.scenario_id.as_deref() {
+            if scenarios.iter().any(|s| s.id == sid && s.status == "pending") {
+                next_task = None;
+            }
+        }
     }
     let latest_runs = scenarios
         .iter()
@@ -753,6 +831,7 @@ fn assemble(
         next_task,
         latest_runs,
         drift_warnings,
+        stale_scenarios,
         cli_error,
         captured_at: chrono::Utc::now().to_rfc3339(),
     }
@@ -899,5 +978,41 @@ mod tests {
     fn missing_root_is_an_error_even_in_auto_mode() {
         let client = DaihonClient::new("/nonexistent/kantoku-root");
         assert!(matches!(client.snapshot(), Err(DaihonError::MissingRoot(_))));
+    }
+
+    #[test]
+    fn pending_scenario_suppresses_ghost_drift_and_next_task_and_marks_stale() {
+        let mut pending = s("veilvoice-e2e", "P0", ScenarioKind::Scenario, None);
+        pending.status = "pending".into();
+        pending.drift = Some(DriftInfo {
+            scenario_id: "veilvoice-e2e".into(),
+            is_drifting: true,
+            consecutive_same_stop: 8,
+            code_changes_without_progress: 0,
+            stopped_step: Some(1),
+            stopped_check: Some("s1-c1".into()),
+            reason: Some("old windows drift".into()),
+        });
+        let ghost_next = NextTask {
+            scenario_id: Some("veilvoice-e2e".into()),
+            scenario_title: Some("old".into()),
+            priority: Some("P0".into()),
+            stopped_step: Some(1),
+            stopped_step_title: Some("Step 1: old".into()),
+            failed_check_id: Some("s1-c1".into()),
+            failed_check_text: Some("old windows check".into()),
+            ..Default::default()
+        };
+        let snap = assemble(
+            Path::new("/tmp/proj"),
+            SnapshotSource::Files,
+            vec![pending],
+            Some(ghost_next),
+            vec![],
+            None,
+        );
+        assert!(snap.drift_warnings.is_empty(), "pending scenario must not show ghost drift");
+        assert!(snap.next_task.is_none(), "pending scenario must not show ghost next_task");
+        assert_eq!(snap.stale_scenarios, vec!["veilvoice-e2e".to_string()]);
     }
 }

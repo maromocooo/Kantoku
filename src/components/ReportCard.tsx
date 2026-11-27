@@ -5,8 +5,10 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  Loader2,
   PackageCheck,
   Route,
+  Sparkles,
   Terminal,
   Workflow,
   XCircle,
@@ -31,14 +33,22 @@ function lastNonEmptyLine(text: string): string {
   return lines.length > 0 ? lines[lines.length - 1] : "";
 }
 
+interface Props {
+  report: FinalReport;
+  onContinue?: () => void;
+  continuing?: boolean;
+}
+
 /** Final deliverable report: overview, verified commands with inspectable outputs, usage & Daihon watch. */
-export default function ReportCard({ report }: { report: FinalReport }) {
+export default function ReportCard({ report, onContinue, continuing = false }: Props) {
   const [logOpen, setLogOpen] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const st = STATUS[report.status] ?? { label: report.status, cls: "neutral" };
   const allResults: VerificationResult[] = [...report.verified_commands, ...report.failed_commands];
   const skipped = report.skipped_commands ?? [];
   const hasInspectableLogs = allResults.length > 0 || skipped.length > 0 || Boolean(report.daihon_watch);
+  const daihonUnpassed = Boolean(report.daihon_watch && !report.daihon_watch.includes("→ passed"));
+  const canAutoContinue = Boolean(onContinue && (report.status === "needs_attention" || daihonUnpassed));
 
   function toggleOutput(key: string) {
     setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -244,6 +254,18 @@ export default function ReportCard({ report }: { report: FinalReport }) {
             ))}
           </ul>
         </details>
+      )}
+
+      {canAutoContinue && onContinue && (
+        <footer className="plan-card-foot report-continue-foot" data-testid="report-continue-bar">
+          <p className="hint">
+            失敗した検証や Daihon の未通過チェックを自動で読み取り、不足分の実装・修正プランを作成します。
+          </p>
+          <button type="button" className="btn primary" onClick={onContinue} disabled={continuing}>
+            {continuing ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Sparkles size={14} aria-hidden="true" />}
+            {continuing ? "次プランを準備中…" : "不足分を自動で仕上げる"}
+          </button>
+        </footer>
       )}
 
       <VerificationLogModal

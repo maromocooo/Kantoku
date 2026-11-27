@@ -2683,6 +2683,10 @@ input[type="radio"] {
   font-size: 12px;
 }
 
+.report-continue-foot {
+  margin-top: 16px;
+}
+
 /* Plan card */
 
 .plan-card,

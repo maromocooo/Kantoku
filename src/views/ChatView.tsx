@@ -456,7 +456,17 @@ export default function ChatView({
         </>
       );
     } else if (m.kind === "report" && index === lastReportIdx && report) {
-      body = <ReportCard report={report} />;
+      body = (
+        <ReportCard
+          report={report}
+          onContinue={
+            !running
+              ? () => void send("直前の結果と Daihon の未達項目をもとに、不足分を自動で仕上げてシナリオを通し切って欲しい")
+              : undefined
+          }
+          continuing={busy}
+        />
+      );
     }
     const qa = qaById[m.id];
     return (
@@ -530,7 +540,18 @@ export default function ChatView({
             runnerMode={runState?.runner_mode}
             daihonAutoSync={autoSync}
           />
-                  {report && lastReportIdx < 0 && <ReportCard report={report} />}
+                  {report && lastReportIdx < 0 && (
+                    <ReportCard
+                      report={report}
+                      onContinue={
+                        !running
+                          ? () =>
+                              void send("直前の結果と Daihon の未達項目をもとに、不足分を自動で仕上げてシナリオを通し切って欲しい")
+                          : undefined
+                      }
+                      continuing={busy}
+                    />
+                  )}
                 </div>
               </li>
             )}

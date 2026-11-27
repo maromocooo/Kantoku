@@ -42,6 +42,8 @@ pub struct AppState {
     pub active_agents: Arc<ActiveAgentRegistry>,
     /// Latest live active agents reported by `kantoku --daemon`.
     pub daemon_active_agents: Arc<Mutex<Vec<ActiveAgent>>>,
+    /// Project roots currently running an automatic background `daihon watch`.
+    watching_roots: Arc<Mutex<HashSet<String>>>,
     brain_override: Option<Arc<dyn OverseerBrain>>,
     workers_override: Option<WorkerSet>,
 }
@@ -87,6 +89,7 @@ impl AppState {
             runtime_logs: Arc::new(RuntimeLogBuffer::default()),
             active_agents: Arc::new(ActiveAgentRegistry::new(runner_mode)),
             daemon_active_agents: Arc::new(Mutex::new(Vec::new())),
+            watching_roots: Arc::new(Mutex::new(HashSet::new())),
             brain_override: None,
             workers_override: None,
         }
@@ -435,6 +438,132 @@ impl AppState {
         daemon::stop_daemon(&self.state_dir, mode)
     }
 
+    /// If the project has any stale or unchecked (`pending` / edited) Daihon
+    /// scenarios, automatically trigger a single deduplicated background
+    /// `daihon watch` so scenarios stay synced without manual button clicks.
+    pub fn ensure_daihon_watch(&self, project_id: &str, sink: Arc<dyn ProgressSink>) -> Result<bool, String> {
+        let project = self.with_store(|s| s.get_project(project_id).map_err(err))?;
+        let Some(raw_root) = project.root_path.as_deref() else {
+            return Ok(false);
+        };
+        let Some(root) = crate::normalize_dir_path(raw_root) else {
+            return Ok(false);
+        };
+        let settings = self.settings()?;
+        let snap = match DaihonClient::new(&root)
+            .with_binary(&settings.daihon_binary)
+            .with_mode(crate::daihon::SnapshotMode::FilesOnly)
+            .snapshot()
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        if snap.stale_scenarios.is_empty() {
+            return Ok(false);
+        }
+        let root_key = root.to_string_lossy().into_owned();
+        {
+            let mut watching = self.watching_roots.lock().map_err(|_| "lock poisoned".to_string())?;
+            if !watching.insert(root_key.clone()) {
+                return Ok(false);
+            }
+        }
+        let target_scenario = (snap.stale_scenarios.len() == 1).then(|| snap.stale_scenarios[0].clone());
+        let watching_roots = self.watching_roots.clone();
+        let active_agents = self.active_agents.clone();
+        let logger = self.runtime_logger(sink.clone());
+        let binary = settings.daihon_binary;
+        let timeout = std::time::Duration::from_secs(settings.workers.timeout_secs.max(60));
+        let proj_id = project.id.clone();
+        let proj_name = project.name.clone();
+        std::thread::spawn(move || {
+            let _guard = active_agents.register(crate::active_agents::ActiveAgentSpec {
+                role: crate::active_agents::AgentRole::Daihon,
+                agent: "daihon".into(),
+                log_source: "daihon".into(),
+                project_id: Some(proj_id.clone()),
+                project_name: Some(proj_name),
+                task: format!(
+                    "更新済みシナリオを自動見張り中{}",
+                    target_scenario.as_deref().map(|s| format!("（{s}）")).unwrap_or_default()
+                ),
+            });
+            logger.info(
+                "daihon",
+                format!(
+                    "未検証・更新済みシナリオを検知したため自動で daihon watch を実行します{}",
+                    target_scenario.as_deref().map(|s| format!("（対象: {s}）")).unwrap_or_default()
+                ),
+            );
+            let client = DaihonClient::new(&root)
+                .with_binary(&binary)
+                .with_timeouts(std::time::Duration::from_secs(20), timeout);
+            let started = std::time::Instant::now();
+            let logger_cb = logger.clone();
+            let outcome = client.watch_with_progress(
+                &WatchOptions {
+                    scenario: target_scenario,
+                    dry_run_notify: false,
+                },
+                &mut |p| match p {
+                    crate::process::ProcessProgress::Heartbeat { elapsed } => {
+                        logger_cb.log(
+                            crate::runtime_log::LogLevel::Info,
+                            "daihon",
+                            format!("自動 daihon watch 実行中…（{} 経過）", crate::runtime_log::secs(elapsed)),
+                            Some(elapsed),
+                        );
+                    }
+                    crate::process::ProcessProgress::Stderr { line, elapsed } => {
+                        if !line.trim().is_empty() {
+                            logger_cb.log(
+                                crate::runtime_log::LogLevel::Info,
+                                "daihon",
+                                format!("stderr: {}", line.trim()),
+                                Some(elapsed),
+                            );
+                        }
+                    }
+                },
+            );
+            let took = started.elapsed();
+            match outcome {
+                Ok(o) => logger.log(
+                    if o.exit_code == Some(0) {
+                        crate::runtime_log::LogLevel::Info
+                    } else {
+                        crate::runtime_log::LogLevel::Warn
+                    },
+                    "daihon",
+                    format!(
+                        "自動 daihon watch 完了: exit {:?}（{}）",
+                        o.exit_code,
+                        crate::runtime_log::secs(took)
+                    ),
+                    Some(took),
+                ),
+                Err(e) => logger.log(
+                    crate::runtime_log::LogLevel::Error,
+                    "daihon",
+                    format!("自動 daihon watch エラー: {e}"),
+                    Some(took),
+                ),
+            };
+            if let Ok(fresh) = client.snapshot() {
+                let brief = crate::orchestrator::brief_from_snapshot(&fresh);
+                sink.emit(&OrchestratorEvent::DaihonChecked {
+                    plan_id: String::new(),
+                    headline: brief.headline(),
+                    drift_warnings: fresh.drift_warnings.len(),
+                });
+            }
+            if let Ok(mut w) = watching_roots.lock() {
+                w.remove(&root_key);
+            }
+        });
+        Ok(true)
+    }
+
     pub fn get_active_plan(&self, project_id: &str) -> Result<Option<Plan>, String> {
         self.orchestrator(Arc::new(NullSink))?.active_plan(project_id).map_err(err)
     }
@@ -767,6 +896,11 @@ pub async fn run_daihon_watch(
             .map_err(err)
     })
     .await
+}
+
+#[tauri::command]
+pub fn ensure_daihon_watch(app: AppHandle, state: State<'_, AppState>, project_id: String) -> Result<bool, String> {
+    state.ensure_daihon_watch(&project_id, sink(&app))
 }
 
 #[tauri::command]

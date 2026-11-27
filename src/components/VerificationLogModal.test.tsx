@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { FinalReport, Plan } from "../api";
@@ -153,5 +153,15 @@ describe("ReportCard verification log inspection", () => {
     await user.click(within(dialog).getByRole("tab", { name: /失敗/ }));
     expect(within(dialog).queryByText("24 passed in 8.90s")).toBeNull();
     expect(within(dialog).getByText("ProfileError: dummy_profile not found")).toBeInTheDocument();
+  });
+
+  it("offers a one-click auto-continue button on needs_attention reports", async () => {
+    const user = userEvent.setup();
+    const onContinue = vi.fn();
+    render(<ReportCard report={report} onContinue={onContinue} />);
+
+    const btn = screen.getByRole("button", { name: "不足分を自動で仕上げる" });
+    await user.click(btn);
+    expect(onContinue).toHaveBeenCalledTimes(1);
   });
 });

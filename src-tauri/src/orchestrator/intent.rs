@@ -36,8 +36,10 @@ const MEMORY_LOOKUP_MARKERS: &[&str] = &[
 ];
 const DEV_MARKERS: &[&str] = &[
     "欲しい", "ほしい", "作って", "作りたい", "つくって", "実装して", "追加して", "開発して", "作成して",
-    "構築して", "を作る", "を実装", "build me", "i want", "i need", "please build", "please create",
-    "implement ",
+    "構築して", "を作る", "を実装", "続きを進めて", "続きをやって", "続きをお願い", "残りを進めて",
+    "残りをやって", "残りを仕上げて", "仕上げて", "通し切って", "通るまで", "直して", "修正して",
+    "解消して", "不足分", "やり残し", "全部通して", "自動チェックを通", "build me", "i want",
+    "i need", "please build", "please create", "implement ", "continue working", "finish the remaining",
 ];
 const APPROVAL_PREFIXES: &[&str] = &[
     "承認", "ok", "okay", "はい", "それで", "このプランで", "この内容で", "進めて", "お願いします",
@@ -162,5 +164,8 @@ mod tests {
         assert_eq!(requested_worker_hint("codex でテストを確認して"), Some(WorkerKind::Codex));
         assert_eq!(classify_intent("ステップ 3 を確認して", true), Intent::RefinePlan);
         assert_eq!(classify_intent("調査結果を表示する画面を作って", false), Intent::DevRequest);
+        assert_eq!(classify_intent("続きを進めて", false), Intent::DevRequest);
+        assert_eq!(classify_intent("シナリオを通し切って", false), Intent::DevRequest);
+        assert_eq!(classify_intent("不足分を自動で仕上げて", false), Intent::DevRequest);
     }
 }

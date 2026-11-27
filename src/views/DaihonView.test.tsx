@@ -112,4 +112,52 @@ describe("Daihon & workers view", () => {
       ).toContain("kantoku-csv-export-1a2b3c"),
     );
   });
+
+  it("deduplicates double 'Step N:' prefix in next_task and shows stale auto-watch banner", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const origGetSnap = api.getDaihonSnapshot.bind(api);
+    api.getDaihonSnapshot = async (root: string) => {
+      const snap = await origGetSnap(root);
+      return {
+        ...snap,
+        stale_scenarios: ["kantoku-overseer-e2e-dev"],
+        next_task: {
+          scenario_id: "kantoku-overseer-e2e-dev",
+          scenario_title: "メインシナリオ",
+          priority: "P0",
+          stopped_step: 1,
+          stopped_step_title: "Step 1: 基盤セットアップ",
+          failed_check_id: "s1-c1",
+          failed_check_text: "ビルドが通る",
+          failed_reason: null,
+          drift_detected: false,
+        },
+      };
+    };
+    render(
+      <DaihonView
+        api={api}
+        project={project}
+        activeAgents={[
+          {
+            id: "a-daihon",
+            role: "daihon",
+            agent: "daihon",
+            log_source: "daihon",
+            project_id: project.id,
+            project_name: project.name,
+            task: "Daihon 見張り",
+            started_at: new Date().toISOString(),
+            runner_mode: "in_app",
+          },
+        ]}
+      />,
+    );
+    const next = await screen.findByTestId("next-task");
+    expect(next).toHaveTextContent("Step 1: 基盤セットアップ — s1-c1 ビルドが通る");
+    expect(next.textContent).not.toContain("Step 1: Step 1:");
+    const staleBanner = await screen.findByTestId("daihon-stale-banner");
+    expect(staleBanner).toHaveTextContent("裏で最新の見張り（daihon watch）を自動実行しています");
+  });
 });

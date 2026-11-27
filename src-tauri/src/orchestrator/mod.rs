@@ -112,6 +112,8 @@ pub struct OrchestratorConfig {
     pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub max_fix_rounds: u32,
+    /// Autonomous `daihon watch` → fix stopped `[auto]` check → re-watch rounds.
+    pub max_daihon_fix_rounds: u32,
     pub worker_timeout: Duration,
     pub verify_timeout: Duration,
     pub usage_timeout: Duration,
@@ -128,6 +130,7 @@ impl OrchestratorConfig {
             daihon_auto_sync: false,
             max_course_corrections: 2,
             max_fix_rounds: 1,
+            max_daihon_fix_rounds: 2,
             worker_timeout: Duration::from_secs(1800),
             verify_timeout: Duration::from_secs(600),
             usage_timeout: Duration::from_secs(60),
@@ -486,6 +489,7 @@ impl Orchestrator {
         DaihonClient::new(root)
             .with_binary(&self.config.daihon_binary)
             .with_mode(self.config.daihon_mode)
+            .with_timeouts(Duration::from_secs(20), self.config.worker_timeout)
     }
 
     /// Daihon snapshot of a project root (None if it cannot be read).
@@ -1101,10 +1105,11 @@ impl Orchestrator {
             Some(sid) => self.recent_conversation(sid, 10)?,
             None => vec![],
         };
+        let enriched_request = self.enrich_continuation_request(project_id, request, snapshot.as_ref());
         let req = PlanRequest {
             project_name: project.name.clone(),
             project_root: project.root_path.clone(),
-            request: request.to_string(),
+            request: enriched_request,
             conversation,
             memories: memories.clone(),
             daihon: daihon.clone(),
@@ -1417,8 +1422,77 @@ impl Orchestrator {
             (results, skipped, manual_usage) = self.verify(&plan, &root)?;
         }
 
+        let mut total_steps = total + fix_rounds as usize;
         let watch_note = if self.config.daihon_watch_after_plan {
-            Some(self.daihon_watch(&plan, &root, focus.as_deref())?)
+            let (mut note, mut snap_after) = self.daihon_watch(&plan, &root, focus.as_deref())?;
+            let mut daihon_rounds = 0;
+            while daihon_rounds < self.config.max_daihon_fix_rounds {
+                let Some(stop) = snap_after
+                    .as_ref()
+                    .and_then(|s| daihon_stopped_auto_check(s, focus.as_deref()))
+                else {
+                    break;
+                };
+                daihon_rounds += 1;
+                let progress_msg = format!(
+                    "🔁 Daihon 見張りが Step {}（`{}`）で停止したため、不足機能を自動で実装して再見張りします（ラウンド {}/{}）",
+                    stop.step_number,
+                    stop.check_id,
+                    daihon_rounds,
+                    self.config.max_daihon_fix_rounds
+                );
+                self.logger.info("orchestrator", &progress_msg);
+                self.post(&session_id, "progress", &progress_msg)?;
+                let reason_line = stop
+                    .reason
+                    .as_deref()
+                    .map(|r| format!("\n停止理由: {r}"))
+                    .unwrap_or_default();
+                let fix = self.db(|s| {
+                    s.append_plan_step(
+                        &plan.id,
+                        NewPlanStep {
+                            title: format!("Daihon 停止箇所の解消: Step {} ({})", stop.step_number, stop.check_id),
+                            kind: Some(TaskKind::Implement.as_str().into()),
+                            instructions: Some(format!(
+                                "Daihon のシナリオ `{}`（{}）の見張り結果、次の自動チェック項目で停止しました。\n\
+                                 対象ステップ: Step {} ({})\n\
+                                 未通過チェック: {} — {}{reason_line}\n\n\
+                                 リポジトリの現状を確認し、未実装・未接続のコードや CLI・テストを実装・修正して、このチェック項目が自動で通る状態にしてください。",
+                                stop.scenario_id,
+                                stop.scenario_title,
+                                stop.step_number,
+                                stop.step_title,
+                                stop.check_id,
+                                stop.check_description,
+                            )),
+                            expected_paths: vec![],
+                            assigned_agent: Some(WorkerKind::Claude.as_str().into()),
+                            routing_reason: Some("Daihon 未達チェック項目の実装・解消 → claude（設計・複数ファイル実装に強い）".into()),
+                        },
+                    )
+                })?;
+                total_steps += 1;
+                self.set_status(&plan, PlanStatus::Executing)?;
+                if let StepExit::Failed(reason) = self.execute_step(
+                    &plan,
+                    &fix.id,
+                    total_steps,
+                    &root,
+                    &mut prev_snap,
+                    &session_id,
+                    focus.as_deref(),
+                    &mut corrections,
+                )? {
+                    return self.fail_plan(&plan, &session_id, &reason, corrections);
+                }
+                self.set_status(&plan, PlanStatus::Verifying)?;
+                (results, skipped, manual_usage) = self.verify(&plan, &root)?;
+                let (next_note, next_snap) = self.daihon_watch(&plan, &root, focus.as_deref())?;
+                note = next_note;
+                snap_after = next_snap;
+            }
+            Some(note)
         } else {
             None
         };
@@ -1999,7 +2073,7 @@ impl Orchestrator {
         Ok((results, skipped, manual_usage))
     }
 
-    fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<String> {
+    fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<(String, Option<DaihonSnapshot>)> {
         let started = std::time::Instant::now();
         let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
         let _daihon_guard = self.active_agents.register(ActiveAgentSpec {
@@ -2015,12 +2089,34 @@ impl Orchestrator {
         });
         self.logger.info(
             "daihon",
-            format!("daihon watch 実行中…{}", focus.map(|f| format!("（対象: {f}）")).unwrap_or_default()),
+            format!(
+                "daihon watch 実行中…{}（タイムアウト {}s）",
+                focus.map(|f| format!("（対象: {f}）")).unwrap_or_default(),
+                self.config.worker_timeout.as_secs()
+            ),
         );
-        let outcome = self.daihon_client(root).watch(&WatchOptions {
-            scenario: focus.map(str::to_string),
-            dry_run_notify: true,
-        });
+        let logger = self.logger.clone();
+        let outcome = self.daihon_client(root).watch_with_progress(
+            &WatchOptions {
+                scenario: focus.map(str::to_string),
+                dry_run_notify: true,
+            },
+            &mut |p| match p {
+                crate::process::ProcessProgress::Heartbeat { elapsed } => {
+                    logger.log(
+                        LogLevel::Info,
+                        "daihon",
+                        format!("daihon watch 実行中…（{} 経過）", secs(elapsed)),
+                        Some(elapsed),
+                    );
+                }
+                crate::process::ProcessProgress::Stderr { line, elapsed } => {
+                    if !line.trim().is_empty() {
+                        logger.log(LogLevel::Info, "daihon", format!("stderr: {}", line.trim()), Some(elapsed));
+                    }
+                }
+            },
+        );
         let took = started.elapsed();
         match &outcome {
             Ok(o) => self.logger.log(
@@ -2031,6 +2127,7 @@ impl Orchestrator {
             ),
             Err(e) => self.logger.log(LogLevel::Error, "daihon", format!("daihon watch エラー: {e}"), Some(took)),
         };
+        let watch_ok = outcome.is_ok();
         let note = match outcome {
             Ok(o) => {
                 let runs: Vec<String> = o
@@ -2054,8 +2151,89 @@ impl Orchestrator {
             }
             Err(e) => format!("`daihon watch` を実行できませんでした: {e}"),
         };
+        let snap = self.daihon_snapshot(root);
+        if let Some(s) = &snap {
+            let _ = self.record_daihon(plan, s);
+        }
         self.log_event(&plan.project_id, Some(&plan.id), None, "daihon_watch", &note, None)?;
-        Ok(note)
+        Ok((note, if watch_ok { snap } else { None }))
+    }
+
+    /// When a user gives a short continuation request (e.g. "続きを進めて",
+    /// "不足分を仕上げて"), attach ground-truth remaining gaps from the latest
+    /// finished plan and open Daihon `[auto]` checks so the overseer can plan
+    /// autonomously without the user reading code or naming files.
+    fn enrich_continuation_request(
+        &self,
+        project_id: &str,
+        request: &str,
+        snapshot: Option<&DaihonSnapshot>,
+    ) -> String {
+        let mut extras: Vec<String> = Vec::new();
+        if let Ok(Some(prev)) = self.active_plan(project_id) {
+            if matches!(prev.status.as_str(), "needs_attention" | "failed" | "completed") {
+                let d = PlanDetails::from_plan(&prev);
+                if let Some(rep) = d.final_report {
+                    if !rep.failed_commands.is_empty() {
+                        let fails: Vec<String> = rep
+                            .failed_commands
+                            .iter()
+                            .take(5)
+                            .map(|f| {
+                                let err_line = f
+                                    .stderr_tail
+                                    .lines()
+                                    .rev()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("");
+                                format!("- `{}` (exit {:?}) {}", f.command, f.exit_code, err_line.trim())
+                            })
+                            .collect();
+                        extras.push(format!("### 直前プランで失敗した検証コマンド\n{}", fails.join("\n")));
+                    }
+                    if let Some(w) = rep.daihon_watch {
+                        extras.push(format!("### 直前の Daihon 見張り結果\n{w}"));
+                    }
+                }
+            }
+        }
+        if let Some(snap) = snapshot {
+            if let Some(open) = snap.top_priority_open() {
+                let pending_auto: Vec<String> = open
+                    .steps
+                    .iter()
+                    .flat_map(|st| {
+                        st.checks.iter().filter_map(move |c| {
+                            if c.mode == crate::daihon::CheckMode::Auto && c.state != crate::daihon::CheckState::Passed {
+                                let r = c
+                                    .reason
+                                    .as_deref()
+                                    .map(|x| format!("（前回停止理由: {x}）"))
+                                    .unwrap_or_default();
+                                Some(format!("- Step {} {} [{}]: {}{r}", st.number, c.id, format!("{:?}", c.state).to_lowercase(), c.description))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .take(8)
+                    .collect();
+                if !pending_auto.is_empty() {
+                    extras.push(format!(
+                        "### 未通過の Daihon 自動チェック項目（`{}`）\n{}",
+                        open.id,
+                        pending_auto.join("\n")
+                    ));
+                }
+            }
+        }
+        if extras.is_empty() {
+            return request.to_string();
+        }
+        format!(
+            "{request}\n\n## 現在の残課題・直前の結果（Kantoku が自動収集）\n{}\n\n※ 上記の未通過チェック項目・失敗コマンドや未接続箇所を自動で特定して解消するステップを組むこと。",
+            extras.join("\n\n")
+        )
     }
 
     fn compose_report(
@@ -2162,6 +2340,53 @@ fn overseer_agent_label(brain_name: &str) -> String {
     } else {
         "overseer".into()
     }
+}
+
+struct DaihonAutoStop {
+    scenario_id: String,
+    scenario_title: String,
+    step_number: u32,
+    step_title: String,
+    check_id: String,
+    check_description: String,
+    reason: Option<String>,
+}
+
+/// Find the first failing `[auto]` check after `daihon watch` so the
+/// orchestrator can autonomously implement missing features and re-watch.
+/// Manual (`[manual]`) checks never trigger auto-fix loops.
+fn daihon_stopped_auto_check(snap: &DaihonSnapshot, focus: Option<&str>) -> Option<DaihonAutoStop> {
+    let scenario = focus
+        .and_then(|id| snap.scenario(id))
+        .or_else(|| snap.top_priority_open())?;
+    if scenario.is_passed() || scenario.status != "failed" {
+        return None;
+    }
+    let step = scenario
+        .stopped_step
+        .and_then(|n| scenario.step(n))
+        .or_else(|| scenario.steps.iter().find(|s| s.status == "failed"))?;
+    let check = scenario
+        .failed_check
+        .as_deref()
+        .and_then(|cid| step.checks.iter().find(|c| c.id == cid))
+        .or_else(|| {
+            step.checks
+                .iter()
+                .find(|c| c.state == crate::daihon::CheckState::Failed)
+        })?;
+    if check.mode != crate::daihon::CheckMode::Auto {
+        return None;
+    }
+    Some(DaihonAutoStop {
+        scenario_id: scenario.id.clone(),
+        scenario_title: scenario.title.clone(),
+        step_number: step.number,
+        step_title: step.title.clone(),
+        check_id: check.id.clone(),
+        check_description: check.description.clone(),
+        reason: check.reason.clone(),
+    })
 }
 
 fn clip_one_line(text: &str, max_chars: usize) -> String {
@@ -2272,5 +2497,71 @@ fn result_brief(r: &WorkerRunResult) -> WorkerResultBrief {
         stdout_tail: tail_lines(&r.stdout, 20),
         stderr_tail: tail_lines(&r.stderr, 20),
         marker_summary: r.markers.summary.clone(),
+    }
+}
+
+#[cfg(test)]
+mod autonomy_tests {
+    use super::*;
+    use crate::daihon::{CheckItem, CheckMode, CheckState, ScenarioKind, ScenarioState, ScenarioStep, SnapshotSource};
+
+    fn make_snap(mode: CheckMode) -> DaihonSnapshot {
+        DaihonSnapshot {
+            project_root: "/tmp/p".into(),
+            source: SnapshotSource::Files,
+            scenarios: vec![ScenarioState {
+                id: "s1".into(),
+                title: "メインシナリオ".into(),
+                kind: ScenarioKind::Scenario,
+                parent: None,
+                blocked_by_parent: None,
+                priority: "P0".into(),
+                status: "failed".into(),
+                summary: None,
+                tags: vec![],
+                path: Some("scenarios/01.md".into()),
+                passed_steps: 0,
+                total_steps: 1,
+                stopped_step: Some(1),
+                failed_check: Some("s1-c1".into()),
+                drift: None,
+                last_checked_at: None,
+                last_checked_by: None,
+                steps: vec![ScenarioStep {
+                    number: 1,
+                    title: "起動".into(),
+                    status: "failed".into(),
+                    failed_check: Some("s1-c1".into()),
+                    checks: vec![CheckItem {
+                        id: "s1-c1".into(),
+                        mode,
+                        state: CheckState::Failed,
+                        description: "CLI が動く".into(),
+                        reason: Some("未実装".into()),
+                    }],
+                }],
+            }],
+            next_task: None,
+            latest_runs: vec![],
+            drift_warnings: vec![],
+            stale_scenarios: vec![],
+            cli_error: None,
+            captured_at: "2026-11-27T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn daihon_stopped_auto_check_matches_auto_and_skips_manual() {
+        let auto_snap = make_snap(CheckMode::Auto);
+        let stop = daihon_stopped_auto_check(&auto_snap, Some("s1")).expect("auto failing check");
+        assert_eq!(stop.step_number, 1);
+        assert_eq!(stop.check_id, "s1-c1");
+        assert_eq!(stop.reason.as_deref(), Some("未実装"));
+
+        let manual_snap = make_snap(CheckMode::Manual);
+        assert!(
+            daihon_stopped_auto_check(&manual_snap, Some("s1")).is_none(),
+            "manual checks must not trigger auto-fix loops"
+        );
     }
 }

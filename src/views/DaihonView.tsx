@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronDown, ChevronRight, Eye, FileDiff, Loader2, Refre
 import {
   changesDaihonScenarios,
   errorText,
+  type ActiveAgent,
   type CheckItem,
   type DaihonSnapshot,
   type KantokuApi,
@@ -19,6 +20,13 @@ import { PLAN_STATUS_LABEL } from "../components/PlanCard";
 interface Props {
   api: KantokuApi;
   project: Project;
+  activeAgents?: ActiveAgent[];
+}
+
+/** Avoid rendering `Step 1: Step 1: ...` when `stopped_step_title` already carries a `Step N:` prefix. */
+function formatNextStep(step: number | null, title: string | null): string {
+  const clean = title ? title.replace(/^Step\s+\d+\s*[:：]\s*/i, "").trim() : "";
+  return clean ? `Step ${step ?? "?"}: ${clean}` : `Step ${step ?? "?"}`;
 }
 
 const STATUS_LABEL: Record<string, string> = { passed: "PASS", failed: "FAIL", pending: "未検証" };
@@ -50,7 +58,7 @@ function duration(ms: number | null | undefined): string {
 }
 
 /** Daihon scenarios / togaki tree, drift warnings, manual watch, worker history. */
-export default function DaihonView({ api, project }: Props) {
+export default function DaihonView({ api, project, activeAgents = [] }: Props) {
   const [snapshot, setSnapshot] = useState<DaihonSnapshot | null>(null);
   const [runs, setRuns] = useState<WorkerRun[]>([]);
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -122,6 +130,8 @@ export default function DaihonView({ api, project }: Props) {
   const togakiOf = (id: string) => snapshot?.scenarios.filter((s) => s.kind === "togaki" && s.parent === id) ?? [];
   const orphans = snapshot?.scenarios.filter((s) => s.kind === "togaki" && !parents.some((p) => p.id === s.parent)) ?? [];
   const next = snapshot?.next_task;
+  const staleCount = snapshot?.stale_scenarios?.length ?? 0;
+  const autoWatching = activeAgents.some((a) => a.role === "daihon" && (!a.project_id || a.project_id === project.id));
 
   return (
     <section className="daihon-view" aria-label="Daihon と作業状況">
@@ -164,6 +174,17 @@ export default function DaihonView({ api, project }: Props) {
         </div>
       ))}
 
+      {staleCount > 0 && (
+        <div className="banner info" role="status" data-testid="daihon-stale-banner">
+          {autoWatching && <Loader2 size={15} className="spin" aria-hidden="true" />}
+          <span>
+            {autoWatching
+              ? `シナリオの更新を検知したため、裏で最新の見張り（daihon watch）を自動実行しています…（完了すると自動で反映されます）`
+              : `未検証または更新済みのシナリオが ${staleCount} 件あります。見張りを実行すると最新のチェック結果が反映されます。`}
+          </span>
+        </div>
+      )}
+
       {next?.scenario_id && (
         <div className="next-task card" data-testid="next-task">
           <Target size={16} aria-hidden="true" />
@@ -173,8 +194,7 @@ export default function DaihonView({ api, project }: Props) {
               [{next.priority ?? "-"}] {next.scenario_title ?? next.scenario_id}
             </strong>
             <p>
-              Step {next.stopped_step ?? "?"}
-              {next.stopped_step_title ? `: ${next.stopped_step_title}` : ""}
+              {formatNextStep(next.stopped_step, next.stopped_step_title)}
               {next.failed_check_id ? ` — ${next.failed_check_id}` : ""}
               {next.failed_check_text ? ` ${next.failed_check_text}` : ""}
             </p>

@@ -134,10 +134,12 @@ exit 0
 }
 
 /// `daihon --workdir <root> status --json` reports a drifting scenario while
-/// the off-track file exists; `watch` writes a passing run record.
-fn daihon_script(log: &Path) -> String {
+/// the off-track file exists; `watch` writes a passing run record (or fails
+/// once first when `$BIN/daihon_fail_once` is planted).
+fn daihon_script(bin: &Path, log: &Path) -> String {
     format!(
-        r##"LOG='{log}.daihon'
+        r##"BIN='{bin}'
+LOG='{log}.daihon'
 root="$2"
 echo "daihon $*" >> "$LOG"
 case "$3" in
@@ -147,20 +149,35 @@ case "$3" in
     else
       DRIFT=null
     fi
-    cat <<EOF
+    if [ -f "$root/.daihon/runs/20991231-000000-000-greet-cli.json" ]; then
+      cat <<EOF
+[{{"id":"greet-cli","kind":"scenario","parent":null,"blocked_by_parent":null,"priority":"P0","status":"passed","title":"名前を渡すと挨拶を返す CLI を使える","passed_steps":1,"total_steps":1,"stopped_step":null,"failed_check":null,"drift":null,"last_checked_at":"2099-12-31T00:01:00+09:00","last_checked_by":"codex","path":"scenarios/01-greet.md"}}]
+EOF
+    else
+      cat <<EOF
 [{{"id":"greet-cli","kind":"scenario","parent":null,"blocked_by_parent":null,"priority":"P0","status":"failed","title":"名前を渡すと挨拶を返す CLI を使える","passed_steps":0,"total_steps":1,"stopped_step":1,"failed_check":"s1-c1","drift":$DRIFT,"last_checked_at":null,"last_checked_by":null,"path":"scenarios/01-greet.md"}}]
 EOF
+    fi
     ;;
   watch)
     mkdir -p "$root/.daihon/runs"
-    cat > "$root/.daihon/runs/20991231-000000-000-greet-cli.json" <<'EOF'
+    if [ -f "$BIN/daihon_fail_once" ]; then
+      rm -f "$BIN/daihon_fail_once"
+      cat > "$root/.daihon/runs/20991230-000000-000-greet-cli.json" <<'EOF'
+{{"run_id":"20991230-000000-000","scenario_id":"greet-cli","watcher_agent":"codex","started_at":"2099-12-30T00:00:00+09:00","finished_at":"2099-12-30T00:01:00+09:00","previous_status":"failed","new_status":"failed","stopped_step":1,"stopped_check":"s1-c1","stopped_reason":"greet.sh missing option","step_results":[],"drift":null}}
+EOF
+      echo "watch stopped at s1-c1"
+    else
+      cat > "$root/.daihon/runs/20991231-000000-000-greet-cli.json" <<'EOF'
 {{"run_id":"20991231-000000-000","scenario_id":"greet-cli","watcher_agent":"codex","started_at":"2099-12-31T00:00:00+09:00","finished_at":"2099-12-31T00:01:00+09:00","previous_status":"failed","new_status":"passed","stopped_step":null,"stopped_check":null,"stopped_reason":null,"step_results":[],"drift":null}}
 EOF
-    echo "watch finished"
+      echo "watch finished"
+    fi
     ;;
 esac
 exit 0
 "##,
+        bin = bin.display(),
         log = log.display()
     )
 }
@@ -183,7 +200,7 @@ impl E2e {
         for w in ["claude", "codex", "agy"] {
             write_script(&bin.join(w), &worker_script(w, &bin, &log));
         }
-        write_script(&bin.join("daihon"), &daihon_script(&log));
+        write_script(&bin.join("daihon"), &daihon_script(&bin, &log));
         Self {
             db: dir.path().join("kantoku.db"),
             state_dir: dir.path().join("state"),

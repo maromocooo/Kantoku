@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 33 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 34 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -45,6 +45,7 @@ describe("Tauri IPC contract", () => {
     await tauriApi.listTerms("pid");
     await tauriApi.getDaihonSnapshot("/r");
     await tauriApi.runDaihonWatch("/r", "s");
+    await tauriApi.ensureDaihonWatch("pid");
     await tauriApi.getContextGraph({ keyword: "x" });
     await tauriApi.getRuntimeLogs();
     await tauriApi.clearRuntimeLogs();
@@ -60,10 +61,11 @@ describe("Tauri IPC contract", () => {
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(33);
+    expect(registered).toHaveLength(34);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);
+    expect(args.ensure_daihon_watch).toEqual({ projectId: "pid" });
     expect(args.create_project).toEqual({ name: "p", rootPath: "/r", description: null });
     expect(args.send_message).toEqual({ projectId: "pid", sessionId: null, content: "hi" });
     expect(args.approve_plan).toEqual({ planId: "plan", autoRun: false });

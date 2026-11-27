@@ -1127,6 +1127,9 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         new_runs: [],
       };
     },
+    async ensureDaihonWatch() {
+      return false;
+    },
     async getContextGraph(filter = null) {
       return applyGraphFilter(buildMockGraph(data), filter);
     },

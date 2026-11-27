@@ -86,6 +86,15 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const project = projects.find((p) => p.id === projectId) ?? null;
   const active = NAV_ITEMS.find((i) => i.id === view) ?? NAV_ITEMS[0];
 
+  // Automatically trigger background `daihon watch` when the opened project has
+  // stale/unchecked scenarios, so the user never has to run watch manually.
+  useEffect(() => {
+    if (!project?.id || !project.root_path) return;
+    api.ensureDaihonWatch(project.id).catch(() => {
+      /* ignore if daihon is unavailable */
+    });
+  }, [api, project?.id, project?.root_path]);
+
   const loadSessions = useCallback(
     async (pid: string, preferSession?: string | null) => {
       const list = await api.listSessions(pid);
@@ -225,7 +234,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
           ) : loaded && !project ? (
             <Onboarding onCreate={createProject} />
           ) : view === "daihon" ? (
-            project && <DaihonView api={api} project={project} />
+            project && <DaihonView api={api} project={project} activeAgents={activeAgents} />
           ) : (
             project && (
               <ChatView

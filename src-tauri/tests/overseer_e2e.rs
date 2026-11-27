@@ -392,6 +392,40 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
     assert!(report.markdown.contains("Daihon 見張り"));
 }
 
+/// When `daihon watch` stops on a failing `[auto]` check, the orchestrator
+/// automatically appends a fix step, runs it, re-verifies and re-runs
+/// `daihon watch` until it passes (no human prompt needed).
+#[test]
+fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
+    let e = E2e::new();
+    e.flag("daihon_fail_once");
+    let store = e.open_store();
+    let project = e.project(&store);
+    let mut config = e.config();
+    config.daihon_watch_after_plan = true;
+    config.max_daihon_fix_rounds = 2;
+    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), config);
+
+    let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
+    let outcome = orch.approve_and_run_plan(&plan.id).unwrap();
+
+    assert_eq!(outcome.plan.status, "completed", "{:?}", outcome.failure);
+    assert_eq!(outcome.plan.steps.len(), 4, "3 planned steps + 1 auto Daihon fix step");
+    let fix_step = &outcome.plan.steps[3];
+    assert!(fix_step.title.contains("Daihon 停止箇所の解消"), "{}", fix_step.title);
+    assert!(fix_step.title.contains("s1-c1"), "{}", fix_step.title);
+    assert_eq!(fix_step.assigned_agent.as_deref(), Some("claude"));
+
+    let log = e.daihon_log();
+    assert_eq!(log.matches("watch --scenario greet-cli").count(), 2, "{log}");
+    let report = outcome.report.unwrap();
+    assert!(
+        report.daihon_watch.as_deref().unwrap().contains("greet-cli: failed → passed"),
+        "{:?}",
+        report.daihon_watch
+    );
+}
+
 /// s4-c2: an off-track change that also raises a Daihon `[DRIFT]` warning is
 /// detected, a course correction is issued automatically, and the next cycle
 /// returns to the main line. The chat only gets a concise summary.
