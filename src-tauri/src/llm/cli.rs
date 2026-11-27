@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(spec.program, "claude");
         assert_eq!(
             spec.args,
-            ["-p", "--model", "opus", "--effort", "high", "--permission-mode", "plan", "--no-session-persistence"]
+            ["-p", "--model", "claude-opus-5-5", "--effort", "high", "--permission-mode", "plan", "--no-session-persistence"]
         );
         assert_eq!(spec.stdin.as_deref(), Some("hello"));
         assert_eq!(spec.cwd.as_deref(), Some(c.scratch_dir.as_path()));
@@ -254,7 +254,7 @@ mod tests {
         let c = CliCompleter::from_settings(&BrainSettings::default());
         assert_eq!(
             c.command_summary(),
-            "claude -p --model opus --effort high --permission-mode plan --no-session-persistence"
+            "claude -p --model claude-opus-5-5 --effort high --permission-mode plan --no-session-persistence"
         );
         let b = BrainSettings {
             cli_kind: CliKind::Agy,

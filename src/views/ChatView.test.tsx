@@ -489,7 +489,7 @@ describe("chat — optimistic send, live thinking status and the runtime log", (
     await user.click(toggle());
     const drawer = screen.getByRole("region", { name: "実行ログ" });
     expect(toggle()).toHaveAttribute("aria-pressed", "true");
-    expect(within(drawer).getByText(/^CLI 起動: claude -p --model opus --effort high/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/^CLI 起動: claude -p --model claude-opus-5-5 --effort high/)).toBeInTheDocument();
     expect(within(drawer).getByRole("button", { name: "実行ログをコピー" })).toBeInTheDocument();
 
     await emit({

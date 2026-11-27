@@ -10,7 +10,7 @@ describe("App shell", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Kantoku" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "俯瞰チャット" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "俯瞰チャット" })).toHaveAttribute("aria-pressed", "true");
-    await waitFor(() => expect(screen.getByTestId("brain-badge")).toHaveTextContent("CLI: claude opus (high)"));
+    await waitFor(() => expect(screen.getByTestId("brain-badge")).toHaveTextContent("CLI: claude claude-opus-5-5 (high)"));
     expect(await screen.findByRole("heading", { name: "何を作りましょう？" })).toBeInTheDocument();
     // Browser preview is clearly labelled.
     expect(screen.getByRole("note")).toHaveTextContent("ブラウザプレビュー中");

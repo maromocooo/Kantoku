@@ -436,6 +436,18 @@ export interface SettingsView {
   openai_key_source: KeySource;
 }
 
+export interface ModelOption {
+  id: string;
+  label: string;
+  source: "cli" | "cache" | "builtin" | string;
+}
+
+export interface ModelCatalog {
+  claude: ModelOption[];
+  codex: ModelOption[];
+  agy: ModelOption[];
+}
+
 /** Deep-partial settings document accepted by `update_settings`. */
 export type SettingsPatch = {
   [K in keyof KantokuSettings]?: KantokuSettings[K] extends object
@@ -516,7 +528,7 @@ export type OrchestratorEvent =
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
 // ---------------------------------------------------------------------------
-// API surface: one method per IPC command (25) plus the event subscription.
+// API surface: one method per IPC command (26) plus the event subscription.
 // ---------------------------------------------------------------------------
 
 export interface KantokuApi {
@@ -554,6 +566,7 @@ export interface KantokuApi {
   // settings
   getSettings(): Promise<SettingsView>;
   updateSettings(patch: SettingsPatch): Promise<SettingsView>;
+  listAvailableModels(): Promise<ModelCatalog>;
   // events
   onOrchestratorEvent(handler: (event: OrchestratorEvent) => void): Promise<UnlistenFn>;
 }
@@ -588,6 +601,7 @@ export const tauriApi: KantokuApi = {
   clearRuntimeLogs: () => invoke("clear_runtime_logs"),
   getSettings: () => invoke("get_settings"),
   updateSettings: (patch) => invoke("update_settings", { patch }),
+  listAvailableModels: () => invoke("list_available_models"),
   onOrchestratorEvent: (handler) =>
     listen<OrchestratorEvent>(ORCHESTRATOR_EVENT, (e) => handler(e.payload)),
 };

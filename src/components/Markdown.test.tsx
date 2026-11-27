@@ -34,8 +34,8 @@ describe("api helpers", () => {
   it("labels the brain for the sidebar badge", () => {
     const s = defaultSettings();
     const view = { settings: s, anthropic_key_source: "none" as const, openai_key_source: "none" as const };
-    expect(brainLabel(view)).toBe("CLI: claude opus (high)");
-    expect(brainLabel({ ...view, settings: { ...s, brain: { ...s.brain, provider: "openai_api" } } })).toBe("API: gpt-5");
+    expect(brainLabel(view)).toBe("CLI: claude claude-opus-5-5 (high)");
+    expect(brainLabel({ ...view, settings: { ...s, brain: { ...s.brain, provider: "openai_api" } } })).toBe("API: gpt-6.1-sol");
     expect(brainLabel({ ...view, settings: { ...s, brain: { ...s.brain, provider: "deterministic" } } })).toContain("Offline");
     expect(brainLabel(null)).toBe("Offline");
   });

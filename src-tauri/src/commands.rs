@@ -15,6 +15,7 @@ use crate::memory::{
     Decision, GlossaryTerm, MemoryStore, Message, NewDecision, NewTerm, Plan, Project, SearchHit, Session,
     WorkerRun,
 };
+use crate::models::{self, ModelCatalog};
 use crate::orchestrator::{
     ChatResponse, Intent, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext,
     ProgressSink, RunOutcome,
@@ -482,4 +483,11 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<SettingsView, String> 
 #[tauri::command]
 pub fn update_settings(state: State<'_, AppState>, patch: serde_json::Value) -> Result<SettingsView, String> {
     state.update_settings(&patch)
+}
+
+#[tauri::command]
+pub async fn list_available_models(app: AppHandle) -> Result<ModelCatalog, String> {
+    use tauri::Manager;
+    let settings = app.state::<AppState>().settings()?;
+    blocking(move || Ok(models::discover_catalog(&settings))).await
 }

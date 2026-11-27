@@ -12,30 +12,30 @@ function setup() {
 }
 
 describe("settings view", () => {
-  it("loads the default CLI brain: claude --model opus --effort high", async () => {
+  it("loads the default numbered CLI brain: claude --model claude-opus-5-5 --effort high", async () => {
     setup();
     expect(await screen.findByRole("radio", { name: /ローカル CLI/ })).toBeChecked();
-    expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model opus --effort high");
+    expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model claude-opus-5-5 --effort high");
+    expect(screen.getByLabelText("CLI モデル")).toHaveValue("claude-opus-5-5");
     expect(screen.getByLabelText("daihon コマンドのパス")).toHaveValue("daihon");
   });
 
-  it("changes the CLI model / effort and saves through update_settings", async () => {
+  it("changes the CLI model / effort via select boxes and saves through update_settings", async () => {
     const { api, user, onSaved } = setup();
     const spy = vi.spyOn(api, "updateSettings");
     await screen.findByTestId("cli-preview");
-    await user.clear(screen.getByLabelText("CLI モデル"));
-    await user.type(screen.getByLabelText("CLI モデル"), "sonnet");
+    await user.selectOptions(screen.getByLabelText("CLI モデル"), "claude-sonnet-5-5");
     await user.selectOptions(screen.getByLabelText("CLI effort"), "max");
-    expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model sonnet --effort max");
+    expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model claude-sonnet-5-5 --effort max");
     await user.clear(screen.getByLabelText("daihon コマンドのパス"));
     await user.type(screen.getByLabelText("daihon コマンドのパス"), "/opt/bin/daihon");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("保存しました"));
     const patch = spy.mock.calls[0][0];
-    expect(patch.brain).toMatchObject({ provider: "cli", cli_model: "sonnet", cli_effort: "max" });
+    expect(patch.brain).toMatchObject({ provider: "cli", cli_model: "claude-sonnet-5-5", cli_effort: "max" });
     expect(patch.brain).not.toHaveProperty("anthropic_api_key");
     expect(patch.daihon_binary).toBe("/opt/bin/daihon");
-    expect(api.data.settings.brain.cli_model).toBe("sonnet");
+    expect(api.data.settings.brain.cli_model).toBe("claude-sonnet-5-5");
     expect(onSaved).toHaveBeenCalled();
   });
 
@@ -54,29 +54,29 @@ describe("settings view", () => {
     await waitFor(() => expect(api.data.settings.brain.anthropic_api_key).toBe("sk-ant-test"));
   });
 
-  it("toggles worker agents and configures model, effort and timeout", async () => {
+  it("toggles worker agents and selects numbered models, custom models, effort and timeout", async () => {
     const { api, user } = setup();
     expect(await screen.findByTestId("worker-preview-claude")).toHaveTextContent(
-      "claude -p --permission-mode acceptEdits --model opus --effort high",
+      "claude -p --permission-mode acceptEdits --model claude-opus-5-5 --effort high",
     );
     expect(screen.getByTestId("worker-preview-codex")).toHaveTextContent("codex exec -s workspace-write");
     expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent("agy --disable-slash-commands --mode accept-edits");
 
-    await user.clear(screen.getByLabelText("claude のモデル"));
-    await user.type(screen.getByLabelText("claude のモデル"), "sonnet");
+    await user.selectOptions(screen.getByLabelText("claude のモデル"), "claude-sonnet-5-5");
     await user.selectOptions(screen.getByLabelText("claude の effort"), "medium");
-    expect(screen.getByTestId("worker-preview-claude")).toHaveTextContent("--model sonnet --effort medium");
+    expect(screen.getByTestId("worker-preview-claude")).toHaveTextContent("--model claude-sonnet-5-5 --effort medium");
 
-    await user.type(screen.getByLabelText("codex のモデル"), "gpt-5.4");
+    await user.selectOptions(screen.getByLabelText("codex のモデル"), "gpt-6.1-sol");
     await user.selectOptions(screen.getByLabelText("codex の effort"), "high");
     expect(screen.getByTestId("worker-preview-codex")).toHaveTextContent(
-      "codex exec -s workspace-write -m gpt-5.4 -c model_reasoning_effort=high",
+      "codex exec -s workspace-write -m gpt-6.1-sol -c model_reasoning_effort=high",
     );
 
-    await user.type(screen.getByLabelText("agy のモデル"), "gemini-3-pro");
+    await user.selectOptions(screen.getByLabelText("agy のモデル"), "__custom__");
+    await user.type(screen.getByLabelText("agy のモデル（カスタム入力）"), "gemini-4-neon-custom");
     await user.selectOptions(screen.getByLabelText("agy の effort"), "xhigh");
     expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent(
-      "agy --disable-slash-commands --mode accept-edits --model gemini-3-pro --effort xhigh",
+      "agy --disable-slash-commands --mode accept-edits --model gemini-4-neon-custom --effort xhigh",
     );
 
     await user.clear(screen.getByLabelText("作業エージェントのタイムアウト（秒）"));
@@ -86,14 +86,27 @@ describe("settings view", () => {
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(api.data.settings.workers.enabled).toEqual(["claude", "codex"]));
     expect(api.data.settings.workers).toMatchObject({
-      claude_model: "sonnet",
+      claude_model: "claude-sonnet-5-5",
       claude_effort: "medium",
-      codex_model: "gpt-5.4",
+      codex_model: "gpt-6.1-sol",
       codex_effort: "high",
-      agy_model: "gemini-3-pro",
+      agy_model: "gemini-4-neon-custom",
       agy_effort: "xhigh",
       timeout_secs: 900,
     });
+  });
+
+  it("loads live models from listAvailableModels into the dropdowns", async () => {
+    const { api } = fakeApi();
+    vi.spyOn(api, "listAvailableModels").mockResolvedValue({
+      claude: [{ id: "claude-opus-5-5", label: "Claude Opus 5.5（claude-opus-5-5）", source: "builtin" }],
+      codex: [{ id: "gpt-6.2-preview", label: "GPT-6.2 Preview（gpt-6.2-preview）", source: "cache" }],
+      agy: [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)（gemini-4-neon-high）", source: "cli" }],
+    });
+    render(<SettingsScreen api={api} />);
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "GPT-6.2 Preview（gpt-6.2-preview）" })).toBeInTheDocument(),
+    );
   });
 
   it("shows the Daihon auto-registration toggle (on by default) and saves it", async () => {

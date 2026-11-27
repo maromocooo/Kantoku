@@ -164,7 +164,7 @@ impl ClaudeWorkerRunner {
     pub fn new(binary: impl Into<String>) -> Self {
         Self {
             binary: binary.into(),
-            model: Some("opus".into()),
+            model: Some("claude-opus-5-5".into()),
             effort: Some("high".into()),
             extra_args: Vec::new(),
         }
@@ -444,7 +444,7 @@ mod tests {
         let c = ClaudeWorkerRunner::new("claude").command(&t);
         assert_eq!(
             c.args,
-            ["-p", "--permission-mode", "acceptEdits", "--model", "opus", "--effort", "high", "do it"]
+            ["-p", "--permission-mode", "acceptEdits", "--model", "claude-opus-5-5", "--effort", "high", "do it"]
         );
         let c = CodexWorkerRunner::new("codex").command(&t);
         assert_eq!(c.args[..2], ["exec", "-C"]);

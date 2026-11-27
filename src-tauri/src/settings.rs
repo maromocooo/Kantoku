@@ -71,7 +71,7 @@ impl Default for BrainSettings {
             provider: ProviderKind::Cli,
             cli_kind: CliKind::Claude,
             cli_binary: "claude".into(),
-            cli_model: "opus".into(),
+            cli_model: "claude-opus-5-5".into(),
             cli_effort: "high".into(),
             cli_permission_mode: "plan".into(),
             cli_extra_args: Vec::new(),
@@ -80,7 +80,7 @@ impl Default for BrainSettings {
             anthropic_model: "claude-opus-5-5".into(),
             anthropic_base_url: "https://api.anthropic.com".into(),
             openai_api_key: None,
-            openai_model: "gpt-5".into(),
+            openai_model: "gpt-6.1-sol".into(),
             openai_base_url: "https://api.openai.com".into(),
             api_effort: "high".into(),
             api_timeout_secs: 600,
@@ -109,7 +109,7 @@ impl Default for WorkerSettings {
     fn default() -> Self {
         Self {
             claude_binary: "claude".into(),
-            claude_model: "opus".into(),
+            claude_model: "claude-opus-5-5".into(),
             claude_effort: "high".into(),
             codex_binary: "codex".into(),
             codex_model: None,
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(s.brain.provider, ProviderKind::Cli);
         assert_eq!(
             (s.brain.cli_binary.as_str(), s.brain.cli_model.as_str(), s.brain.cli_effort.as_str()),
-            ("claude", "opus", "high")
+            ("claude", "claude-opus-5-5", "high")
         );
         assert_eq!(s.brain.cli_permission_mode, "plan");
         assert_eq!(s.daihon_binary, "daihon");
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(s.brain.provider, ProviderKind::AnthropicApi);
         assert_eq!(s.brain.cli_kind, CliKind::Agy);
         assert_eq!(s.brain.anthropic_api_key.as_deref(), Some("sk-test"));
-        assert_eq!(s.brain.cli_model, "opus", "untouched fields survive");
+        assert_eq!(s.brain.cli_model, "claude-opus-5-5", "untouched fields survive");
         assert_eq!(s.daihon_binary, "/opt/daihon");
 
         // The masked value from the UI does not overwrite the real key.

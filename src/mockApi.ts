@@ -36,6 +36,7 @@ import type {
   RuntimeLogLevel,
 } from "./api";
 import { RUNTIME_LOG_CAPACITY } from "./api";
+import { BUILTIN_MODEL_CATALOG } from "./components/ModelSelect";
 
 export interface MockOptions {
   /** Delay between simulated autonomous-run events (ms). */
@@ -74,7 +75,7 @@ export function defaultSettings(): KantokuSettings {
       provider: "cli",
       cli_kind: "claude",
       cli_binary: "claude",
-      cli_model: "opus",
+      cli_model: "claude-opus-5-5",
       cli_effort: "high",
       cli_permission_mode: "plan",
       cli_extra_args: [],
@@ -83,7 +84,7 @@ export function defaultSettings(): KantokuSettings {
       anthropic_model: "claude-opus-5-5",
       anthropic_base_url: "https://api.anthropic.com",
       openai_api_key: null,
-      openai_model: "gpt-5",
+      openai_model: "gpt-6.1-sol",
       openai_base_url: "https://api.openai.com",
       api_effort: "high",
       api_timeout_secs: 600,
@@ -91,7 +92,7 @@ export function defaultSettings(): KantokuSettings {
     },
     workers: {
       claude_binary: "claude",
-      claude_model: "opus",
+      claude_model: "claude-opus-5-5",
       claude_effort: "high",
       codex_binary: "codex",
       codex_model: null,
@@ -1087,6 +1088,9 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async getSettings() {
       return view(data.settings);
+    },
+    async listAvailableModels() {
+      return clone(BUILTIN_MODEL_CATALOG);
     },
     async updateSettings(patch: SettingsPatch) {
       const next = clone(data.settings) as unknown as Record<string, unknown>;

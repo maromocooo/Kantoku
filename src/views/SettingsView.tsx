@@ -1,15 +1,18 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Bot, Cloud, Cpu, KeyRound, Loader2, Save, Terminal, Workflow, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Bot, Cloud, Cpu, KeyRound, Loader2, RefreshCw, Save, Terminal, Workflow, WifiOff } from "lucide-react";
 import {
   errorText,
+  type BrainSettings,
   type KantokuApi,
   type KantokuSettings,
+  type ModelCatalog,
   type ProviderKind,
   type SettingsPatch,
   type SettingsView,
   type WorkerKind,
   type WorkerSettings,
 } from "../api";
+import ModelSelect, { BUILTIN_MODEL_CATALOG, claudeApiModels } from "../components/ModelSelect";
 
 interface Props {
   api: KantokuApi;
@@ -20,11 +23,36 @@ const MASK = "********";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 
-const WORKER_META: Record<WorkerKind, { role: string; modelPlaceholder: string; efforts: readonly string[] }> = {
-  claude: { role: "設計・複数ファイル実装", modelPlaceholder: "opus（空欄で CLI 既定）", efforts: EFFORTS },
-  codex: { role: "テスト・検証・差分修正", modelPlaceholder: "CLI 既定（例: gpt-5.4）", efforts: CODEX_EFFORTS },
-  agy: { role: "定型生成・調査・文書", modelPlaceholder: "CLI 既定", efforts: EFFORTS },
+const WORKER_META: Record<WorkerKind, { role: string; customPlaceholder: string; efforts: readonly string[] }> = {
+  claude: { role: "設計・複数ファイル実装", customPlaceholder: "例: claude-opus-5-5", efforts: EFFORTS },
+  codex: { role: "テスト・検証・差分修正", customPlaceholder: "例: gpt-6.1-sol", efforts: CODEX_EFFORTS },
+  agy: { role: "定型生成・調査・文書", customPlaceholder: "例: gemini-4-neon-high", efforts: EFFORTS },
 };
+
+function brainCliPreview(b: BrainSettings): string {
+  const bin = b.cli_binary.trim() || b.cli_kind;
+  const model = b.cli_model.trim();
+  const effort = b.cli_effort.trim();
+  if (b.cli_kind === "codex") {
+    const parts = [bin, "exec", "-s", "read-only"];
+    if (model) parts.push("-m", model);
+    if (effort) parts.push("-c", `model_reasoning_effort=${effort}`);
+    return [...parts, ...b.cli_extra_args].join(" ");
+  }
+  if (b.cli_kind === "agy") {
+    const parts = [bin, "--disable-slash-commands", "--mode", "plan"];
+    if (model) parts.push("--model", model);
+    if (effort) parts.push("--effort", effort);
+    return [...parts, ...b.cli_extra_args].join(" ");
+  }
+  if (b.cli_kind === "custom") {
+    return [bin, ...b.cli_extra_args].join(" ");
+  }
+  const parts = [bin];
+  if (model) parts.push("--model", model);
+  if (effort) parts.push("--effort", effort);
+  return [...parts, ...b.cli_extra_args].join(" ");
+}
 
 function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
   if (w === "claude") {
@@ -46,7 +74,7 @@ function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
 }
 
 const PROVIDERS: { id: ProviderKind; title: string; sub: string; icon: typeof Terminal }[] = [
-  { id: "cli", title: "ローカル CLI", sub: "claude --model opus --effort high（既定）", icon: Terminal },
+  { id: "cli", title: "ローカル CLI", sub: "claude --model claude-opus-5-5 --effort high（既定）", icon: Terminal },
   { id: "anthropic_api", title: "Anthropic API", sub: "API キーで Claude を直接呼び出す", icon: Cloud },
   { id: "openai_api", title: "OpenAI API", sub: "API キーで OpenAI モデルを呼び出す", icon: Bot },
   { id: "deterministic", title: "オフライン", sub: "LLM を使わない決定論モード（検証用）", icon: WifiOff },
@@ -58,11 +86,26 @@ const SOURCE_LABEL = { settings: "設定に保存済み", env: "環境変数か�
 export default function SettingsScreen({ api, onSaved }: Props) {
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<KantokuSettings | null>(null);
+  const [catalog, setCatalog] = useState<ModelCatalog>(BUILTIN_MODEL_CATALOG);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [anthropicKey, setAnthropicKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+
+  const refreshModels = useCallback(() => {
+    setLoadingModels(true);
+    api
+      .listAvailableModels()
+      .then((c) => {
+        if (c && c.claude && c.codex && c.agy) setCatalog(c);
+      })
+      .catch(() => {
+        /* keep built-in numbered catalog */
+      })
+      .finally(() => setLoadingModels(false));
+  }, [api]);
 
   function adopt(v: SettingsView) {
     setView(v);
@@ -76,7 +119,8 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       .getSettings()
       .then(adopt)
       .catch((e) => setError(errorText(e)));
-  }, [api]);
+    refreshModels();
+  }, [api, refreshModels]);
 
   if (!draft || !view) {
     return (
@@ -161,7 +205,21 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     }
   }
 
-  const cliPreview = [b.cli_binary, "--model", b.cli_model, "--effort", b.cli_effort, ...b.cli_extra_args].join(" ");
+  const cliPreview = brainCliPreview(b);
+  const cliModelOptions =
+    b.cli_kind === "codex" ? catalog.codex : b.cli_kind === "agy" ? catalog.agy : catalog.claude;
+  const cliEfforts = b.cli_kind === "codex" ? CODEX_EFFORTS : EFFORTS;
+
+  function setCliKind(kind: BrainSettings["cli_kind"]) {
+    const patch: Partial<BrainSettings> = { cli_kind: kind };
+    if (["claude", "codex", "agy"].includes(b.cli_binary.trim()) && kind !== "custom") {
+      patch.cli_binary = kind;
+    }
+    if (kind === "claude") patch.cli_model = catalog.claude[0]?.id ?? "claude-opus-5-5";
+    else if (kind === "codex") patch.cli_model = catalog.codex[0]?.id ?? "gpt-6.1-sol";
+    else if (kind === "agy") patch.cli_model = catalog.agy[0]?.id ?? "gemini-4-neon-high";
+    setBrain(patch);
+  }
 
   return (
     <form className="settings-view" aria-label="設定" onSubmit={save}>
@@ -191,17 +249,39 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         {b.provider === "cli" && (
           <div className="form-grid">
             <label>
+              <span>CLI 種別</span>
+              <select
+                aria-label="CLI 種別"
+                value={b.cli_kind}
+                onChange={(e) => setCliKind(e.target.value as BrainSettings["cli_kind"])}
+              >
+                <option value="claude">claude（Claude Code）</option>
+                <option value="codex">codex（Codex CLI）</option>
+                <option value="agy">agy（Antigravity CLI）</option>
+                <option value="custom">custom</option>
+              </select>
+            </label>
+            <label>
               <span>CLI コマンド</span>
               <input aria-label="CLI コマンド" value={b.cli_binary} onChange={(e) => setBrain({ cli_binary: e.target.value })} />
             </label>
             <label>
               <span>モデル</span>
-              <input aria-label="CLI モデル" value={b.cli_model} onChange={(e) => setBrain({ cli_model: e.target.value })} />
+              <ModelSelect
+                ariaLabel="CLI モデル"
+                value={b.cli_model}
+                options={cliModelOptions}
+                allowDefault={true}
+                defaultLabel="CLI 既定"
+                customPlaceholder="例: claude-opus-5-5"
+                onChange={(v) => setBrain({ cli_model: v })}
+              />
             </label>
             <label>
               <span>effort</span>
               <select aria-label="CLI effort" value={b.cli_effort} onChange={(e) => setBrain({ cli_effort: e.target.value })}>
-                {EFFORTS.map((x) => (
+                <option value="">CLI 既定</option>
+                {cliEfforts.map((x) => (
                   <option key={x} value={x}>
                     {x}
                   </option>
@@ -241,7 +321,13 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             </label>
             <label>
               <span>モデル</span>
-              <input aria-label="Anthropic モデル" value={b.anthropic_model} onChange={(e) => setBrain({ anthropic_model: e.target.value })} />
+              <ModelSelect
+                ariaLabel="Anthropic モデル"
+                value={b.anthropic_model}
+                options={claudeApiModels(catalog.claude)}
+                customPlaceholder="例: claude-opus-5-5"
+                onChange={(v) => setBrain({ anthropic_model: v })}
+              />
             </label>
             <label>
               <span>effort</span>
@@ -274,7 +360,13 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             </label>
             <label>
               <span>モデル</span>
-              <input aria-label="OpenAI モデル" value={b.openai_model} onChange={(e) => setBrain({ openai_model: e.target.value })} />
+              <ModelSelect
+                ariaLabel="OpenAI モデル"
+                value={b.openai_model}
+                options={catalog.codex}
+                customPlaceholder="例: gpt-6.1-sol"
+                onChange={(v) => setBrain({ openai_model: v })}
+              />
             </label>
             <label>
               <span>effort</span>
@@ -300,12 +392,24 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       </section>
 
       <section className="settings-card">
-        <header>
-          <Bot size={16} aria-hidden="true" />
-          <div>
-            <h3>作業エージェント</h3>
-            <p className="muted">俯瞰エージェントがタスクを振り分ける CLI とモデル・effort を設定します。</p>
+        <header className="settings-card-head-split">
+          <div className="settings-card-head-main">
+            <Bot size={16} aria-hidden="true" />
+            <div>
+              <h3>作業エージェント</h3>
+              <p className="muted">俯瞰エージェントがタスクを振り分ける CLI とモデル・effort を設定します。</p>
+            </div>
           </div>
+          <button
+            type="button"
+            className="btn ghost sm"
+            onClick={refreshModels}
+            disabled={loadingModels}
+            title="ローカル CLI（agy models / Codex キャッシュ）から最新モデル一覧を取得"
+          >
+            <RefreshCw size={13} className={loadingModels ? "spin" : undefined} aria-hidden="true" />
+            モデル一覧を再取得
+          </button>
         </header>
         <div className="worker-toggles">
           {(["claude", "codex", "agy"] as WorkerKind[]).map((w) => {
@@ -369,11 +473,14 @@ export default function SettingsScreen({ api, onSaved }: Props) {
                 </label>
                 <label className="worker-field">
                   <span>モデル</span>
-                  <input
-                    aria-label={`${w} のモデル`}
-                    placeholder={meta.modelPlaceholder}
+                  <ModelSelect
+                    ariaLabel={`${w} のモデル`}
                     value={modelValue}
-                    onChange={(e) => setModel(e.target.value)}
+                    options={catalog[w]}
+                    allowDefault={true}
+                    defaultLabel="CLI 既定"
+                    customPlaceholder={meta.customPlaceholder}
+                    onChange={setModel}
                   />
                 </label>
                 <label className="worker-field">

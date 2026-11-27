@@ -92,7 +92,7 @@ fn cli_brain_runs_clean_session_process_and_parses_plan() {
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     assert_eq!(
         args.trim(),
-        "-p --model opus --effort high --permission-mode plan --no-session-persistence"
+        "-p --model claude-opus-5-5 --effort high --permission-mode plan --no-session-persistence"
     );
     let cwd = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
     assert!(cwd.trim().ends_with("clean-session"), "runs in an empty scratch dir: {cwd}");

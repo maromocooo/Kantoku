@@ -18,6 +18,7 @@ pub mod graph;
 pub mod headless;
 pub mod llm;
 pub mod memory;
+pub mod models;
 pub mod orchestrator;
 pub mod process;
 pub mod runtime_log;
@@ -81,6 +82,7 @@ pub fn run() {
             // settings
             commands::get_settings,
             commands::update_settings,
+            commands::list_available_models,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kantoku");

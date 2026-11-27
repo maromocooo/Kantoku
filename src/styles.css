@@ -3314,9 +3314,33 @@ input[type="radio"] {
   align-items: flex-start;
 }
 
-.settings-card > header > svg {
+.settings-card > header.settings-card-head-split {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.settings-card-head-main {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.settings-card > header > svg,
+.settings-card-head-main > svg {
   color: var(--accent);
   margin-top: 3px;
+}
+
+.model-select {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-custom-input {
+  font-family: var(--mono);
+  font-size: 12px;
 }
 
 .settings-card h3 {
