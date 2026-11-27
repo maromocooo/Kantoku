@@ -507,41 +507,11 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Capture a rich PATH (login shell + current process + standard Homebrew /
-/// Cargo / Claude locations) so `launchd`-spawned agents can locate `claude`,
-/// `codex`, `agy`, `daihon`, `uv`, `node`, `cargo`, etc.
+/// Capture a rich PATH (login+interactive shell + current process + standard
+/// Homebrew / Cargo / nvm / Claude locations) so `launchd`-spawned agents can
+/// locate `claude`, `codex`, `agy`, `daihon`, `uv`, `node`, `cargo`, etc.
 pub fn capture_runtime_path() -> String {
-    let mut entries: Vec<String> = Vec::new();
-    let mut push = |p: &str| {
-        let p = p.trim();
-        if !p.is_empty() && !entries.iter().any(|e| e == p) {
-            entries.push(p.to_string());
-        }
-    };
-
-    if let Ok(out) = process::run(
-        &process::CommandSpec::new("/bin/zsh").args(["-lc", "printf '%s' \"$PATH\""]),
-        Duration::from_secs(3),
-    ) {
-        if out.success() {
-            for part in out.stdout.split(':') {
-                push(part);
-            }
-        }
-    }
-    if let Ok(cur) = std::env::var("PATH") {
-        for part in cur.split(':') {
-            push(part);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        push(&format!("{home}/.local/bin"));
-        push(&format!("{home}/.cargo/bin"));
-    }
-    for std_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        push(std_dir);
-    }
-    entries.join(":")
+    process::runtime_path().to_string()
 }
 
 /// Render a macOS `launchd` user agent plist for `kantoku --daemon`.

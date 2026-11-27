@@ -6,10 +6,254 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+const PATH_START_MARKER: &str = "__KANTOKU_PATH_START__";
+const PATH_END_MARKER: &str = "__KANTOKU_PATH_END__";
+const SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static RUNTIME_PATH: OnceLock<String> = OnceLock::new();
+
+/// Return an enriched `PATH` suitable for spawning user-installed CLIs
+/// (`claude`, `codex`, `agy`, `daihon`, `uv`, `node`, `cargo`, `git`, …) even
+/// when `Kantoku.app` is launched from Finder / Spotlight / Dock with macOS's
+/// bare launchd `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`).
+///
+/// Computed once per process by merging:
+/// 1. The user's login+interactive shell `PATH` (`$SHELL -lic`, falling back to
+///    `-lc`) so entries configured in `~/.zshrc` / `~/.zprofile` (such as
+///    `nvm`, `~/.local/bin`, `~/.cargo/bin`, Homebrew) are discovered.
+/// 2. Well-known local toolchain directories that exist on disk.
+/// 3. The current process `PATH`.
+pub fn runtime_path() -> &'static str {
+    RUNTIME_PATH.get_or_init(compute_runtime_path).as_str()
+}
+
+fn compute_runtime_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let shell_path = probe_login_shell_path();
+    let well_known = discover_well_known_bin_dirs(home.as_deref());
+    merge_runtime_path(&current, shell_path.as_deref(), &well_known)
+}
+
+fn is_system_path_dir(p: &str) -> bool {
+    matches!(
+        p.trim(),
+        "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin" | "/usr/local/bin" | "/Library/Apple/usr/bin"
+    )
+}
+
+fn is_minimal_system_path(path_env: &str) -> bool {
+    let parts: Vec<&str> = path_env
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.is_empty() || parts.iter().all(|p| is_system_path_dir(p))
+}
+
+fn merge_runtime_path(current: &str, shell_path: Option<&str>, well_known: &[PathBuf]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        let p = p.trim();
+        if !p.is_empty() && !entries.iter().any(|e| e == p) {
+            entries.push(p.to_string());
+        }
+    };
+
+    // When launched from Finder/Dock/launchd on macOS, current PATH only has
+    // bare `/usr/bin:/bin:/usr/sbin:/sbin`. Put the user's shell PATH first so
+    // Homebrew / nvm / ~/.local/bin take precedence just like in their terminal.
+    // When launched from a terminal or test harness with a richer PATH, keep
+    // current PATH first so explicit overrides win.
+    let minimal_gui = is_minimal_system_path(current);
+    if !minimal_gui {
+        for part in current.split(':') {
+            push(part);
+        }
+    }
+    if let Some(sp) = shell_path {
+        for part in sp.split(':').filter(|p| !is_system_path_dir(p)) {
+            push(part);
+        }
+    }
+    for dir in well_known {
+        if let Some(s) = dir.to_str() {
+            push(s);
+        }
+    }
+    if let Some(sp) = shell_path {
+        for part in sp.split(':') {
+            push(part);
+        }
+    }
+    if minimal_gui {
+        for part in current.split(':') {
+            push(part);
+        }
+    }
+    for std_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push(std_dir);
+    }
+    entries.join(":")
+}
+
+fn extract_delimited_path(raw: &str) -> Option<String> {
+    let start = raw.rfind(PATH_START_MARKER)? + PATH_START_MARKER.len();
+    let rest = &raw[start..];
+    let end = rest.find(PATH_END_MARKER)?;
+    let extracted = rest[..end].trim();
+    (!extracted.is_empty()).then(|| extracted.to_string())
+}
+
+fn probe_login_shell_path() -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+            .unwrap_or_else(|| "/bin/zsh".to_string());
+        let cmd_str = format!("printf '{PATH_START_MARKER}%s{PATH_END_MARKER}' \"$PATH\"");
+        // Try interactive login shell first (loads ~/.zprofile AND ~/.zshrc
+        // where nvm / ~/.local/bin / ~/.cargo/bin usually live), then fall back
+        // to non-interactive login shell.
+        for flags in ["-lic", "-lc"] {
+            if let Some(found) = run_shell_probe(&shell, flags, &cmd_str) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+fn run_shell_probe(shell: &str, flags: &str, script: &str) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(shell);
+    cmd.args([flags, script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("TERM", "dumb");
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= SHELL_PROBE_TIMEOUT => {
+                kill_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => return None,
+        }
+    }
+    let out = reader.join().ok()?;
+    extract_delimited_path(&out)
+}
+
+fn discover_well_known_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Some(home) = home else {
+        return dirs;
+    };
+    for rel in [
+        ".local/bin",
+        ".cargo/bin",
+        ".claude/local",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".gemini/antigravity-cli/bin",
+        ".antigravity/antigravity/bin",
+    ] {
+        let p = home.join(rel);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    // Include nvm-managed Node bin directories (newest version first) so
+    // globally installed npm CLIs like `codex` are always discoverable.
+    let nvm_versions = home.join(".nvm/versions/node");
+    if let Ok(rd) = std::fs::read_dir(&nvm_versions) {
+        let mut bins: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path().join("bin"))
+            .filter(|p| p.is_dir())
+            .collect();
+        bins.sort();
+        bins.reverse();
+        dirs.extend(bins);
+    }
+    dirs
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve `program` against `path_env` (expanding a leading `~/` and
+/// searching `path_env` when `program` is a bare binary name like `claude`).
+pub fn resolve_program(program: &str, path_env: &str) -> PathBuf {
+    let trimmed = program.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.components().count() > 1 || as_path.is_absolute() {
+        return as_path.to_path_buf();
+    }
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    as_path.to_path_buf()
+}
 
 /// Tracks process-group leader PIDs currently managed by this process, so
 /// shutdown can terminate them cleanly without leaving orphan agent CLIs.
@@ -197,7 +441,12 @@ pub fn run_with_progress(
     heartbeat: Option<Duration>,
     on_progress: &mut dyn FnMut(ProcessProgress),
 ) -> Result<ProcessOutput, ProcessError> {
-    let mut cmd = Command::new(&spec.program);
+    let effective_path: &str = match spec.env.get("PATH") {
+        Some(p) => p.as_str(),
+        None => runtime_path(),
+    };
+    let resolved_program = resolve_program(&spec.program, effective_path);
+    let mut cmd = Command::new(&resolved_program);
     cmd.args(&spec.args)
         .stdin(if spec.stdin.is_some() {
             Stdio::piped()
@@ -205,7 +454,8 @@ pub fn run_with_progress(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("PATH", effective_path);
     if let Some(dir) = &spec.cwd {
         cmd.current_dir(dir);
     }
@@ -440,5 +690,63 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(guard);
         assert_eq!(registry.count(), 0);
+    }
+
+    #[test]
+    fn extracts_delimited_shell_path_ignoring_motd_noise() {
+        let noisy = "Welcome to zsh!\nsome plugin message\n__KANTOKU_PATH_START__/opt/homebrew/bin:/Users/demo/.local/bin:/usr/bin__KANTOKU_PATH_END__\nbye\n";
+        assert_eq!(
+            extract_delimited_path(noisy).as_deref(),
+            Some("/opt/homebrew/bin:/Users/demo/.local/bin:/usr/bin")
+        );
+        assert_eq!(extract_delimited_path("no markers here"), None);
+    }
+
+    #[test]
+    fn merge_runtime_path_prefers_shell_when_gui_path_is_minimal_and_keeps_custom_path_first() {
+        let well_known = vec![PathBuf::from("/Users/demo/.local/bin")];
+        // Finder / launchd bare GUI PATH → shell PATH goes before /usr/bin.
+        let gui = merge_runtime_path(
+            "/usr/bin:/bin:/usr/sbin:/sbin",
+            Some("/Users/demo/.nvm/versions/node/v24/bin:/opt/homebrew/bin:/usr/bin"),
+            &well_known,
+        );
+        let gui_parts: Vec<&str> = gui.split(':').collect();
+        assert_eq!(gui_parts[0], "/Users/demo/.nvm/versions/node/v24/bin");
+        assert!(gui_parts.contains(&"/Users/demo/.local/bin"));
+        assert!(gui_parts.iter().position(|&p| p == "/Users/demo/.local/bin").unwrap()
+            < gui_parts.iter().position(|&p| p == "/usr/bin").unwrap());
+
+        // Custom terminal / test PATH → current PATH keeps top priority.
+        let cli = merge_runtime_path(
+            "/tmp/custom-test-bin:/usr/bin:/bin",
+            Some("/opt/homebrew/bin:/usr/bin"),
+            &well_known,
+        );
+        let cli_parts: Vec<&str> = cli.split(':').collect();
+        assert_eq!(cli_parts[0], "/tmp/custom-test-bin");
+        assert!(cli_parts.contains(&"/opt/homebrew/bin"));
+        assert!(cli_parts.contains(&"/Users/demo/.local/bin"));
+    }
+
+    #[test]
+    fn resolve_program_finds_executable_in_enriched_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("my-mock-claude");
+        std::fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+        assert_eq!(resolve_program("my-mock-claude", &path_env), bin);
+
+        // And `run` executes a bare binary name found via PATH override.
+        let out = run(&CommandSpec::new("my-mock-claude").env("PATH", path_env), Duration::from_secs(5)).unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout.trim(), "ok");
     }
 }

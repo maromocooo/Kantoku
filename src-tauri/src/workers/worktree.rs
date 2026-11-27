@@ -28,8 +28,16 @@ pub enum MergeOutcome {
     NoChanges,
 }
 
+fn git_cmd() -> Command {
+    let path = crate::process::runtime_path();
+    let git = crate::process::resolve_program("git", path);
+    let mut cmd = Command::new(git);
+    cmd.env("PATH", path);
+    cmd
+}
+
 fn git_out(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    Command::new("git")
+    git_cmd()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -57,7 +65,7 @@ fn has_git_identity(dir: &Path) -> bool {
 }
 
 fn git_commit_cmd(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_cmd();
     cmd.arg("-C").arg(dir);
     if !has_git_identity(dir) {
         cmd.args(["-c", "user.name=Kantoku", "-c", "user.email=kantoku@local"]);
@@ -263,7 +271,7 @@ pub fn merge_part_worktree(root: &Path, wt: &PartWorktree, part_key: &str) -> Re
     // try applying the part's patch directly with 3-way fallback.
     let diff_out = git_out(root, &["diff", "--binary", &format!("{}..{}", wt.base_commit, wt.branch)])?;
     if diff_out.status.success() && !diff_out.stdout.is_empty() {
-        let mut child = Command::new("git")
+        let mut child = git_cmd()
             .arg("-C")
             .arg(root)
             .args(["apply", "--3way"])

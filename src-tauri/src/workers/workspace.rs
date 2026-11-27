@@ -52,7 +52,10 @@ fn hash_file(path: &Path) -> Option<u64> {
 }
 
 pub fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+    let path = crate::process::runtime_path();
+    let git = crate::process::resolve_program("git", path);
+    Command::new(git)
+        .env("PATH", path)
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -62,7 +65,10 @@ pub fn is_git_repo(dir: &Path) -> bool {
 }
 
 fn git_status(dir: &Path) -> Option<Vec<(String, String)>> {
-    let out = Command::new("git")
+    let path = crate::process::runtime_path();
+    let git = crate::process::resolve_program("git", path);
+    let out = Command::new(git)
+        .env("PATH", path)
         .arg("-C")
         .arg(dir)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
