@@ -13,6 +13,7 @@
 //! 3. Verify the deliverable with real commands and publish a
 //!    [`FinalReport`] that only lists commands that actually passed.
 
+pub mod clarify;
 pub mod context;
 pub mod drift;
 pub mod intent;
@@ -20,6 +21,7 @@ pub mod parallel;
 pub mod parts;
 pub mod verify;
 
+pub use clarify::{ClarificationAnswerInput, PendingQuestion, PendingQuestionKind};
 pub use context::{build_worker_prompt, render_plan_message, FinalReport, OverseerContext, PlanDetails};
 pub use drift::{brief_from_snapshot, detect_drift_or_deviation, CourseCorrection, DriftInput};
 pub use intent::{classify_intent, requested_worker_hint, Intent};
@@ -43,12 +45,13 @@ use crate::llm::{
 };
 use crate::memory::{
     group_by_project, normalize_text, parse_query, Decision, GlossaryTerm, HitKind, MemoryError,
-    MemoryStore, Message, NewEvent, NewPlan, NewPlanStep, NewWorkerRun, Plan, Session, StepUpdate,
+    MemoryStore, Message, NewDecision, NewEvent, NewPlan, NewPlanStep, NewWorkerRun, Plan, Session, StepUpdate,
     WorkerRun, WorkerRunCompletion,
 };
+use crate::notify::NtfyClient;
 use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::KantokuSettings;
+use crate::settings::{system_env, KantokuSettings, NotifySettings, DAIHON_NTFY_TOPIC_ENV};
 use crate::workers::{
     run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
     WorkerSet, WorkerTask,
@@ -128,6 +131,11 @@ pub struct OrchestratorConfig {
     pub max_parallel_workers: usize,
     /// Pause each part in `review_pending` after unit tests pass for user review.
     pub require_part_approval: bool,
+    /// Ask pre-plan clarification questions when high-impact requirements are
+    /// ambiguous (no cap on count).
+    pub clarify_before_plan: bool,
+    /// Unified Daihon & Kantoku `ntfy` smartphone notification settings.
+    pub notify: NotifySettings,
 }
 
 impl OrchestratorConfig {
@@ -148,6 +156,8 @@ impl OrchestratorConfig {
             parallel_parts_mode: false,
             max_parallel_workers: 3,
             require_part_approval: false,
+            clarify_before_plan: false,
+            notify: NotifySettings::default(),
         }
     }
 
@@ -163,6 +173,8 @@ impl OrchestratorConfig {
             parallel_parts_mode: s.parallel_parts_mode,
             max_parallel_workers: s.max_parallel_workers.clamp(1, 16),
             require_part_approval: s.require_part_approval,
+            clarify_before_plan: s.clarify_before_plan,
+            notify: s.notify.clone(),
             ..Self::new(state_dir)
         }
     }
@@ -232,6 +244,14 @@ pub enum OrchestratorEvent {
     ActiveAgentsChanged { agents: Vec<ActiveAgent> },
     /// Live state transition of one decomposed part in parallel-parts mode.
     PartUpdated { plan_id: String, part: PartState },
+    /// Pre-plan clarification or non-blocking execution blocker question opened.
+    QuestionOpened { question: PendingQuestion },
+    /// Pending question resolved (from desktop UI, chat, or `ntfy` phone reply).
+    QuestionResolved {
+        question_id: String,
+        project_id: String,
+        answered_via: String,
+    },
 }
 
 pub trait ProgressSink: Send + Sync {
@@ -314,6 +334,10 @@ pub struct ChatResponse {
     /// investigation subagent should be launched in a separate process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub investigation: Option<InvestigationRequest>,
+    /// Populated when the overseer asks pre-plan clarification questions before
+    /// drafting a plan (no cap on question count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -695,6 +719,47 @@ impl Orchestrator {
         let mut plan = None;
         let mut qa = None;
         let mut investigation: Option<InvestigationRequest> = None;
+        let mut pending_question: Option<PendingQuestion> = None;
+
+        // If this session has an open clarification / execution-blocker question
+        // and the user typed a direct reply in chat (not a memory lookup or
+        // investigation), treat the message as the answer to that question!
+        let open_in_session = self
+            .db(|s| clarify::list_open_questions(s, Some(project_id)))?
+            .into_iter()
+            .rev()
+            .find(|q| q.session_id == session.id);
+        if let Some(open_q) = open_in_session {
+            if !matches!(intent, Intent::MemoryQuestion | Intent::Investigate | Intent::ApprovePlan) {
+                let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
+                extracted_decisions = out.decisions;
+                extracted_terms = out.terms;
+                let lower = text.trim().to_ascii_lowercase();
+                let skip = matches!(lower.as_str(), "スキップ" | "お任せ" | "おまかせ" | "skip" | "質問スキップ");
+                let use_rec = matches!(lower.as_str(), "おすすめ" | "おすすめで" | "おすすめで進めて" | "recommended");
+                let answers = if skip {
+                    vec![]
+                } else if use_rec {
+                    clarify::recommended_answers(&open_q)
+                } else {
+                    clarify::parse_freeform_answers(&open_q, text)
+                };
+                let (resolved_plan, reply) = self.resolve_pending_question(&open_q.id, &answers, skip, "chat")?;
+                return Ok(ChatResponse {
+                    session_id: session.id,
+                    intent: Intent::DevRequest,
+                    user_message: out.message,
+                    reply,
+                    plan: resolved_plan,
+                    qa: None,
+                    extracted_decisions,
+                    extracted_terms,
+                    notices: self.brain.take_notices(),
+                    investigation: None,
+                    pending_question: None,
+                });
+            }
+        }
 
         let (user_message, reply_kind, mut reply_text) = match intent {
             Intent::MemoryQuestion => {
@@ -727,10 +792,24 @@ impl Orchestrator {
                     ),
                     _ => text.to_string(),
                 };
-                let p = self.create_plan_from_request(project_id, Some(&session.id), &request)?;
-                let body = render_plan_message(&p, &PlanDetails::from_plan(&p));
-                plan = Some(p);
-                (out.message, "plan", body)
+                let maybe_q = if intent == Intent::DevRequest
+                    && self.config.clarify_before_plan
+                    && !is_short_continuation_request(text)
+                {
+                    self.maybe_open_pre_plan_clarification(project_id, &session.id, &request)?
+                } else {
+                    None
+                };
+                if let Some(q) = maybe_q {
+                    let body = clarify::render_question_markdown(&q);
+                    pending_question = Some(q);
+                    (out.message, "clarification", body)
+                } else {
+                    let p = self.create_plan_from_request(project_id, Some(&session.id), &request)?;
+                    let body = render_plan_message(&p, &PlanDetails::from_plan(&p));
+                    plan = Some(p);
+                    (out.message, "plan", body)
+                }
             }
             Intent::Investigate => {
                 let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
@@ -830,7 +909,208 @@ impl Orchestrator {
             extracted_terms,
             notices,
             investigation,
+            pending_question,
         })
+    }
+
+    /// Ask the brain whether pre-plan clarification questions are warranted.
+    /// Returns `Some(PendingQuestion)` (persisted + pushed via `ntfy` if enabled)
+    /// when important design decisions are undecided; `None` otherwise.
+    fn maybe_open_pre_plan_clarification(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        request: &str,
+    ) -> Result<Option<PendingQuestion>> {
+        let project = self.db(|s| s.get_project(project_id))?;
+        let resolved_root = self.resolve_project_root(&project);
+        let bundle = self.db(|s| s.recall_for_project(project_id, request, RECALL_LIMIT))?;
+        let memories = snippets_from_bundle(&bundle, project_id);
+        let snapshot = resolved_root.as_deref().and_then(|r| self.daihon_snapshot(r));
+        let daihon = snapshot.as_ref().and_then(brief_of);
+        let conversation = self.recent_conversation(session_id, 10)?;
+        let req = PlanRequest {
+            project_name: project.name.clone(),
+            project_root: project.root_path.clone(),
+            request: request.to_string(),
+            conversation,
+            memories,
+            daihon,
+            parallel_parts_mode: self.config.parallel_parts_mode,
+        };
+        let draft = match self.brain.clarify(&req) {
+            Ok(d) => d,
+            Err(e) => {
+                self.logger.warn("overseer", format!("設計前質問の確認に失敗したためそのままプラン作成へ進みます: {e}"));
+                return Ok(None);
+            }
+        };
+        if !draft.needs_clarification || draft.questions.is_empty() {
+            return Ok(None);
+        }
+        let q = PendingQuestion::new_pre_plan(
+            project_id,
+            session_id,
+            request,
+            draft.intro,
+            draft.questions,
+        );
+        self.db(|s| clarify::upsert_question(s, q.clone()))?;
+        self.emit(OrchestratorEvent::QuestionOpened { question: q.clone() });
+        self.notify_question_async(&q, &project.name);
+        Ok(Some(q))
+    }
+
+    /// Resolve a pending pre-plan clarification or execution-blocker question
+    /// (from desktop UI, chat text, or two-way `ntfy` phone reply).
+    pub fn resolve_pending_question(
+        &self,
+        question_id: &str,
+        answers: &[ClarificationAnswerInput],
+        skip: bool,
+        answered_via: &str,
+    ) -> Result<(Option<Plan>, Message)> {
+        let mut q = self
+            .db(|s| clarify::get_question(s, question_id))?
+            .ok_or_else(|| OrchestratorError::InvalidState(format!("質問 `{question_id}` が見つかりません")))?;
+        if !q.is_open() {
+            return Err(OrchestratorError::InvalidState(format!(
+                "質問 `{question_id}` はすでに回答済みです（{}）",
+                q.status
+            )));
+        }
+
+        let (summary, decision_pairs) = if skip {
+            ("（質問をスキップしてお任せで進行）".to_string(), vec![])
+        } else {
+            clarify::format_answers_and_decisions(&q, answers)
+        };
+
+        // Persist user choices as first-class Decisions in memory so future
+        // sessions and the Context Graph remember every design agreement.
+        if !skip {
+            let source_ref = format!("clarification:{}", q.id);
+            let _ = self.db(|s| {
+                for (title, conclusion) in &decision_pairs {
+                    let _ = s.record_decision(NewDecision {
+                        project_id: q.project_id.clone(),
+                        session_id: Some(q.session_id.clone()),
+                        title: clip_one_line(title, 80),
+                        conclusion: conclusion.clone(),
+                        rationale: Some(format!("設計・開発時の確認質問への回答（経由: {answered_via}）")),
+                        tradeoffs: None,
+                        source_ref: Some(source_ref.clone()),
+                    });
+                }
+                Ok(())
+            });
+        }
+
+        q.status = if skip { "skipped" } else { "answered" }.into();
+        q.answers_summary = Some(summary.clone());
+        q.answered_via = Some(answered_via.to_string());
+        self.db(|s| clarify::upsert_question(s, q.clone()))?;
+        self.emit(OrchestratorEvent::QuestionResolved {
+            question_id: q.id.clone(),
+            project_id: q.project_id.clone(),
+            answered_via: answered_via.to_string(),
+        });
+
+        let via_note = if answered_via == "ntfy" {
+            "📱 スマホ通知（ntfy）から回答を受信しました。\n\n"
+        } else {
+            ""
+        };
+
+        match q.kind {
+            PendingQuestionKind::PrePlan => {
+                if answered_via == "ntfy" {
+                    let _ = self.post(
+                        &q.session_id,
+                        "progress",
+                        &format!("{via_note}{summary}"),
+                    );
+                }
+                let combined_request = if skip || summary.trim().is_empty() {
+                    q.original_request.clone()
+                } else {
+                    format!(
+                        "{}\n\n## 設計前の確認質問へのユーザー回答（必ず反映すること）\n{summary}",
+                        q.original_request
+                    )
+                };
+                let p = self.create_plan_from_request(&q.project_id, Some(&q.session_id), &combined_request)?;
+                let body = render_plan_message(&p, &PlanDetails::from_plan(&p));
+                let msg = self.post(&q.session_id, "plan", &body)?;
+                Ok((Some(p), msg))
+            }
+            PendingQuestionKind::ExecutionBlocker => {
+                let answer_text = if summary.trim().is_empty() {
+                    "デフォルトの方針で進めてください".to_string()
+                } else {
+                    summary.clone()
+                };
+                let mut updated_plan = None;
+                if let (Some(plan_id), Some(part_key)) = (&q.plan_id, &q.part_key) {
+                    if let Ok((p, _)) = self.mutate_part(plan_id, part_key, |pt| {
+                        pt.status = PartStatus::Revising;
+                        pt.review_feedback = Some(format!("ユーザーからの回答: {answer_text}"));
+                        pt.pending_question_id = None;
+                        pt.blocker_question = None;
+                        pt.error = None;
+                    }) {
+                        updated_plan = Some(p);
+                        self.part_signal.notify();
+                    }
+                }
+                let msg = self.post(
+                    &q.session_id,
+                    "progress",
+                    &format!("{via_note}💬 質問への回答を受け取り、保留していたパーツを再開します:\n{answer_text}"),
+                )?;
+                Ok((updated_plan, msg))
+            }
+        }
+    }
+
+    pub(crate) fn notify_question_async(&self, q: &PendingQuestion, project_name: &str) {
+        if !self.config.notify.enabled || !self.config.notify.on_question {
+            return;
+        }
+        let Some(client) = NtfyClient::from_settings(&self.config.notify) else {
+            return;
+        };
+        let q = q.clone();
+        let pname = project_name.to_string();
+        let logger = self.logger.clone();
+        std::thread::spawn(move || {
+            match clarify::send_question_ntfy(&client, &q, &pname) {
+                Ok(()) => logger.info("notify", format!("ntfy へ質問通知を送信しました（{}）", q.id)),
+                Err(e) => logger.warn("notify", format!("ntfy 質問通知の送信に失敗: {e}")),
+            }
+        });
+    }
+
+    pub(crate) fn notify_part_review_async(&self, plan_id: &str, project_name: &str, part: &PartState) {
+        if !self.config.notify.enabled || !self.config.notify.on_part_review {
+            return;
+        }
+        let Some(client) = NtfyClient::from_settings(&self.config.notify) else {
+            return;
+        };
+        let plan_id = plan_id.to_string();
+        let pname = project_name.to_string();
+        let part = part.clone();
+        let logger = self.logger.clone();
+        std::thread::spawn(move || {
+            match clarify::send_part_review_ntfy(&client, &plan_id, &pname, &part) {
+                Ok(()) => logger.info(
+                    "notify",
+                    format!("ntfy へパーツ確認待ち通知を送信しました（{}）", part.part_key),
+                ),
+                Err(e) => logger.warn("notify", format!("ntfy パーツ確認通知の送信に失敗: {e}")),
+            }
+        });
     }
 
     fn pick_investigation_worker(&self, text: &str) -> Option<WorkerKind> {
@@ -1200,6 +1480,7 @@ impl Orchestrator {
             max_parallel_workers: self.config.max_parallel_workers.clamp(1, 16),
             require_part_approval: self.config.require_part_approval,
             parts: Vec::new(),
+            assumptions: draft.assumptions.clone(),
         };
         let mut plan = self.db(|s| {
             for old in s.list_plans(project_id)? {
@@ -2158,10 +2439,18 @@ impl Orchestrator {
             ),
         );
         let logger = self.logger.clone();
+        let mut watch_env = Vec::new();
+        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
+        if daihon_notify_active {
+            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
+                watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+            }
+        }
         let outcome = self.daihon_client(root).watch_with_progress(
             &WatchOptions {
                 scenario: focus.map(str::to_string),
-                dry_run_notify: true,
+                dry_run_notify: !daihon_notify_active,
+                env: watch_env,
             },
             &mut |p| match p {
                 crate::process::ProcessProgress::Heartbeat { elapsed } => {
@@ -2449,6 +2738,24 @@ fn daihon_stopped_auto_check(snap: &DaihonSnapshot, focus: Option<&str>) -> Opti
         check_description: check.description.clone(),
         reason: check.reason.clone(),
     })
+}
+
+fn is_short_continuation_request(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().count() <= 80
+        && [
+            "続きを進めて",
+            "続きをやって",
+            "続きをお願い",
+            "残りを進めて",
+            "残りをやって",
+            "残りを仕上げて",
+            "不足分を自動で仕上げて",
+            "シナリオを通し切って",
+            "不足分",
+        ]
+        .iter()
+        .any(|m| t.contains(m))
 }
 
 fn clip_one_line(text: &str, max_chars: usize) -> String {

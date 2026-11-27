@@ -39,6 +39,8 @@ pub enum PartStatus {
     Verifying,
     /// Per-part tests passed; waiting for user OK or revision feedback.
     ReviewPending,
+    /// Worker hit a genuine unresolvable blocker and asked the user a question.
+    NeedsInput,
     /// User approved this part; ready to merge back into the main tree.
     Approved,
     /// User requested revisions; queued to re-run inside the same worktree.
@@ -58,6 +60,7 @@ impl PartStatus {
             PartStatus::Running => "running",
             PartStatus::Verifying => "verifying",
             PartStatus::ReviewPending => "review_pending",
+            PartStatus::NeedsInput => "needs_input",
             PartStatus::Approved => "approved",
             PartStatus::Revising => "revising",
             PartStatus::Merging => "merging",
@@ -96,6 +99,8 @@ pub struct PartState {
     pub changed_files: Vec<ChangedFile>,
     pub verification_results: Vec<VerificationResult>,
     pub review_feedback: Option<String>,
+    pub pending_question_id: Option<String>,
+    pub blocker_question: Option<String>,
     pub error: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -120,6 +125,8 @@ impl Default for PartState {
             changed_files: Vec::new(),
             verification_results: Vec::new(),
             review_feedback: None,
+            pending_question_id: None,
+            blocker_question: None,
             error: None,
             started_at: None,
             finished_at: None,
@@ -417,7 +424,8 @@ pub fn build_part_worker_prompt(
          - 他の並列パーツとファイル衝突を避けるため、担当パーツ以外の不要なファイルは変更しないこと。\n\
          - このパーツ単体で意図どおり動くことを確かめる単体テストを必ず書き、実行して通すこと。\n\
          - 最後に 1 行で `KANTOKU_SUMMARY: <このパーツで実装・確認した要点>` を出力すること。\n\
-         - このパーツ単体の自動検証コマンドがあれば `KANTOKU_VERIFY: <command>`、利用例があれば `KANTOKU_USAGE: <command>` を出力すること。\n",
+         - このパーツ単体の自動検証コマンドがあれば `KANTOKU_VERIFY: <command>`、利用例があれば `KANTOKU_USAGE: <command>` を出力すること。\n\
+         - 認証情報・実機デバイスの不足や仕様の重大な矛盾など、どうしてもユーザーの判断なしに進められない場合のみ、勝手に仮決めせず `KANTOKU_QUESTION: <ユーザーへの質問>`（任意で `KANTOKU_OPTIONS: 案A | 案B | 案C`）を出力して終了すること。\n",
     );
     out
 }

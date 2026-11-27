@@ -337,6 +337,9 @@ pub enum SnapshotMode {
 pub struct WatchOptions {
     pub scenario: Option<String>,
     pub dry_run_notify: bool,
+    /// Optional environment variables forwarded to `daihon watch` (e.g. `DAIHON_NTFY_TOPIC`).
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,6 +543,9 @@ impl DaihonClient {
         if opts.dry_run_notify {
             spec = spec.arg("--dry-run-notify");
             display_args.push("--dry-run-notify");
+        }
+        for (k, v) in &opts.env {
+            spec = spec.env(k, v);
         }
         let out = crate::process::run_with_progress(
             &spec,

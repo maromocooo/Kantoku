@@ -266,6 +266,7 @@ impl OverseerBrain for DeterministicBrain {
             command_purposes: Default::default(),
             deliverable: None,
             memory_references,
+            assumptions: vec![],
         })
     }
 
@@ -444,6 +445,7 @@ pub fn compose_correction(req: &ReviewRequest) -> String {
 pub struct MockOverseerBrain {
     inner: DeterministicBrain,
     plan_override: Mutex<Option<PlanDraft>>,
+    clarify_override: Mutex<Option<ClarifyDraft>>,
     pub plan_requests: Mutex<Vec<PlanRequest>>,
     pub review_requests: Mutex<Vec<ReviewRequest>>,
     pub qa_requests: Mutex<Vec<QaRequest>>,
@@ -461,11 +463,24 @@ impl MockOverseerBrain {
         *b.plan_override.lock().unwrap() = Some(plan);
         b
     }
+
+    pub fn with_clarification(self, draft: ClarifyDraft) -> Self {
+        *self.clarify_override.lock().unwrap() = Some(draft);
+        self
+    }
 }
 
 impl OverseerBrain for MockOverseerBrain {
     fn name(&self) -> String {
         "mock".into()
+    }
+    fn clarify(&self, _req: &PlanRequest) -> BrainResult<ClarifyDraft> {
+        Ok(self
+            .clarify_override
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_default())
     }
     fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft> {
         self.plan_requests.lock().unwrap().push(req.clone());

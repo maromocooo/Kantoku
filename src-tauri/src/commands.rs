@@ -18,12 +18,14 @@ use crate::memory::{
     WorkerRun,
 };
 use crate::models::{self, ModelCatalog};
+use crate::notify::{parse_ntfy_reply, NtfyClient, NtfyMessage, NtfyReplyCommand};
 use crate::orchestrator::{
-    ChatResponse, ExecutionStrategy, Intent, InvestigationRequest, NullSink, Orchestrator, OrchestratorConfig,
-    OrchestratorEvent, OverseerContext, PartDecisionSignal, ProgressSink, RunOutcome,
+    clarify, ChatResponse, ClarificationAnswerInput, ExecutionStrategy, Intent, InvestigationRequest, NullSink,
+    Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext, PartDecisionSignal, PartStatus,
+    PendingQuestion, PlanDetails, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
+use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView, DAIHON_NTFY_TOPIC_ENV};
 use crate::workers::WorkerSet;
 
 /// Event name the UI listens to for orchestration progress.
@@ -352,6 +354,188 @@ impl AppState {
             .map_err(err)
     }
 
+    pub fn list_pending_questions(&self, project_id: Option<&str>) -> Result<Vec<PendingQuestion>, String> {
+        self.with_store(|s| clarify::list_open_questions(s, project_id).map_err(err))
+    }
+
+    pub fn answer_clarification(
+        &self,
+        question_id: &str,
+        answers: &[ClarificationAnswerInput],
+        skip: bool,
+        answered_via: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Option<Plan>, String> {
+        let (plan, _) = self
+            .orchestrator(sink)?
+            .resolve_pending_question(question_id, answers, skip, answered_via)
+            .map_err(err)?;
+        if daemon::socket_path(&self.state_dir).exists() {
+            let _ = DaemonClient::new(&self.state_dir).notify_part_decision("", question_id);
+        }
+        Ok(plan)
+    }
+
+    pub fn send_test_notification(&self) -> Result<String, String> {
+        let settings = self.settings()?;
+        let client = NtfyClient::configured_with_env(&settings.notify, &system_env).ok_or_else(|| {
+            "ntfy のトピックが未設定です。設定画面でトピック名を入力するか、環境変数 DAIHON_NTFY_TOPIC を設定してください。".to_string()
+        })?;
+        client.send_test()
+    }
+
+    /// True when any open clarification/blocker question OR any `review_pending`
+    /// part exists across projects (so the `ntfy` poller stays idle with zero
+    /// network traffic otherwise).
+    pub fn has_pending_human_action(&self) -> bool {
+        let Ok(open_q) = self.list_pending_questions(None) else {
+            return false;
+        };
+        if !open_q.is_empty() {
+            return true;
+        }
+        self.with_store(|s| {
+            let projects = s.list_projects().map_err(err)?;
+            for p in projects {
+                for plan in s.list_plans(&p.id).map_err(err)? {
+                    if plan.status == "executing"
+                        && PlanDetails::from_plan(&plan)
+                            .parts
+                            .iter()
+                            .any(|pt| pt.status == PartStatus::ReviewPending)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Apply one inbound `ntfy` phone reply to open questions or `review_pending` parts.
+    pub fn apply_ntfy_reply(&self, msg: &NtfyMessage, sink: Arc<dyn ProgressSink>) -> Result<bool, String> {
+        let Some(cmd) = parse_ntfy_reply(&msg.message) else {
+            return Ok(false);
+        };
+        let logger = self.runtime_logger(sink.clone());
+        match cmd {
+            NtfyReplyCommand::QuestionRecommended { question_id } => {
+                let open = self.list_pending_questions(None)?;
+                let target = question_id
+                    .as_deref()
+                    .and_then(|id| open.iter().find(|q| q.id == id))
+                    .or_else(|| open.last());
+                if let Some(q) = target {
+                    let ans = clarify::recommended_answers(q);
+                    logger.info("notify", format!("ntfy からおすすめ回答を受信（{}）", q.id));
+                    let _ = self.answer_clarification(&q.id, &ans, false, "ntfy", sink)?;
+                    return Ok(true);
+                }
+            }
+            NtfyReplyCommand::QuestionSkip { question_id } => {
+                let open = self.list_pending_questions(None)?;
+                let target = question_id
+                    .as_deref()
+                    .and_then(|id| open.iter().find(|q| q.id == id))
+                    .or_else(|| open.last());
+                if let Some(q) = target {
+                    logger.info("notify", format!("ntfy から質問スキップを受信（{}）", q.id));
+                    let _ = self.answer_clarification(&q.id, &[], true, "ntfy", sink)?;
+                    return Ok(true);
+                }
+            }
+            NtfyReplyCommand::QuestionAnswer { question_id, answer } => {
+                let open = self.list_pending_questions(None)?;
+                let target = question_id
+                    .as_deref()
+                    .and_then(|id| open.iter().find(|q| q.id == id))
+                    .or_else(|| open.last());
+                if let Some(q) = target {
+                    let parsed = clarify::parse_freeform_answers(q, &answer);
+                    logger.info("notify", format!("ntfy から質問への回答を受信（{}）: {}", q.id, answer));
+                    let _ = self.answer_clarification(&q.id, &parsed, false, "ntfy", sink)?;
+                    return Ok(true);
+                }
+            }
+            NtfyReplyCommand::PartApprove { plan_prefix, part_key } => {
+                let target = self.find_review_pending_part(plan_prefix.as_deref(), part_key.as_deref())?;
+                if let Some((plan_id, key)) = target {
+                    logger.info("notify", format!("ntfy からパーツ承認を受信（{key}）"));
+                    let _ = self.approve_part(&plan_id, &key, sink)?;
+                    return Ok(true);
+                }
+            }
+            NtfyReplyCommand::PartRevise {
+                plan_prefix,
+                part_key,
+                feedback,
+            } => {
+                let target = self.find_review_pending_part(Some(&plan_prefix), Some(&part_key))?;
+                if let Some((plan_id, key)) = target {
+                    logger.info("notify", format!("ntfy からパーツ修正指示を受信（{key}）: {feedback}"));
+                    let _ = self.request_part_revision(&plan_id, &key, &feedback, sink)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_review_pending_part(
+        &self,
+        plan_prefix: Option<&str>,
+        part_key: Option<&str>,
+    ) -> Result<Option<(String, String)>, String> {
+        self.with_store(|s| {
+            let mut matches = Vec::new();
+            for p in s.list_projects().map_err(err)? {
+                for plan in s.list_plans(&p.id).map_err(err)? {
+                    if plan.status != "executing" {
+                        continue;
+                    }
+                    if let Some(pre) = plan_prefix {
+                        if !plan.id.starts_with(pre) {
+                            continue;
+                        }
+                    }
+                    for pt in PlanDetails::from_plan(&plan).parts {
+                        if pt.status == PartStatus::ReviewPending
+                            && part_key.map_or(true, |k| pt.part_key == k)
+                        {
+                            matches.push((plan.id.clone(), pt.part_key));
+                        }
+                    }
+                }
+            }
+            Ok(matches.pop())
+        })
+    }
+
+    /// Single poll tick of `ntfy` replies (returns count of applied replies).
+    pub fn poll_ntfy_replies_once(
+        &self,
+        since_unix: i64,
+        seen_ids: &mut HashSet<String>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<usize, String> {
+        let settings = self.settings()?;
+        let Some(client) = NtfyClient::from_settings(&settings.notify) else {
+            return Ok(0);
+        };
+        if !self.has_pending_human_action() {
+            return Ok(0);
+        }
+        let replies = client.poll_replies(since_unix, seen_ids)?;
+        let mut applied = 0usize;
+        for msg in replies {
+            if self.apply_ntfy_reply(&msg, sink.clone())? {
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
     /// Run synchronously (used by tests and the headless CLI).
     pub fn run_plan_blocking(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunOutcome, String> {
         self.orchestrator(sink)?.run_plan(plan_id).map_err(err)
@@ -528,6 +712,13 @@ impl AppState {
         let logger = self.runtime_logger(sink.clone());
         let binary = settings.daihon_binary;
         let timeout = std::time::Duration::from_secs(settings.workers.timeout_secs.max(60));
+        let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
+        let mut watch_env = Vec::new();
+        if notify_on {
+            if let Some(topic) = settings.notify.resolve_topic(&system_env) {
+                watch_env.push((crate::settings::DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+            }
+        }
         let proj_id = project.id.clone();
         let proj_name = project.name.clone();
         std::thread::spawn(move || {
@@ -557,7 +748,8 @@ impl AppState {
             let outcome = client.watch_with_progress(
                 &WatchOptions {
                     scenario: target_scenario,
-                    dry_run_notify: false,
+                    dry_run_notify: !notify_on,
+                    env: watch_env,
                 },
                 &mut |p| match p {
                     crate::process::ProcessProgress::Heartbeat { elapsed } => {
@@ -922,6 +1114,58 @@ pub async fn get_part_diff(app: AppHandle, plan_id: String, part_key: String) ->
     blocking(move || app2.state::<AppState>().get_part_diff(&plan_id, &part_key)).await
 }
 
+#[tauri::command]
+pub fn list_pending_questions(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<Vec<PendingQuestion>, String> {
+    state.list_pending_questions(project_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn answer_clarification(
+    app: AppHandle,
+    question_id: String,
+    answers: Vec<ClarificationAnswerInput>,
+    skip: bool,
+) -> Result<Option<Plan>, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    let event_sink = sink(&app);
+    blocking(move || {
+        app2.state::<AppState>()
+            .answer_clarification(&question_id, &answers, skip, "ui", event_sink)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn send_test_notification(app: AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().send_test_notification()).await
+}
+
+/// Background poller that checks `ntfy` for phone replies whenever `notify.enabled`
+/// is on AND there is an open question or `review_pending` part.
+pub fn spawn_ntfy_reply_poller(app: AppHandle) {
+    use tauri::Manager;
+    std::thread::spawn(move || {
+        let mut seen = HashSet::new();
+        let mut since_unix = chrono::Utc::now().timestamp().saturating_sub(5);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            let state = app.state::<AppState>();
+            let event_sink = sink(&app);
+            if let Ok(applied) = state.poll_ntfy_replies_once(since_unix, &mut seen, event_sink) {
+                if applied > 0 {
+                    since_unix = chrono::Utc::now().timestamp().saturating_sub(2);
+                }
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Memory & Q&A
 // ---------------------------------------------------------------------------
@@ -984,14 +1228,23 @@ pub async fn run_daihon_watch(
     scenario: Option<String>,
 ) -> Result<WatchOutcome, String> {
     use tauri::Manager;
-    let binary = app.state::<AppState>().settings()?.daihon_binary;
+    let settings = app.state::<AppState>().settings()?;
+    let binary = settings.daihon_binary;
+    let mut watch_env = Vec::new();
+    let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
+    if notify_on {
+        if let Some(topic) = settings.notify.resolve_topic(&system_env) {
+            watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+        }
+    }
     let root = crate::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
     blocking(move || {
         DaihonClient::new(root)
             .with_binary(binary)
             .watch(&WatchOptions {
                 scenario,
-                dry_run_notify: false,
+                dry_run_notify: !notify_on,
+                env: watch_env,
             })
             .map_err(err)
     })

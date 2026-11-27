@@ -10,6 +10,7 @@ import type {
   ActiveAgent,
   ChatResponse,
   Citation,
+  ClarificationAnswerInput,
   ContextGraph,
   DaemonStatus,
   DaihonSnapshot,
@@ -25,6 +26,7 @@ import type {
   Message,
   OrchestratorEvent,
   PartState,
+  PendingQuestion,
   Plan,
   PlanDetails,
   PlanStep,
@@ -58,6 +60,7 @@ export interface MockData {
   terms: GlossaryTerm[];
   scenarios: Record<string, ScenarioState[]>;
   workerRuns: WorkerRun[];
+  pendingQuestions?: PendingQuestion[];
   settings: KantokuSettings;
 }
 
@@ -116,6 +119,17 @@ export function defaultSettings(): KantokuSettings {
     parallel_parts_mode: true,
     max_parallel_workers: 3,
     require_part_approval: false,
+    clarify_before_plan: true,
+    notify: {
+      enabled: false,
+      ntfy_url: "https://ntfy.sh",
+      topic: null,
+      reply_topic: null,
+      token: null,
+      on_question: true,
+      on_part_review: true,
+      on_daihon_pass: true,
+    },
     current_project_id: null,
   };
 }
@@ -1062,7 +1076,76 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         extracted_decisions: [],
         extracted_terms: [],
         notices: [],
+        pending_question: null,
       });
+    },
+    async listPendingQuestions(projectId = null) {
+      const list = data.pendingQuestions ?? [];
+      return clone(list.filter((q) => !projectId || q.project_id === projectId));
+    },
+    async answerClarification(questionId, answers: ClarificationAnswerInput[], skip = false) {
+      const list = (data.pendingQuestions ??= []);
+      const idx = list.findIndex((q) => q.id === questionId);
+      if (idx < 0) throw new Error(`未回答の質問が見つかりません: ${questionId}`);
+      const [pq] = list.splice(idx, 1);
+      const session = ensureSession(pq.project_id, pq.session_id);
+      const summaryText = skip
+        ? "お任せで進めてください（確認スキップ）"
+        : answers.map((a, i) => `Q${i + 1}: ${a.answer}`).join(" / ");
+      const userMessage = post(session, "user", "chat", summaryText);
+      let plan: Plan | null = null;
+      let replyBody = "回答を受け付けました。";
+      if (pq.kind === "pre_plan") {
+        if (!skip) {
+          for (const a of answers) {
+            const qItem = pq.questions.find((q) => q.id === a.question_id);
+            data.decisions.push({
+              id: uid("d"),
+              project_id: pq.project_id,
+              session_id: pq.session_id,
+              title: (qItem?.question ?? a.question_id).slice(0, 60),
+              conclusion: a.answer,
+              rationale: "事前ヒアリングでの確認回答",
+              tradeoffs: null,
+              source_ref: `clarification:${pq.id}`,
+              created_at: iso(),
+            });
+          }
+        }
+        plan = makePlan(pq.project_id, session.id, pq.original_request, data.settings);
+        data.plans.push(plan);
+        replyBody = `## プラン案: ${plan.goal}\n\n回答内容を設計判断として記憶し、プランを作成しました。`;
+      } else if (pq.plan_id && pq.part_key) {
+        const target = data.plans.find((p) => p.id === pq.plan_id);
+        if (target) {
+          const d = (target.details_json ? JSON.parse(target.details_json) : {}) as PlanDetails;
+          const part = d.parts?.find((pt) => pt.part_key === pq.part_key);
+          if (part) {
+            part.status = "revising";
+            part.pending_question_id = null;
+            part.blocker_question = null;
+            part.review_feedback = summaryText;
+            target.details_json = JSON.stringify(d);
+            emit({ type: "part_updated", plan_id: target.id, part: clone(part) });
+            touchPlan(target);
+          }
+          plan = target;
+        }
+        replyBody = `パーツ \`${pq.part_key}\` の確認質問への回答を受け付け、作業を再開しました。`;
+      }
+      const reply = post(session, "assistant", pq.kind === "pre_plan" ? "plan" : "progress", replyBody);
+      emit({ type: "message_added", message: clone(userMessage) });
+      emit({ type: "message_added", message: clone(reply) });
+      emit({ type: "question_resolved", question_id: pq.id, project_id: pq.project_id, answered_via: "ui" });
+      return clone(plan);
+    },
+    async sendTestNotification() {
+      const topic = data.settings.notify?.topic?.trim();
+      if (!topic) {
+        throw new Error("ntfy のトピック名を入力してください（または DAIHON_NTFY_TOPIC を設定してください）");
+      }
+      const url = data.settings.notify?.ntfy_url ?? "https://ntfy.sh";
+      return `テスト通知を送信しました（${url}/${topic} ※モック実行）`;
     },
     async getActivePlan(projectId) {
       const p = [...data.plans].reverse().find((x) => x.project_id === projectId && x.status !== "superseded");
@@ -1329,7 +1412,9 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       for (const [k, v] of Object.entries(patch)) {
         if (v && typeof v === "object" && !Array.isArray(v)) {
           const cleaned = { ...(v as Record<string, unknown>) };
-          for (const key of ["anthropic_api_key", "openai_api_key"]) if (cleaned[key] === MASK) delete cleaned[key];
+          for (const key of ["anthropic_api_key", "openai_api_key", "token"]) {
+            if (cleaned[key] === MASK) delete cleaned[key];
+          }
           next[k] = { ...(next[k] as Record<string, unknown>), ...cleaned };
         } else {
           next[k] = v;
@@ -1354,9 +1439,12 @@ function view(s: KantokuSettings): SettingsView {
   const masked = JSON.parse(JSON.stringify(s)) as KantokuSettings;
   if (masked.brain.anthropic_api_key) masked.brain.anthropic_api_key = MASK;
   if (masked.brain.openai_api_key) masked.brain.openai_api_key = MASK;
+  if (masked.notify?.token) masked.notify.token = MASK;
   return {
     settings: masked,
     anthropic_key_source: s.brain.anthropic_api_key ? "settings" : "none",
     openai_key_source: s.brain.openai_api_key ? "settings" : "none",
+    notify_topic_source: s.notify?.topic ? "settings" : "none",
+    notify_token_source: s.notify?.token ? "settings" : "none",
   };
 }

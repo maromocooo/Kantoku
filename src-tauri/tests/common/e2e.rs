@@ -322,5 +322,6 @@ pub fn greet_plan() -> PlanDraft {
         command_purposes: Default::default(),
         deliverable: Some("greet.sh（名前を渡すと挨拶を返す CLI）".into()),
         memory_references: vec![],
+        assumptions: vec![],
     }
 }

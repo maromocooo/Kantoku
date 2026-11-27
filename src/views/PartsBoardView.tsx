@@ -52,6 +52,7 @@ export const PART_STATUS_META: Record<
   running: { label: "開発中", cls: "running", group: "active" },
   verifying: { label: "単体検証中", cls: "verifying", group: "active" },
   review_pending: { label: "確認待ち", cls: "review", group: "review_pending" },
+  needs_input: { label: "回答待ち", cls: "review", group: "review_pending" },
   approved: { label: "承認済み", cls: "approved", group: "active" },
   revising: { label: "修正待ち", cls: "revising", group: "active" },
   merging: { label: "統合中", cls: "merging", group: "active" },
@@ -165,7 +166,7 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
     const c = { total: parts.length, active: 0, review: 0, merged: 0, pending: 0, failed: 0 };
     for (const p of parts) {
       if (p.status === "merged") c.merged += 1;
-      else if (p.status === "review_pending") c.review += 1;
+      else if (p.status === "review_pending" || p.status === "needs_input") c.review += 1;
       else if (p.status === "failed") c.failed += 1;
       else if (isActiveStatus(p.status)) c.active += 1;
       else c.pending += 1;
@@ -235,6 +236,28 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
     try {
       const updated = await api.requestPartRevision(plan.id, partKey, feedback.trim());
       setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleAnswerPart(partKey: string, questionId: string, answer: string) {
+    if (!answer.trim()) return;
+    setBusyKey(partKey);
+    setError(null);
+    try {
+      const updated = await api.answerClarification(
+        questionId,
+        [{ question_id: "q1", answer: answer.trim() }],
+        false,
+      );
+      if (updated) {
+        setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      } else {
+        await load();
+      }
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -478,6 +501,11 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                           busy={busyKey === part.part_key || bulkApproving}
                           onApprove={() => void handleApprove(part.part_key)}
                           onRevise={(fb) => void handleRevise(part.part_key, fb)}
+                          onAnswer={
+                            part.pending_question_id
+                              ? (ans) => void handleAnswerPart(part.part_key, part.pending_question_id!, ans)
+                              : undefined
+                          }
                           onInspect={() => setInspectedKey(part.part_key)}
                         />
                       ))}
@@ -492,7 +520,11 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                 [
                   { id: "pending", title: "待機・依存待ち", items: filteredParts.filter((p) => p.status === "pending") },
                   { id: "active", title: "並列開発・検証中", items: filteredParts.filter((p) => isActiveStatus(p.status)) },
-                  { id: "review_pending", title: "ユーザー確認待ち", items: filteredParts.filter((p) => p.status === "review_pending") },
+                  {
+                    id: "review_pending",
+                    title: "ユーザー確認・回答待ち",
+                    items: filteredParts.filter((p) => p.status === "review_pending" || p.status === "needs_input"),
+                  },
                   { id: "merged", title: "統合済み", items: filteredParts.filter((p) => p.status === "merged") },
                   { id: "failed", title: "失敗・要修正", items: filteredParts.filter((p) => p.status === "failed") },
                 ] as const
@@ -516,6 +548,11 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                             busy={busyKey === part.part_key || bulkApproving}
                             onApprove={() => void handleApprove(part.part_key)}
                             onRevise={(fb) => void handleRevise(part.part_key, fb)}
+                            onAnswer={
+                              part.pending_question_id
+                                ? (ans) => void handleAnswerPart(part.part_key, part.pending_question_id!, ans)
+                                : undefined
+                            }
                             onInspect={() => setInspectedKey(part.part_key)}
                           />
                         ))
@@ -549,6 +586,7 @@ function PartCard({
   busy,
   onApprove,
   onRevise,
+  onAnswer,
   onInspect,
 }: {
   part: PartState;
@@ -556,10 +594,12 @@ function PartCard({
   busy: boolean;
   onApprove: () => void;
   onRevise: (feedback: string) => void;
+  onAnswer?: (answer: string) => void;
   onInspect: () => void;
 }) {
   const [revisingOpen, setRevisingOpen] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [answerDraft, setAnswerDraft] = useState("");
   const meta = PART_STATUS_META[part.status] ?? { label: part.status, cls: "pending", group: "pending" };
   const blockedDeps = part.depends_on.filter((d) => !mergedKeys.has(d));
   const waitingOnDeps = part.status === "pending" && blockedDeps.length > 0;
@@ -624,6 +664,11 @@ function PartCard({
       )}
 
       {part.summary && <p className="part-summary">{part.summary}</p>}
+      {part.blocker_question && (
+        <p className="part-feedback-note">
+          <MessageSquare size={11} aria-hidden="true" /> 確認質問: {part.blocker_question}
+        </p>
+      )}
       {part.error && <p className="part-error">{part.error}</p>}
       {part.review_feedback && (
         <p className="part-feedback-note">
@@ -648,6 +693,33 @@ function PartCard({
           {part.verification_commands.length > 1 && <span className="muted">+{part.verification_commands.length - 1}</span>}
         </div>
       ) : null}
+
+      {part.status === "needs_input" && onAnswer && (
+        <div className="part-checkpoint-box part-answer-box" data-testid="part-answer-box">
+          <textarea
+            rows={2}
+            value={answerDraft}
+            onChange={(e) => setAnswerDraft(e.target.value)}
+            placeholder="質問への回答を入力してください（回答するとこのパーツだけ再開します）"
+            aria-label={`${part.title} への質問回答`}
+            disabled={busy}
+          />
+          <div className="part-revise-actions">
+            <button
+              type="button"
+              className="btn primary sm"
+              disabled={busy || !answerDraft.trim()}
+              onClick={() => {
+                onAnswer(answerDraft.trim());
+                setAnswerDraft("");
+              }}
+            >
+              {busy ? <Loader2 size={12} className="spin" aria-hidden="true" /> : <Check size={12} aria-hidden="true" />}
+              回答して作業を再開
+            </button>
+          </div>
+        </div>
+      )}
 
       {(part.status === "review_pending" || part.status === "failed") && (
         <div className="part-checkpoint-box" data-testid="part-checkpoint-actions">

@@ -240,6 +240,34 @@ pub struct StepDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationOption {
+    pub label: String,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarificationQuestion {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub options: Vec<ClarificationOption>,
+}
+
+/// Output of the pre-plan clarification check (no upper limit on question count).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClarifyDraft {
+    pub needs_clarification: bool,
+    pub intro: Option<String>,
+    pub questions: Vec<ClarificationQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanDraft {
     pub goal: String,
     pub summary: String,
@@ -258,6 +286,10 @@ pub struct PlanDraft {
     /// How past decisions / terms shaped this plan, with provenance.
     #[serde(default)]
     pub memory_references: Vec<String>,
+    /// Explicit assumptions the overseer made on minor details so the user can
+    /// spot mismatches on the PlanCard before approving.
+    #[serde(default)]
+    pub assumptions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

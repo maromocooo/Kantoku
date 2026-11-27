@@ -24,12 +24,16 @@ pub struct WorkerTask {
 
 /// Structured lines a worker may print so the overseer can pick up results
 /// without anyone copy-pasting them:
-/// `KANTOKU_SUMMARY: ...`, `KANTOKU_VERIFY: <command>`, `KANTOKU_USAGE: <command>`.
+/// `KANTOKU_SUMMARY: ...`, `KANTOKU_VERIFY: <command>`, `KANTOKU_USAGE: <command>`,
+/// and (only when genuinely blocked on a human decision)
+/// `KANTOKU_QUESTION: <question>` + optional `KANTOKU_OPTIONS: opt1 | opt2`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerMarkers {
     pub summary: Option<String>,
     pub verify_commands: Vec<String>,
     pub usage_commands: Vec<String>,
+    pub question: Option<String>,
+    pub question_options: Vec<String>,
 }
 
 pub fn parse_markers(stdout: &str) -> WorkerMarkers {
@@ -53,6 +57,18 @@ pub fn parse_markers(stdout: &str) -> WorkerMarkers {
         } else if let Some(c) = take("KANTOKU_USAGE:") {
             if !m.usage_commands.contains(&c) {
                 m.usage_commands.push(c);
+            }
+        } else if let Some(q) = take("KANTOKU_QUESTION:") {
+            m.question = Some(match m.question.take() {
+                Some(prev) => format!("{prev}\n{q}"),
+                None => q,
+            });
+        } else if let Some(opts) = take("KANTOKU_OPTIONS:") {
+            for opt in opts.split(['|', '｜']) {
+                let clean = opt.trim();
+                if !clean.is_empty() && !m.question_options.iter().any(|x| x == clean) {
+                    m.question_options.push(clean.to_string());
+                }
             }
         }
     }

@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 38 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 41 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -42,6 +42,9 @@ describe("Tauri IPC contract", () => {
     await tauriApi.approvePart("plan", "core-impl");
     await tauriApi.requestPartRevision("plan", "core-impl", "エラー処理を追加して");
     await tauriApi.getPartDiff("plan", "core-impl");
+    await tauriApi.listPendingQuestions("pid");
+    await tauriApi.answerClarification("q-1", [{ question_id: "q1", answer: "macOS" }], false);
+    await tauriApi.sendTestNotification();
     await tauriApi.searchMemory("q", "pid", 5);
     await tauriApi.recordDecision({ project_id: "p", session_id: null, title: "t", conclusion: "c", rationale: null, tradeoffs: null, source_ref: null });
     await tauriApi.recordTerm({ project_id: "p", session_id: null, term: "t", meaning: "m", context: null, source_ref: null });
@@ -65,10 +68,16 @@ describe("Tauri IPC contract", () => {
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(38);
+    expect(registered).toHaveLength(41);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);
+    expect(args.list_pending_questions).toEqual({ projectId: "pid" });
+    expect(args.answer_clarification).toEqual({
+      questionId: "q-1",
+      answers: [{ question_id: "q1", answer: "macOS" }],
+      skip: false,
+    });
     expect(args.update_plan_options).toEqual({
       planId: "plan",
       executionStrategy: "parallel_parts",

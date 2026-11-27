@@ -150,6 +150,7 @@ fn parallel_draft() -> PlanDraft {
         command_purposes: Default::default(),
         deliverable: Some("4 パーツ統合済み greet CLI".into()),
         memory_references: vec![],
+        assumptions: vec![],
     }
 }
 

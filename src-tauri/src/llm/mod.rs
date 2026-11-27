@@ -52,6 +52,12 @@ pub trait OverseerBrain: Send + Sync {
     /// Provider label for logs (`cli:claude`, `anthropic_api`, `deterministic`, ...).
     fn name(&self) -> String;
 
+    /// Optionally ask high-impact clarification questions before drafting a plan.
+    /// Default implementation returns no questions (proceed directly to planning).
+    fn clarify(&self, _req: &PlanRequest) -> BrainResult<ClarifyDraft> {
+        Ok(ClarifyDraft::default())
+    }
+
     /// Turn a request into an implementation plan (no implementation yet).
     fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft>;
 
@@ -126,6 +132,9 @@ impl FallbackBrain {
 impl OverseerBrain for FallbackBrain {
     fn name(&self) -> String {
         format!("{}+fallback", self.primary.name())
+    }
+    fn clarify(&self, req: &PlanRequest) -> BrainResult<ClarifyDraft> {
+        self.attempt("設計前の確認質問", |b| b.clarify(req), |b| b.clarify(req))
     }
     fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft> {
         self.attempt("プランニング", |b| b.plan(req), |b| b.plan(req))

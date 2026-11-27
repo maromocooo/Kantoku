@@ -111,6 +111,7 @@ export type PartStatus =
   | "running"
   | "verifying"
   | "review_pending"
+  | "needs_input"
   | "approved"
   | "revising"
   | "merging"
@@ -134,9 +135,48 @@ export interface PartState {
   changed_files: ChangedFile[];
   verification_results: VerificationResult[];
   review_feedback: string | null;
+  pending_question_id?: string | null;
+  blocker_question?: string | null;
   error: string | null;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface ClarificationOption {
+  label: string;
+  recommended: boolean;
+  detail?: string | null;
+}
+
+export interface ClarificationQuestion {
+  id: string;
+  question: string;
+  why?: string | null;
+  options: ClarificationOption[];
+}
+
+export type PendingQuestionKind = "pre_plan" | "execution_blocker";
+
+export interface PendingQuestion {
+  id: string;
+  kind: PendingQuestionKind;
+  project_id: string;
+  session_id: string;
+  plan_id?: string | null;
+  part_key?: string | null;
+  original_request: string;
+  intro?: string | null;
+  questions: ClarificationQuestion[];
+  created_at: string;
+  created_unix: number;
+  status: "open" | "answered" | "skipped" | string;
+  answers_summary?: string | null;
+  answered_via?: "ui" | "chat" | "ntfy" | string | null;
+}
+
+export interface ClarificationAnswerInput {
+  question_id: string;
+  answer: string;
 }
 
 export interface PlanDetails {
@@ -160,6 +200,8 @@ export interface PlanDetails {
   require_part_approval?: boolean;
   /** Decomposed parts with live status, dependencies and per-part test results. */
   parts?: PartState[];
+  /** Explicit minor assumptions the overseer made while drafting the plan. */
+  assumptions?: string[];
 }
 
 export type HitKind = "term" | "decision" | "project" | "message";
@@ -244,6 +286,7 @@ export interface ChatResponse {
   extracted_terms?: GlossaryTerm[];
   notices?: string[];
   investigation?: InvestigationRequest | null;
+  pending_question?: PendingQuestion | null;
 }
 
 export interface RunStarted {
@@ -496,6 +539,17 @@ export interface WorkerSettings {
   timeout_secs: number;
 }
 
+export interface NotifySettings {
+  enabled: boolean;
+  ntfy_url: string;
+  topic: string | null;
+  reply_topic: string | null;
+  token: string | null;
+  on_question: boolean;
+  on_part_review: boolean;
+  on_daihon_pass: boolean;
+}
+
 export interface KantokuSettings {
   brain: BrainSettings;
   workers: WorkerSettings;
@@ -513,6 +567,10 @@ export interface KantokuSettings {
   max_parallel_workers?: number;
   /** Default for pausing each part in `review_pending` after unit tests pass. */
   require_part_approval?: boolean;
+  /** Ask high-impact clarification questions before drafting a plan (no cap on count). */
+  clarify_before_plan?: boolean;
+  /** Unified Daihon & Kantoku smartphone notification settings (`ntfy`). */
+  notify?: NotifySettings;
   current_project_id: string | null;
 }
 
@@ -520,6 +578,8 @@ export interface SettingsView {
   settings: KantokuSettings;
   anthropic_key_source: KeySource;
   openai_key_source: KeySource;
+  notify_topic_source?: KeySource;
+  notify_token_source?: KeySource;
 }
 
 export interface ModelOption {
@@ -538,8 +598,8 @@ export interface ModelCatalog {
 
 /** Deep-partial settings document accepted by `update_settings`. */
 export type SettingsPatch = {
-  [K in keyof KantokuSettings]?: KantokuSettings[K] extends object
-    ? Partial<KantokuSettings[K]>
+  [K in keyof KantokuSettings]?: NonNullable<KantokuSettings[K]> extends object
+    ? Partial<NonNullable<KantokuSettings[K]>>
     : KantokuSettings[K];
 };
 
@@ -649,7 +709,9 @@ export type OrchestratorEvent =
   | { type: "plan_failed"; plan_id: string; reason: string }
   | { type: "runtime_log"; entry: RuntimeLogEntry }
   | { type: "active_agents_changed"; agents: ActiveAgent[] }
-  | { type: "part_updated"; plan_id: string; part: PartState };
+  | { type: "part_updated"; plan_id: string; part: PartState }
+  | { type: "question_opened"; question: PendingQuestion }
+  | { type: "question_resolved"; question_id: string; project_id: string; answered_via: string };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
@@ -686,6 +748,14 @@ export interface KantokuApi {
   approvePart(planId: string, partKey: string): Promise<Plan>;
   requestPartRevision(planId: string, partKey: string, feedback: string): Promise<Plan>;
   getPartDiff(planId: string, partKey: string): Promise<string>;
+  // clarifications & notifications
+  listPendingQuestions(projectId?: string | null): Promise<PendingQuestion[]>;
+  answerClarification(
+    questionId: string,
+    answers: ClarificationAnswerInput[],
+    skip?: boolean,
+  ): Promise<Plan | null>;
+  sendTestNotification(): Promise<string>;
   // memory & Q&A
   searchMemory(query: string, projectHint?: string | null, limit?: number): Promise<SearchHit[]>;
   recordDecision(input: NewDecision): Promise<Decision>;
@@ -737,6 +807,10 @@ export const tauriApi: KantokuApi = {
   approvePart: (planId, partKey) => invoke("approve_part", { planId, partKey }),
   requestPartRevision: (planId, partKey, feedback) => invoke("request_part_revision", { planId, partKey, feedback }),
   getPartDiff: (planId, partKey) => invoke("get_part_diff", { planId, partKey }),
+  listPendingQuestions: (projectId = null) => invoke("list_pending_questions", { projectId }),
+  answerClarification: (questionId, answers, skip = false) =>
+    invoke("answer_clarification", { questionId, answers, skip }),
+  sendTestNotification: () => invoke("send_test_notification"),
   searchMemory: (query, projectHint = null, limit = 20) =>
     invoke("search_memory", { query, projectHint, limit }),
   recordDecision: (input) => invoke("record_decision", { input }),

@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Allowed values of `messages.kind`.
-pub const MESSAGE_KINDS: &[&str] = &["chat", "qa", "plan", "progress", "course_correction", "report"];
+pub const MESSAGE_KINDS: &[&str] = &["chat", "qa", "clarification", "plan", "progress", "course_correction", "report"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -33,7 +33,21 @@ use crate::workers::{run_worker, PreviousAttempt, RoutingInput, TaskKind, Worker
 
 struct PartWorkerDone {
     part_key: String,
-    outcome: std::result::Result<PartVerified, Box<PartFailed>>,
+    outcome: PartWorkerOutcome,
+}
+
+enum PartWorkerOutcome {
+    Verified(PartVerified),
+    NeedsInput(Box<PartNeedsInput>),
+    Failed(Box<PartFailed>),
+}
+
+struct PartNeedsInput {
+    question: String,
+    options: Vec<String>,
+    changed_files: Vec<ChangedFile>,
+    worktree: PartWorktree,
+    attempts: u32,
 }
 
 struct PartVerified {
@@ -292,8 +306,10 @@ impl Orchestrator {
                     if has_ready {
                         continue;
                     }
-                    let review_waiting = latest_parts.iter().any(|p| p.status == PartStatus::ReviewPending);
-                    if review_waiting {
+                    let waiting_on_human = latest_parts
+                        .iter()
+                        .any(|p| matches!(p.status, PartStatus::ReviewPending | PartStatus::NeedsInput));
+                    if waiting_on_human {
                         seen_signal = self.part_signal.wait_since(seen_signal, Duration::from_millis(400));
                         continue;
                     }
@@ -355,20 +371,22 @@ impl Orchestrator {
         live_worktrees: &mut HashMap<String, PartWorktree>,
     ) -> Result<()> {
         match done.outcome {
-            Ok(ok) => {
+            PartWorkerOutcome::Verified(ok) => {
                 live_worktrees.insert(done.part_key.clone(), ok.worktree.clone());
                 let next_status = if require_approval {
                     PartStatus::ReviewPending
                 } else {
                     PartStatus::Approved
                 };
-                let (_, part) = self.mutate_part(plan_id, &done.part_key, |p| {
+                let (plan, part) = self.mutate_part(plan_id, &done.part_key, |p| {
                     p.status = next_status;
                     p.summary = Some(ok.summary.clone());
                     p.changed_files = ok.changed_files.clone();
                     p.verification_results = ok.verification_results.clone();
                     p.attempts = ok.attempts;
                     p.review_feedback = None;
+                    p.pending_question_id = None;
+                    p.blocker_question = None;
                     p.error = None;
                     if ok.worktree.isolated {
                         p.worktree_path = Some(ok.worktree.path.to_string_lossy().into_owned());
@@ -382,9 +400,58 @@ impl Orchestrator {
                     );
                     self.logger.info("orchestrator", &msg);
                     self.post(session_id, "progress", &msg)?;
+                    let pname = self
+                        .db(|s| s.get_project(&plan.project_id))
+                        .map(|p| p.name)
+                        .unwrap_or_else(|_| "Kantoku".into());
+                    self.notify_part_review_async(plan_id, &pname, &part);
                 }
             }
-            Err(fail) => {
+            PartWorkerOutcome::NeedsInput(ask) => {
+                live_worktrees.insert(done.part_key.clone(), ask.worktree.clone());
+                let plan_meta = self.db(|s| s.get_plan(plan_id))?;
+                let part_title = PlanDetails::from_plan(&plan_meta)
+                    .parts
+                    .iter()
+                    .find(|p| p.part_key == done.part_key)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| done.part_key.clone());
+                let q = super::clarify::PendingQuestion::new_execution_blocker(
+                    &plan_meta.project_id,
+                    session_id,
+                    plan_id,
+                    Some(done.part_key.clone()),
+                    &part_title,
+                    ask.question.clone(),
+                    ask.options,
+                );
+                self.db(|s| super::clarify::upsert_question(s, q.clone()))?;
+                let (_, part) = self.mutate_part(plan_id, &done.part_key, |p| {
+                    p.status = PartStatus::NeedsInput;
+                    p.pending_question_id = Some(q.id.clone());
+                    p.blocker_question = Some(ask.question.clone());
+                    p.changed_files = ask.changed_files.clone();
+                    p.attempts = ask.attempts;
+                    p.error = None;
+                    if ask.worktree.isolated {
+                        p.worktree_path = Some(ask.worktree.path.to_string_lossy().into_owned());
+                        p.branch_name = Some(ask.worktree.branch.clone());
+                    }
+                })?;
+                self.emit(OrchestratorEvent::QuestionOpened { question: q.clone() });
+                let body = super::clarify::render_question_markdown(&q);
+                self.logger.info(
+                    "orchestrator",
+                    format!("パーツ `{}`「{}」がユーザー確認を求めています（{}）", part.part_key, part.title, q.id),
+                );
+                self.post(session_id, "clarification", &body)?;
+                let pname = self
+                    .db(|s| s.get_project(&plan_meta.project_id))
+                    .map(|p| p.name)
+                    .unwrap_or_else(|_| "Kantoku".into());
+                self.notify_question_async(&q, &pname);
+            }
+            PartWorkerOutcome::Failed(fail) => {
                 if let Some(wt) = fail.worktree {
                     live_worktrees.insert(done.part_key.clone(), wt);
                 }
@@ -430,7 +497,7 @@ impl Orchestrator {
         mut part: PartState,
         total_parts: usize,
         merged_prereqs: &[(String, String, String)],
-    ) -> std::result::Result<PartVerified, Box<PartFailed>> {
+    ) -> PartWorkerOutcome {
         let router = WorkerRouter::new(self.config.enabled_workers.clone());
         let kind = step.kind.as_deref().and_then(TaskKind::parse);
         let mut worker = step
@@ -461,7 +528,7 @@ impl Orchestrator {
         let wt = match worktree::create_part_worktree(root, plan_id, &part.part_key) {
             Ok(wt) => wt,
             Err(e) => {
-                return Err(Box::new(PartFailed {
+                return PartWorkerOutcome::Failed(Box::new(PartFailed {
                     error: format!("worktree の作成に失敗しました: {e}"),
                     verification_results: vec![],
                     worktree: None,
@@ -499,7 +566,7 @@ impl Orchestrator {
             ));
 
             let Some(runner) = self.workers.get(worker) else {
-                return Err(Box::new(PartFailed {
+                return PartWorkerOutcome::Failed(Box::new(PartFailed {
                     error: format!("作業エージェント {worker} のランナーが設定されていません"),
                     verification_results: last_verifications,
                     worktree: Some(wt),
@@ -607,6 +674,19 @@ impl Orchestrator {
                 }
             }
 
+            // If the worker hit a genuine unresolvable blocker and emitted
+            // `KANTOKU_QUESTION:`, pause ONLY this part in `needs_input` while
+            // independent peer parts keep running in parallel.
+            if let Some(q_text) = result.markers.question.clone() {
+                return PartWorkerOutcome::NeedsInput(Box::new(PartNeedsInput {
+                    question: q_text,
+                    options: result.markers.question_options.clone(),
+                    changed_files: accumulated_changes,
+                    worktree: wt,
+                    attempts,
+                }));
+            }
+
             if !result.success {
                 let tail = result
                     .spawn_error
@@ -628,7 +708,7 @@ impl Orchestrator {
                         .worker;
                     continue;
                 }
-                return Err(Box::new(PartFailed {
+                return PartWorkerOutcome::Failed(Box::new(PartFailed {
                     error: format!("作業エージェント {worker} が失敗しました (exit {:?}): {tail}", result.exit_code),
                     verification_results: last_verifications,
                     worktree: Some(wt),
@@ -688,7 +768,7 @@ impl Orchestrator {
                 .collect();
             if failed_cmds.is_empty() {
                 part.attempts = attempts;
-                return Ok(PartVerified {
+                return PartWorkerOutcome::Verified(PartVerified {
                     summary: if summary.trim().is_empty() {
                         format!("パーツ「{}」を実装し単体テストを通過しました", part.title)
                     } else {
@@ -709,7 +789,7 @@ impl Orchestrator {
                 continue;
             }
 
-            return Err(Box::new(PartFailed {
+            return PartWorkerOutcome::Failed(Box::new(PartFailed {
                 error: format!(
                     "パーツ単体テストが通りませんでした（{} 件失敗）",
                     failed_cmds.len()
@@ -720,7 +800,7 @@ impl Orchestrator {
             }));
         }
 
-        Err(Box::new(PartFailed {
+        PartWorkerOutcome::Failed(Box::new(PartFailed {
             error: "パーツの最大試行回数に達しました".into(),
             verification_results: last_verifications,
             worktree: Some(wt),

@@ -19,6 +19,8 @@ use crate::workers::WorkerKind;
 pub const SETTINGS_KEY: &str = "kantoku.settings";
 pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const DAIHON_NTFY_TOPIC_ENV: &str = "DAIHON_NTFY_TOPIC";
+pub const KANTOKU_NTFY_TOKEN_ENV: &str = "KANTOKU_NTFY_TOKEN";
 const MASK: &str = "********";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,6 +138,62 @@ pub enum ExecutionMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NotifySettings {
+    /// Enable smartphone push notifications & two-way replies via `ntfy`.
+    pub enabled: bool,
+    /// `ntfy` server base URL (default: `https://ntfy.sh`; self-hosted supported).
+    pub ntfy_url: String,
+    /// Outbound (and default reply) topic name. Falls back to `DAIHON_NTFY_TOPIC`.
+    pub topic: Option<String>,
+    /// Optional separate reply topic. When `None` / blank, uses the same topic
+    /// with echo-tag filtering so mobile setup only needs one subscription.
+    pub reply_topic: Option<String>,
+    /// Optional Bearer access token for private/self-hosted `ntfy` topics (masked in UI).
+    pub token: Option<String>,
+    /// Notify when the overseer asks pre-plan questions or a worker hits a blocker.
+    pub on_question: bool,
+    /// Notify when a parallel part finishes unit tests and awaits user review.
+    pub on_part_review: bool,
+    /// Forward `DAIHON_NTFY_TOPIC` and disable `--dry-run-notify` on `daihon watch`.
+    pub on_daihon_pass: bool,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ntfy_url: "https://ntfy.sh".into(),
+            topic: None,
+            reply_topic: None,
+            token: None,
+            on_question: true,
+            on_part_review: true,
+            on_daihon_pass: true,
+        }
+    }
+}
+
+impl NotifySettings {
+    pub fn resolve_topic(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        resolve_api_key(&self.topic, DAIHON_NTFY_TOPIC_ENV, env)
+    }
+
+    pub fn resolve_reply_topic(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        self.reply_topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.resolve_topic(env))
+    }
+
+    pub fn resolve_token(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        resolve_api_key(&self.token, KANTOKU_NTFY_TOKEN_ENV, env)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KantokuSettings {
     pub brain: BrainSettings,
     pub workers: WorkerSettings,
@@ -158,6 +216,11 @@ pub struct KantokuSettings {
     /// Default for pausing each part in `review_pending` after its unit tests
     /// pass so the user can inspect and approve or request revisions before merge.
     pub require_part_approval: bool,
+    /// Ask high-leverage clarification questions before generating a plan when
+    /// important requirements or design forks are undecided (no cap on count).
+    pub clarify_before_plan: bool,
+    /// Unified Daihon & Kantoku smartphone notification settings (`ntfy`).
+    pub notify: NotifySettings,
     pub current_project_id: Option<String>,
 }
 
@@ -175,25 +238,32 @@ impl Default for KantokuSettings {
             parallel_parts_mode: true,
             max_parallel_workers: 3,
             require_part_approval: false,
+            clarify_before_plan: true,
+            notify: NotifySettings::default(),
             current_project_id: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeySource {
     Settings,
     Env,
+    #[default]
     None,
 }
 
-/// Settings as shown to the UI: API keys masked, with their source.
+/// Settings as shown to the UI: API keys & notify token masked, with their source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
     pub settings: KantokuSettings,
     pub anthropic_key_source: KeySource,
     pub openai_key_source: KeySource,
+    #[serde(default)]
+    pub notify_topic_source: KeySource,
+    #[serde(default)]
+    pub notify_token_source: KeySource,
 }
 
 impl KantokuSettings {
@@ -222,6 +292,11 @@ impl KantokuSettings {
                 }
             }
         }
+        if let Some(notify) = patch.get_mut("notify").and_then(Value::as_object_mut) {
+            if notify.get("token").and_then(Value::as_str) == Some(MASK) {
+                notify.remove("token");
+            }
+        }
         merge(&mut base, &patch);
         serde_json::from_value(base).map_err(|e| MemoryError::Invalid(format!("invalid settings: {e}")))
     }
@@ -230,16 +305,23 @@ impl KantokuSettings {
         let mut s = self.clone();
         let anthropic_key_source = key_source(&s.brain.anthropic_api_key, ANTHROPIC_KEY_ENV, env);
         let openai_key_source = key_source(&s.brain.openai_api_key, OPENAI_KEY_ENV, env);
+        let notify_topic_source = key_source(&s.notify.topic, DAIHON_NTFY_TOPIC_ENV, env);
+        let notify_token_source = key_source(&s.notify.token, KANTOKU_NTFY_TOKEN_ENV, env);
         if s.brain.anthropic_api_key.is_some() {
             s.brain.anthropic_api_key = Some(MASK.into());
         }
         if s.brain.openai_api_key.is_some() {
             s.brain.openai_api_key = Some(MASK.into());
         }
+        if s.notify.token.is_some() {
+            s.notify.token = Some(MASK.into());
+        }
         SettingsView {
             settings: s,
             anthropic_key_source,
             openai_key_source,
+            notify_topic_source,
+            notify_token_source,
         }
     }
 

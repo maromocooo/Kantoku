@@ -158,6 +158,32 @@ struct PlanWire {
     command_purposes: BTreeMap<String, String>,
     deliverable: Option<String>,
     memory_references: Vec<String>,
+    assumptions: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ClarifyOptionWire {
+    label: String,
+    recommended: bool,
+    detail: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ClarifyQuestionWire {
+    id: String,
+    question: String,
+    why: Option<String>,
+    options: Vec<ClarifyOptionWire>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ClarifyWire {
+    needs_clarification: bool,
+    intro: Option<String>,
+    questions: Vec<ClarifyQuestionWire>,
 }
 
 /// A command given either as a plain string (the original format) or as
@@ -216,6 +242,12 @@ struct ReportWire {
     usage_steps: Vec<String>,
 }
 
+pub(crate) const CLARIFY_SCHEMA: &str = r#"{"needs_clarification": true,
+ "intro": "プランを作る前に確認したい点があります（1文の短い導入）",
+ "questions": [{"id": "q1", "question": "確認したい質問（日本語）",
+                "why": "ここを決めないとどんな手戻り・ズレが起きるか（短い1文）",
+                "options": [{"label": "選択肢の短いラベル", "recommended": true, "detail": "おすすめ理由や特徴（1文）"}]}]}"#;
+
 pub(crate) const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約",
  "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### 構成` `### 進め方` `### 守ること`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。改行なしの一続きの文章や【】見出しの羅列は禁止。参照した記憶があれば出典付きで言及",
  "steps": [{"title": "...", "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
@@ -223,7 +255,8 @@ pub(crate) const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プ
             "recommended_worker": "claude|codex|agy"}],
  "verification_commands": ["完成後に上から順に実行する検証コマンド（1 要素 1 コマンド）"], "usage_commands": ["成果物の起動・利用コマンド"],
  "command_purposes": {"<verification_commands / usage_commands のコマンド文字列そのもの>": "そのコマンドで何を確かめる・何をするのか（日本語 1 文）"},
- "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
+ "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"],
+ "assumptions": ["今回のプランで俯瞰エージェントが仮決めした前提（違っていたら承認前に指摘してほしい点・2〜4個）"]}"#;
 
 pub(crate) const PARALLEL_PARTS_PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約",
  "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### パーツ分割の方針` `### 構成` `### 統合とシナリオ検証`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。参照した記憶があれば出典付きで言及",
@@ -238,11 +271,62 @@ pub(crate) const PARALLEL_PARTS_PLAN_SCHEMA: &str = r#"{"goal": "短い目標", 
  "verification_commands": ["全パーツ統合後に実行する全体結合・自動検証コマンド（1 要素 1 コマンド）"],
  "usage_commands": ["成果物の起動・利用コマンド"],
  "command_purposes": {"<verification_commands / usage_commands のコマンド文字列そのもの>": "そのコマンドで何を確かめる・何をするのか（日本語 1 文）"},
- "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
+ "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"],
+ "assumptions": ["今回のプランで俯瞰エージェントが仮決めした前提（違っていたら承認前に指摘してほしい点・2〜4個）"]}"#;
 
 impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
     fn name(&self) -> String {
         self.completer.label()
+    }
+
+    fn clarify(&self, req: &PlanRequest) -> BrainResult<ClarifyDraft> {
+        let user = format!(
+            "## プロジェクト\n{} (root: {})\n\n## ユーザーの要望（原文）\n{}\n\n## 直近の会話\n{}\n\n## 関連する記憶（出典付き）\n{}\n\n## Daihon の状態\n{}",
+            req.project_name,
+            req.project_root.as_deref().unwrap_or("未設定"),
+            req.request,
+            conversation_section(&req.conversation),
+            memories_section(&req.memories),
+            daihon_section(&req.daihon),
+        );
+        let w: ClarifyWire = self.structured(
+            "ユーザーの要望に対して実装プランを作る前に、勝手に決めると大きな手戻りや認識ズレにつながる未決事項・重要な設計分岐（例: 対象OS/環境、UI形式、保存先、外部サービス・モデル、スコープ外にすること、優先度など）があるか確認してください。\
+             確認が必要な場合は needs_clarification: true とし、必要なだけ質問を questions に並べてください（質問数の上限は設けません。ただし細かい実装の些事は聞かず、本当に判断が分かれる重要な点だけを聞くこと）。\
+             各質問には 2〜4 個の具体的な選択肢（最もおすすめの 1 つに recommended: true と短い理由 detail）を付けてください。\
+             要望や過去の記憶・Daihon シナリオから仕様がすでに十分明確な場合や、単純な続きの作業指示の場合は needs_clarification: false, questions: [] にしてください。",
+            CLARIFY_SCHEMA,
+            &user,
+        )?;
+        let questions: Vec<ClarificationQuestion> = w
+            .questions
+            .into_iter()
+            .enumerate()
+            .filter(|(_, q)| !q.question.trim().is_empty())
+            .map(|(idx, q)| ClarificationQuestion {
+                id: if q.id.trim().is_empty() {
+                    format!("q{}", idx + 1)
+                } else {
+                    q.id.trim().to_string()
+                },
+                question: q.question.trim().to_string(),
+                why: q.why.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                options: q
+                    .options
+                    .into_iter()
+                    .filter(|o| !o.label.trim().is_empty())
+                    .map(|o| ClarificationOption {
+                        label: o.label.trim().to_string(),
+                        recommended: o.recommended,
+                        detail: o.detail.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(ClarifyDraft {
+            needs_clarification: w.needs_clarification && !questions.is_empty(),
+            intro: w.intro.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            questions,
+        })
     }
 
     fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft> {
@@ -322,6 +406,12 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             command_purposes,
             deliverable: w.deliverable,
             memory_references: w.memory_references,
+            assumptions: w
+                .assumptions
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         })
     }
 

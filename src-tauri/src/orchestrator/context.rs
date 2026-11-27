@@ -45,6 +45,9 @@ pub struct PlanDetails {
     /// Decomposed parts with live status, dependencies and per-part test results.
     #[serde(default)]
     pub parts: Vec<PartState>,
+    /// Minor assumptions the overseer made while drafting the plan (shown on PlanCard).
+    #[serde(default)]
+    pub assumptions: Vec<String>,
 }
 
 fn default_max_parallel_workers() -> usize {

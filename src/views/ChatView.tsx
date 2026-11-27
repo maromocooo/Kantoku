@@ -5,10 +5,12 @@ import {
   planDetails,
   type ActiveAgent,
   type AgentRole,
+  type ClarificationAnswerInput,
   type ExecutionStrategy,
   type FinalReport,
   type KantokuApi,
   type Message,
+  type PendingQuestion,
   type Plan,
   type PlanRunState,
   type Project,
@@ -17,6 +19,7 @@ import {
   RUNTIME_LOG_CAPACITY,
 } from "../api";
 import ActivityLogModal, { activityPreviewLine } from "../components/ActivityLogModal";
+import ClarificationCard from "../components/ClarificationCard";
 import Markdown from "../components/Markdown";
 import PlanCard from "../components/PlanCard";
 import CitationCards from "../components/CitationCards";
@@ -43,6 +46,8 @@ interface Props {
   logFocus?: { agentId: string; role: AgentRole; seq: number } | null;
   /** Jump to the dedicated Parts Board view. */
   onOpenPartsBoard?: () => void;
+  /** Whether ntfy smartphone notifications are enabled. */
+  notifyEnabled?: boolean;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -84,10 +89,13 @@ export default function ChatView({
   activeAgents = [],
   logFocus = null,
   onOpenPartsBoard,
+  notifyEnabled = false,
 }: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
+  const [answeringQuestionId, setAnsweringQuestionId] = useState<string | null>(null);
   const [report, setReport] = useState<FinalReport | null>(null);
   const [qaById, setQaById] = useState<Record<string, QaAnswer>>({});
   const [activity, setActivity] = useState<RunActivity | null>(null);
@@ -183,13 +191,15 @@ export default function ChatView({
     let cancelled = false;
     (async () => {
       try {
-        const [msgs, active] = await Promise.all([
+        const [msgs, active, openQuestions] = await Promise.all([
           sessionId ? api.getMessages(sessionId) : Promise.resolve([] as Message[]),
           api.getActivePlan(project.id),
+          api.listPendingQuestions(project.id).catch(() => [] as PendingQuestion[]),
         ]);
         if (cancelled) return;
         setMessages(msgs);
         adoptPlan(relevant(active, sessionId));
+        setPendingQuestions(openQuestions);
       } catch (e) {
         if (!cancelled) setError(errorText(e));
       }
@@ -317,6 +327,16 @@ export default function ChatView({
             adoptPlan({ ...current, details_json: JSON.stringify({ ...d, parts }) });
             return;
           }
+          case "question_opened":
+            if (event.question.project_id === project.id) {
+              setPendingQuestions((prev) =>
+                prev.some((q) => q.id === event.question.id) ? prev : [...prev, event.question],
+              );
+            }
+            return;
+          case "question_resolved":
+            setPendingQuestions((prev) => prev.filter((q) => q.id !== event.question_id));
+            return;
           case "runtime_log":
             setLogs((prev) => mergeLogs(prev, [event.entry]));
             return;
@@ -379,6 +399,10 @@ export default function ChatView({
       const qa = resp.qa;
       if (qa) setQaById((prev) => ({ ...prev, [resp.reply.id]: qa }));
       if (resp.plan) adoptPlan(resp.plan);
+      if (resp.pending_question) {
+        const pq = resp.pending_question;
+        setPendingQuestions((prev) => (prev.some((q) => q.id === pq.id) ? prev : [...prev, pq]));
+      }
       if (resp.notices?.length) setNotice(resp.notices.join(" / "));
       if (resp.session_id !== currentSession || wasEmpty) onSessionUsed?.(resp.session_id);
     } catch (e) {
@@ -417,6 +441,28 @@ export default function ChatView({
       setError(errorText(e));
     } finally {
       setUpdatingOptions(false);
+    }
+  }
+
+  async function submitClarification(
+    questionId: string,
+    answers: ClarificationAnswerInput[],
+    skip: boolean,
+  ) {
+    setAnsweringQuestionId(questionId);
+    setError(null);
+    try {
+      const nextPlan = await api.answerClarification(questionId, answers, skip);
+      setPendingQuestions((prev) => prev.filter((q) => q.id !== questionId));
+      if (nextPlan) adoptPlan(nextPlan);
+      if (sessionRef.current) {
+        const refreshed = await api.getMessages(sessionRef.current);
+        setMessages(refreshed);
+      }
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setAnsweringQuestionId(null);
     }
   }
 
@@ -592,6 +638,23 @@ export default function ChatView({
                 </div>
               </li>
             )}
+            {pendingQuestions
+              .filter((q) => !sessionRef.current || q.session_id === sessionRef.current)
+              .map((q) => (
+                <li key={q.id} className="msg from-overseer kind-clarification">
+                  <div className="avatar" aria-hidden="true">
+                    監
+                  </div>
+                  <div className="msg-content">
+                    <ClarificationCard
+                      question={q}
+                      submitting={answeringQuestionId === q.id}
+                      notifyEnabled={notifyEnabled}
+                      onSubmit={(answers, skip) => void submitClarification(q.id, answers, skip)}
+                    />
+                  </div>
+                </li>
+              ))}
             {busy && pending && (
               <li className="msg from-overseer pending" aria-label="応答を待っています">
                 <div className="avatar" aria-hidden="true">

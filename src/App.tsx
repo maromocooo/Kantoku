@@ -58,7 +58,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
     let running = 0;
     let reviewPending = 0;
     for (const p of parts) {
-      if (p.status === "review_pending") reviewPending += 1;
+      if (p.status === "review_pending" || p.status === "needs_input") reviewPending += 1;
       else if (["running", "verifying", "merging", "revising", "approved"].includes(p.status)) running += 1;
     }
     return { running, reviewPending };
@@ -305,6 +305,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 activeAgents={activeAgents}
                 logFocus={logFocus}
                 onOpenPartsBoard={() => setView("parts")}
+                notifyEnabled={settings?.settings.notify?.enabled ?? false}
               />
             )
           )}

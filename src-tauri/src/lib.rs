@@ -21,6 +21,7 @@ pub mod headless;
 pub mod llm;
 pub mod memory;
 pub mod models;
+pub mod notify;
 pub mod orchestrator;
 pub mod process;
 pub mod runtime_log;
@@ -109,6 +110,7 @@ pub fn run() {
             }
             app.manage(state);
             commands::spawn_daemon_event_bridge(app.handle().clone(), state_dir, logs, local_agents, daemon_agents);
+            commands::spawn_ntfy_reply_poller(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -133,6 +135,9 @@ pub fn run() {
             commands::approve_part,
             commands::request_part_revision,
             commands::get_part_diff,
+            commands::list_pending_questions,
+            commands::answer_clarification,
+            commands::send_test_notification,
             // memory & Q&A
             commands::search_memory,
             commands::record_decision,

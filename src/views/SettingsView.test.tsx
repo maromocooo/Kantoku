@@ -42,10 +42,11 @@ describe("settings view", () => {
   it("switches to the Anthropic API and stores the key masked", async () => {
     const { api, user } = setup();
     await user.click(await screen.findByRole("radio", { name: /Anthropic API/ }));
-    expect(screen.getByText("未設定")).toBeInTheDocument();
+    const keyField = screen.getByLabelText("Anthropic API キー").closest("label")!;
+    expect(within(keyField).getByText("未設定")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Anthropic API キー"), "sk-ant-test");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
-    await waitFor(() => expect(screen.getByText("設定に保存済み")).toBeInTheDocument());
+    await waitFor(() => expect(within(keyField).getByText("設定に保存済み")).toBeInTheDocument());
     expect(api.data.settings.brain).toMatchObject({ provider: "anthropic_api", anthropic_api_key: "sk-ant-test" });
     expect(screen.getByLabelText("Anthropic API キー")).toHaveValue("********");
 
@@ -223,5 +224,39 @@ describe("settings view", () => {
 
     await user.click(screen.getByRole("button", { name: /launchd からアンインストール/ }));
     await waitFor(() => expect(screen.getByTestId("daemon-installed-badge")).toHaveTextContent("launchd 未インストール"));
+  });
+
+  it("configures pre-plan clarification and unified Daihon/Kantoku ntfy settings and sends a test notification", async () => {
+    const { api, user } = setup();
+    const card = await screen.findByTestId("notify-settings");
+
+    // Pre-plan clarification toggle is on by default.
+    const clarifyToggle = screen.getByRole("checkbox", {
+      name: /設計前に曖昧な仕様・大きな分岐があれば選択肢付きで事前確認する/,
+    });
+    expect(clarifyToggle).toBeChecked();
+    await user.click(clarifyToggle);
+    expect(clarifyToggle).not.toBeChecked();
+
+    // Enable ntfy, enter topic & token, and test notification.
+    await user.click(within(card).getByLabelText("ntfy スマホ通知を有効にする"));
+    await user.type(within(card).getByLabelText("ntfy トピック名"), "kantoku-demo-topic");
+    await user.type(within(card).getByLabelText("ntfy 認証トークン"), "tk_secret_123");
+
+    await user.click(within(card).getByTestId("send-test-notify"));
+    await waitFor(() =>
+      expect(within(card).getByTestId("notify-test-result")).toHaveTextContent("テスト通知を送信しました"),
+    );
+    expect(api.data.settings.notify).toMatchObject({
+      enabled: true,
+      topic: "kantoku-demo-topic",
+      token: "tk_secret_123",
+    });
+    expect(within(card).getByLabelText("ntfy 認証トークン")).toHaveValue("********");
+
+    // Save main settings and verify clarify_before_plan persisted without clobbering masked token.
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => expect(api.data.settings.clarify_before_plan).toBe(false));
+    expect(api.data.settings.notify?.token).toBe("tk_secret_123");
   });
 });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  Bell,
   Bot,
   Check,
   Cloud,
@@ -12,7 +13,9 @@ import {
   Play,
   RefreshCw,
   Save,
+  Send,
   Server,
+  Smartphone,
   Square,
   Terminal,
   Trash2,
@@ -27,6 +30,7 @@ import {
   type KantokuApi,
   type KantokuSettings,
   type ModelCatalog,
+  type NotifySettings,
   type ProviderKind,
   type SettingsPatch,
   type SettingsView,
@@ -127,11 +131,44 @@ function normalizeWorkers(w: WorkerSettings): WorkerSettings {
   };
 }
 
+function defaultNotify(): NotifySettings {
+  return {
+    enabled: false,
+    ntfy_url: "https://ntfy.sh",
+    topic: null,
+    reply_topic: null,
+    token: null,
+    on_question: true,
+    on_part_review: true,
+    on_daihon_pass: true,
+  };
+}
+
+function normalizeNotify(n?: NotifySettings | null): NotifySettings {
+  const base = n ?? defaultNotify();
+  const opt = (v: string | null | undefined) => {
+    const trimmed = (v ?? "").trim();
+    return trimmed ? trimmed : null;
+  };
+  return {
+    enabled: Boolean(base.enabled),
+    ntfy_url: base.ntfy_url.trim() || "https://ntfy.sh",
+    topic: opt(base.topic),
+    reply_topic: opt(base.reply_topic),
+    token: null,
+    on_question: base.on_question ?? true,
+    on_part_review: base.on_part_review ?? true,
+    on_daihon_pass: base.on_daihon_pass ?? true,
+  };
+}
+
 function comparableSettings(s: KantokuSettings): KantokuSettings {
   return {
     ...s,
     brain: { ...s.brain, anthropic_api_key: null, openai_api_key: null },
     workers: normalizeWorkers(s.workers),
+    clarify_before_plan: s.clarify_before_plan ?? true,
+    notify: normalizeNotify(s.notify),
   };
 }
 
@@ -155,6 +192,9 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [anthropicKey, setAnthropicKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
+  const [notifyToken, setNotifyToken] = useState("");
+  const [notifyTesting, setNotifyTesting] = useState(false);
+  const [notifyTestMsg, setNotifyTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -206,6 +246,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     setDraft(structuredCloneSafe(v.settings));
     setAnthropicKey(v.settings.brain.anthropic_api_key ?? "");
     setOpenaiKey(v.settings.brain.openai_api_key ?? "");
+    setNotifyToken(v.settings.notify?.token ?? "");
   }
 
   useEffect(() => {
@@ -257,6 +298,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   }
 
   const b = draft.brain;
+  const notify = draft.notify ?? defaultNotify();
   const setBrain = (patch: Partial<KantokuSettings["brain"]>) => {
     setSaved(false);
     setSavedToast(false);
@@ -267,6 +309,12 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     setSavedToast(false);
     setDraft((d) => (d ? { ...d, workers: { ...d.workers, ...patch } } : d));
   };
+  const setNotify = (patch: Partial<NotifySettings>) => {
+    setSaved(false);
+    setSavedToast(false);
+    setNotifyTestMsg(null);
+    setDraft((d) => (d ? { ...d, notify: { ...(d.notify ?? defaultNotify()), ...patch } } : d));
+  };
   const setTop = (patch: Partial<KantokuSettings>) => {
     setSaved(false);
     setSavedToast(false);
@@ -276,13 +324,49 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const isDirty =
     JSON.stringify(comparableSettings(draft)) !== JSON.stringify(comparableSettings(view.settings)) ||
     anthropicKey !== (view.settings.brain.anthropic_api_key ?? "") ||
-    openaiKey !== (view.settings.brain.openai_api_key ?? "");
+    openaiKey !== (view.settings.brain.openai_api_key ?? "") ||
+    notifyToken !== (view.settings.notify?.token ?? "");
   const showFloatingBar = !actionsVisible && (isDirty || savedToast || Boolean(error));
 
   function keyPatch(value: string, source: string): string | null | undefined {
     if (value === MASK) return undefined; // unchanged
     if (!value.trim()) return source === "settings" ? null : undefined;
     return value.trim();
+  }
+
+  function buildNotifyPatch(): Partial<NotifySettings> {
+    const clean = normalizeNotify(notify);
+    const out: Partial<NotifySettings> = {
+      enabled: clean.enabled,
+      ntfy_url: clean.ntfy_url,
+      topic: clean.topic,
+      reply_topic: clean.reply_topic,
+      on_question: clean.on_question,
+      on_part_review: clean.on_part_review,
+      on_daihon_pass: clean.on_daihon_pass,
+    };
+    const tk = keyPatch(notifyToken, view?.notify_token_source ?? "none");
+    if (tk !== undefined) out.token = tk;
+    return out;
+  }
+
+  async function sendTestNotify() {
+    if (!draft || !view) return;
+    setNotifyTesting(true);
+    setNotifyTestMsg(null);
+    try {
+      const savedView = await api.updateSettings({ notify: buildNotifyPatch() });
+      setView(savedView);
+      setDraft((d) => (d ? { ...d, notify: structuredCloneSafe(savedView.settings.notify ?? defaultNotify()) } : d));
+      setNotifyToken(savedView.settings.notify?.token ?? "");
+      onSaved?.(savedView);
+      const msg = await api.sendTestNotification();
+      setNotifyTestMsg({ ok: true, text: msg });
+    } catch (err) {
+      setNotifyTestMsg({ ok: false, text: errorText(err) });
+    } finally {
+      setNotifyTesting(false);
+    }
   }
 
   async function save(e: FormEvent) {
@@ -314,6 +398,8 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         parallel_parts_mode: draft.parallel_parts_mode ?? true,
         max_parallel_workers: Math.max(1, Math.min(16, Number(draft.max_parallel_workers) || 3)),
         require_part_approval: draft.require_part_approval ?? false,
+        clarify_before_plan: draft.clarify_before_plan ?? true,
+        notify: buildNotifyPatch(),
       };
       const next = await api.updateSettings(patch);
       adopt(next);
@@ -534,6 +620,17 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           />
           脳が応答しないときは決定論モードで続行する
         </label>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={draft.clarify_before_plan ?? true}
+            onChange={(e) => setTop({ clarify_before_plan: e.target.checked })}
+          />
+          設計前に曖昧な仕様・大きな分岐があれば選択肢付きで事前確認する（質問数の上限なし）
+        </label>
+        <p className="muted check-hint">
+          オンにすると、開発依頼の仕様に解釈の余地があるときだけプラン作成前にヒアリングし、回答を設計判断として自動記録します（毎回「スキップしてお任せ」も可能）。
+        </p>
       </section>
 
       <section className="settings-card">
@@ -925,6 +1022,128 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           />
           自律実行の完了後に daihon watch を自動実行する
         </label>
+      </section>
+
+      <section className="settings-card" data-testid="notify-settings">
+        <header>
+          <Bell size={16} aria-hidden="true" />
+          <div>
+            <h3>通知・スマホ連携（Daihon ＆ Kantoku / ntfy）</h3>
+            <p className="muted">
+              設計前の質問・パーツ確認待ち・Daihon の全ステップ通過通知をスマホの ntfy アプリへ送り、そのまま返信で回答・承認できます。
+            </p>
+          </div>
+        </header>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            aria-label="ntfy スマホ通知を有効にする"
+            checked={notify.enabled}
+            onChange={(e) => setNotify({ enabled: e.target.checked })}
+          />
+          ntfy でスマホ通知・返信連携を有効にする
+        </label>
+        <div className="form-grid">
+          <label>
+            <span>ntfy サーバー URL</span>
+            <input
+              aria-label="ntfy サーバー URL"
+              placeholder="https://ntfy.sh"
+              value={notify.ntfy_url}
+              onChange={(e) => setNotify({ ntfy_url: e.target.value })}
+            />
+          </label>
+          <label>
+            <span>
+              <Smartphone size={12} aria-hidden="true" /> トピック名（DAIHON_NTFY_TOPIC と共有）
+              <em className={`key-source src-${view.notify_topic_source ?? "none"}`}>
+                {SOURCE_LABEL[view.notify_topic_source ?? "none"]}
+              </em>
+            </span>
+            <input
+              aria-label="ntfy トピック名"
+              placeholder="例: my-secret-daihon-topic（空欄なら環境変数 DAIHON_NTFY_TOPIC）"
+              value={notify.topic ?? ""}
+              onChange={(e) => setNotify({ topic: e.target.value || null })}
+            />
+          </label>
+          <label>
+            <span>返信受信用トピック（任意）</span>
+            <input
+              aria-label="返信受信用トピック"
+              placeholder="空欄なら上のトピックで送受信（既定）"
+              value={notify.reply_topic ?? ""}
+              onChange={(e) => setNotify({ reply_topic: e.target.value || null })}
+            />
+          </label>
+          <label>
+            <span>
+              <KeyRound size={12} aria-hidden="true" /> 認証トークン（任意）
+              <em className={`key-source src-${view.notify_token_source ?? "none"}`}>
+                {SOURCE_LABEL[view.notify_token_source ?? "none"]}
+              </em>
+            </span>
+            <input
+              type="password"
+              aria-label="ntfy 認証トークン"
+              autoComplete="off"
+              placeholder="tk_...（自前サーバーや保護トピック用・空欄なら不要）"
+              value={notifyToken}
+              onChange={(e) => {
+                setNotifyToken(e.target.value);
+                setSaved(false);
+                setSavedToast(false);
+                setNotifyTestMsg(null);
+              }}
+            />
+          </label>
+        </div>
+        <div className="notify-event-checks">
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={notify.on_question}
+              onChange={(e) => setNotify({ on_question: e.target.checked })}
+            />
+            設計前の確認質問・作業中のブロッカー質問をスマホへ通知する（スマホから返信で回答可能）
+          </label>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={notify.on_part_review}
+              onChange={(e) => setNotify({ on_part_review: e.target.checked })}
+            />
+            パーツ確認待ち（OK／修正指示）をスマホへ通知する
+          </label>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={notify.on_daihon_pass}
+              onChange={(e) => setNotify({ on_daihon_pass: e.target.checked })}
+            />
+            Daihon シナリオが全ステップ通過したときに通知する（このトピックを DAIHON_NTFY_TOPIC として引き継ぎ）
+          </label>
+        </div>
+        <div className="notify-test-bar">
+          <button
+            type="button"
+            className="btn ghost sm"
+            data-testid="send-test-notify"
+            disabled={notifyTesting || busy}
+            onClick={() => void sendTestNotify()}
+          >
+            {notifyTesting ? <Loader2 size={13} className="spin" aria-hidden="true" /> : <Send size={13} aria-hidden="true" />}
+            テスト通知を送る
+          </button>
+          <span className="muted small">
+            スマホの ntfy アプリで同じトピックを購読すると通知が届き、そのままメッセージ送信するだけで回答できます（例: <code>おすすめ</code> / <code>1, 2</code> / <code>OK</code>）。
+          </span>
+        </div>
+        {notifyTestMsg && (
+          <p className={notifyTestMsg.ok ? "saved-note" : "form-error"} role="status" data-testid="notify-test-result">
+            {notifyTestMsg.text}
+          </p>
+        )}
       </section>
 
       <div className="settings-actions" ref={actionsRef}>

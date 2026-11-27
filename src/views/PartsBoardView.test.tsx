@@ -147,6 +147,48 @@ describe("PartsBoardView", () => {
     await user.click(within(card3).getByRole("button", { name: "OK（承認して統合）" }));
     expect(approveSpy).toHaveBeenCalledWith("plan-parts-1", "module-3");
   });
+
+  it("lets the user answer a non-blocking needs_input part inline from the board", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const p = makeParallelPlan(3);
+    const d = JSON.parse(p.details_json!);
+    d.parts[1].status = "needs_input";
+    d.parts[1].pending_question_id = "q-part-2";
+    d.parts[1].blocker_question = "出力形式は JSON と YAML のどちらにしますか？";
+    p.details_json = JSON.stringify(d);
+    api.data.plans.push(p);
+    api.data.pendingQuestions = [
+      {
+        id: "q-part-2",
+        kind: "execution_blocker",
+        project_id: project.id,
+        session_id: "s-1",
+        plan_id: p.id,
+        part_key: "module-2",
+        original_request: "パーツ作業中の確認",
+        intro: null,
+        questions: [{ id: "q1", question: "出力形式は？", why: null, options: [] }],
+        created_at: "2026-11-27T12:00:00Z",
+        created_unix: 1795780800,
+        status: "open",
+      },
+    ];
+    const answerSpy = vi.spyOn(api, "answerClarification");
+    const user = userEvent.setup();
+
+    render(<PartsBoardView api={api} project={project} />);
+    const blockedCard = (await screen.findAllByTestId("part-card")).find(
+      (el) => el.getAttribute("data-part-key") === "module-2",
+    )!;
+    expect(blockedCard).toHaveTextContent("回答待ち");
+    expect(blockedCard).toHaveTextContent("出力形式は JSON と YAML のどちらにしますか？");
+
+    const box = within(blockedCard).getByTestId("part-answer-box");
+    await user.type(within(box).getByRole("textbox"), "JSON でお願いします");
+    await user.click(within(box).getByRole("button", { name: "回答して作業を再開" }));
+    expect(answerSpy).toHaveBeenCalledWith("q-part-2", [{ question_id: "q1", answer: "JSON でお願いします" }], false);
+  });
 });
 
 describe("PlanCard — parallel parts controls", () => {

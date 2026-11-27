@@ -198,6 +198,7 @@ fn watch_passes_options_and_collects_new_runs() {
         .watch(&WatchOptions {
             scenario: Some("onboarding".into()),
             dry_run_notify: true,
+            ..Default::default()
         })
         .unwrap();
     assert!(outcome.success);

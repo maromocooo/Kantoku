@@ -153,6 +153,7 @@ const PART_MINI_LABEL: Record<string, string> = {
   running: "開発中",
   verifying: "単体検証",
   review_pending: "確認待ち",
+  needs_input: "回答待ち",
   approved: "承認済み",
   revising: "修正中",
   merging: "統合中",
@@ -231,6 +232,16 @@ export default function PlanCard({
         <div className="plan-approach" data-testid="plan-approach">
           <span className="label">方針</span>
           <Markdown text={formatApproachMarkdown(plan.approach)} className="approach-md" />
+        </div>
+      )}
+      {details.assumptions && details.assumptions.length > 0 && (
+        <div className="plan-assumptions" data-testid="plan-assumptions">
+          <span className="label">今回の前提・仮定（違っていたら承認前にチャットで教えてください）</span>
+          <ul>
+            {details.assumptions.map((a, i) => (
+              <li key={i}>{inline(a)}</li>
+            ))}
+          </ul>
         </div>
       )}
 
