@@ -5,6 +5,7 @@ import {
   planDetails,
   type ActiveAgent,
   type AgentRole,
+  type ExecutionStrategy,
   type FinalReport,
   type KantokuApi,
   type Message,
@@ -40,6 +41,8 @@ interface Props {
   activeAgents?: ActiveAgent[];
   /** Opens the runtime log drawer pinned to one specific agent instance. */
   logFocus?: { agentId: string; role: AgentRole; seq: number } | null;
+  /** Jump to the dedicated Parts Board view. */
+  onOpenPartsBoard?: () => void;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -80,6 +83,7 @@ export default function ChatView({
   daihonAutoSync = true,
   activeAgents = [],
   logFocus = null,
+  onOpenPartsBoard,
 }: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
@@ -93,6 +97,7 @@ export default function ChatView({
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [updatingOptions, setUpdatingOptions] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [runState, setRunState] = useState<PlanRunState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -304,6 +309,14 @@ export default function ChatView({
             setNotice(`自律実行が停止しました: ${event.reason}`);
             refreshRunState(event.plan_id);
             return;
+          case "part_updated": {
+            const current = planRef.current;
+            if (!current || current.id !== event.plan_id) return;
+            const d = planDetails(current);
+            const parts = (d.parts ?? []).map((pt) => (pt.part_key === event.part.part_key ? event.part : pt));
+            adoptPlan({ ...current, details_json: JSON.stringify({ ...d, parts }) });
+            return;
+          }
           case "runtime_log":
             setLogs((prev) => mergeLogs(prev, [event.entry]));
             return;
@@ -389,6 +402,24 @@ export default function ChatView({
     }
   }
 
+  async function updatePlanOptions(
+    strategy: ExecutionStrategy,
+    maxParallel: number,
+    requireApproval: boolean,
+  ) {
+    if (!plan) return;
+    setUpdatingOptions(true);
+    setError(null);
+    try {
+      const updated = await api.updatePlanOptions(plan.id, strategy, maxParallel, requireApproval);
+      adoptPlan(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setUpdatingOptions(false);
+    }
+  }
+
   async function approve() {
     if (!plan) return;
     setApproving(true);
@@ -448,6 +479,9 @@ export default function ChatView({
             resuming={resuming}
             runnerMode={runState?.runner_mode}
             daihonAutoSync={autoSync}
+            onUpdateOptions={updatePlanOptions}
+            updatingOptions={updatingOptions}
+            onOpenPartsBoard={onOpenPartsBoard}
           />
           <details className="plan-raw">
             <summary>プランの全文</summary>
@@ -539,6 +573,9 @@ export default function ChatView({
             resuming={resuming}
             runnerMode={runState?.runner_mode}
             daihonAutoSync={autoSync}
+            onUpdateOptions={updatePlanOptions}
+            updatingOptions={updatingOptions}
+            onOpenPartsBoard={onOpenPartsBoard}
           />
                   {report && lastReportIdx < 0 && (
                     <ReportCard
@@ -577,6 +614,7 @@ export default function ChatView({
             verification={verification}
             correction={correction}
             daihonHeadline={daihonHeadline}
+            onOpenPartsBoard={onOpenPartsBoard}
           />
         )}
         {notice && (

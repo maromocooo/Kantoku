@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use super::types::*;
 use super::{BrainResult, OverseerBrain};
-use crate::workers::TaskKind;
+use crate::workers::{TaskKind, WorkerKind};
 
 #[derive(Debug, Clone, Default)]
 pub struct DeterministicBrain;
@@ -74,6 +74,10 @@ fn step(title: String, kind: TaskKind, instructions: String, expected: &[&str]) 
         instructions,
         expected_paths: expected.iter().map(|s| s.to_string()).collect(),
         recommended_worker: None,
+        part_key: None,
+        depends_on: vec![],
+        acceptance_criteria: vec![],
+        verification_commands: vec![],
     }
 }
 
@@ -169,35 +173,89 @@ impl OverseerBrain for DeterministicBrain {
             format!("過去の判断との一貫性を保つこと: {}", memory_references.join(" / "))
         };
 
-        let steps = vec![
-            step(
-                format!("「{goal}」の要件整理と設計"),
-                TaskKind::Design,
-                format!(
-                    "要望「{}」を満たす最小構成を決め、主要なファイル構成・インターフェース・起動方法を設計する。{focus_line}{memory_line}",
-                    req.request.trim()
+        let steps = if req.parallel_parts_mode {
+            vec![
+                StepDraft {
+                    title: format!("「{goal}」の共通設計とインターフェース定義"),
+                    kind: Some(TaskKind::Design),
+                    instructions: format!(
+                        "要望「{}」を満たす最小構成と各パーツ間のインターフェース・ファイル配置を定義する。{focus_line}{memory_line}",
+                        req.request.trim()
+                    ),
+                    expected_paths: vec![],
+                    recommended_worker: Some(WorkerKind::Claude),
+                    part_key: Some("foundation".into()),
+                    depends_on: vec![],
+                    acceptance_criteria: vec![
+                        "各パーツが並列開発できるファイル構成とインターフェースが決まっている".into(),
+                    ],
+                    verification_commands: vec![],
+                },
+                StepDraft {
+                    title: format!("「{goal}」のコア実装パーツ"),
+                    kind: Some(TaskKind::Implement),
+                    instructions: "設計に沿ってコア機能を実装し、単体テストで動作を確認する。起動・利用コマンドがあれば `KANTOKU_USAGE: <command>` を出力する。".into(),
+                    expected_paths: vec![],
+                    recommended_worker: Some(WorkerKind::Claude),
+                    part_key: Some("core-impl".into()),
+                    depends_on: vec!["foundation".into()],
+                    acceptance_criteria: vec!["コア機能が仕様どおり動作し単体テストが通る".into()],
+                    verification_commands: vec![],
+                },
+                StepDraft {
+                    title: "使い方ドキュメントパーツ（README）".into(),
+                    kind: Some(TaskKind::Docs),
+                    instructions: "README に概要・セットアップ・使い方の例を記載する。".into(),
+                    expected_paths: vec!["README.md".into(), "docs/**".into()],
+                    recommended_worker: Some(WorkerKind::Agy),
+                    part_key: Some("docs-guide".into()),
+                    depends_on: vec!["foundation".into()],
+                    acceptance_criteria: vec!["README に概要と起動・利用手順が記載されている".into()],
+                    verification_commands: vec![],
+                },
+                StepDraft {
+                    title: "結合テストパーツの追加と検証".into(),
+                    kind: Some(TaskKind::Test),
+                    instructions: "全パーツ結合後の自動テストを追加して実行し、全て通ることを確認する。検証コマンドを `KANTOKU_VERIFY: <command>` 行で出力する。".into(),
+                    expected_paths: vec!["tests/**".into()],
+                    recommended_worker: Some(WorkerKind::Codex),
+                    part_key: Some("integration-tests".into()),
+                    depends_on: vec!["core-impl".into(), "docs-guide".into()],
+                    acceptance_criteria: vec!["全自動テストがエラーなく通過する".into()],
+                    verification_commands: vec![],
+                },
+            ]
+        } else {
+            vec![
+                step(
+                    format!("「{goal}」の要件整理と設計"),
+                    TaskKind::Design,
+                    format!(
+                        "要望「{}」を満たす最小構成を決め、主要なファイル構成・インターフェース・起動方法を設計する。{focus_line}{memory_line}",
+                        req.request.trim()
+                    ),
+                    &[],
                 ),
-                &[],
-            ),
-            step(
-                format!("「{goal}」の実装"),
-                TaskKind::Implement,
-                "設計に沿って実装する。完成物の起動・利用コマンドを `KANTOKU_USAGE: <command>` 行で出力する。".into(),
-                &[],
-            ),
-            step(
-                "テストの追加と動作検証".into(),
-                TaskKind::Test,
-                "自動テストを追加して実行し、全て通ることを確認する。検証コマンドを `KANTOKU_VERIFY: <command>` 行で出力する。".into(),
-                &[],
-            ),
-            step(
-                "README に使い方を記載".into(),
-                TaskKind::Docs,
-                "README に概要・起動手順・使い方の例を記載する。".into(),
-                &["README.md", "docs/**", "**/*.md"],
-            ),
-        ];
+                step(
+                    format!("「{goal}」の実装"),
+                    TaskKind::Implement,
+                    "設計に沿って実装する。完成物の起動・利用コマンドを `KANTOKU_USAGE: <command>` 行で出力する。".into(),
+                    &[],
+                ),
+                step(
+                    "テストの追加と動作検証".into(),
+                    TaskKind::Test,
+                    "自動テストを追加して実行し、全て通ることを確認する。検証コマンドを `KANTOKU_VERIFY: <command>` 行で出力する。".into(),
+                    &[],
+                ),
+                step(
+                    "README に使い方を記載".into(),
+                    TaskKind::Docs,
+                    "README に概要・起動手順・使い方の例を記載する。".into(),
+                    &["README.md", "docs/**", "**/*.md"],
+                ),
+            ]
+        };
         Ok(PlanDraft {
             summary: format!("「{goal}」を {} ステップで実装します。", steps.len()),
             goal,

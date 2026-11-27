@@ -1,0 +1,1063 @@
+//! Parallel isolated-worktree execution engine for decomposed scenario parts.
+//!
+//! Coordinates up to `max_parallel_workers` concurrent worker threads across an
+//! unbounded DAG of [`PartState`]s:
+//! 1. Schedules every `Pending` part whose `depends_on` parts are `Merged` (and
+//!    any `Revising` part carrying user feedback).
+//! 2. Runs each part inside its own `git worktree`, executes per-part
+//!    verification commands, and retries automatically on failure.
+//! 3. When `require_part_approval` is enabled, pauses verified parts in
+//!    `ReviewPending` while independent parts keep making progress in parallel.
+//! 4. Merges approved parts sequentially back into the main repository
+//!    (invoking a conflict-resolution agent if needed) and cleans up worktrees.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde_json::json;
+
+use super::parts::{
+    build_conflict_resolution_prompt, build_part_worker_prompt, PartState, PartStatus,
+};
+use super::{verify, Orchestrator, OrchestratorError, OrchestratorEvent, PlanDetails, PlanStatus, Result};
+use crate::active_agents::{ActiveAgentSpec, AgentRole};
+use crate::llm::VerificationResult;
+use crate::memory::{ChangedFile, NewWorkerRun, Plan, PlanStep, StepUpdate, WorkerRunCompletion};
+use crate::process::tail_lines;
+use crate::runtime_log::{secs, LogLevel};
+use crate::workers::worktree::{self, MergeOutcome, PartWorktree};
+use crate::workers::{run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerTask};
+
+struct PartWorkerDone {
+    part_key: String,
+    outcome: std::result::Result<PartVerified, Box<PartFailed>>,
+}
+
+struct PartVerified {
+    summary: String,
+    changed_files: Vec<ChangedFile>,
+    verification_results: Vec<VerificationResult>,
+    worktree: PartWorktree,
+    attempts: u32,
+}
+
+struct PartFailed {
+    error: String,
+    verification_results: Vec<VerificationResult>,
+    worktree: Option<PartWorktree>,
+    attempts: u32,
+}
+
+impl Orchestrator {
+    /// Update a single part inside `PlanDetails`, persist it to SQLite and emit
+    /// both `PartUpdated` and `PlanUpdated` so the UI updates in real time.
+    pub(super) fn mutate_part<F>(&self, plan_id: &str, part_key: &str, f: F) -> Result<(Plan, PartState)>
+    where
+        F: FnOnce(&mut PartState),
+    {
+        let (plan, updated_part) = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            let part = d
+                .parts
+                .iter_mut()
+                .find(|pt| pt.part_key == part_key)
+                .ok_or_else(|| crate::memory::MemoryError::NotFound {
+                    kind: "plan part",
+                    id: part_key.to_string(),
+                })?;
+            f(part);
+            let snapshot = part.clone();
+            s.set_plan_details(plan_id, &d.to_json())?;
+            let fresh = s.get_plan(plan_id)?;
+            Ok((fresh, snapshot))
+        })?;
+        self.emit(OrchestratorEvent::PartUpdated {
+            plan_id: plan_id.to_string(),
+            part: updated_part.clone(),
+        });
+        self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
+        Ok((plan, updated_part))
+    }
+
+    /// Execute all decomposed parts of `plan` in parallel isolated worktrees,
+    /// honouring `depends_on`, `max_parallel_workers`, per-part unit tests and
+    /// optional human checkpoints (`require_part_approval`).
+    pub(super) fn execute_parallel_parts(
+        &self,
+        plan: &Plan,
+        root: &Path,
+        session_id: &str,
+        resuming: bool,
+    ) -> Result<std::result::Result<(), String>> {
+        let details = PlanDetails::from_plan(plan);
+        let isolated_supported = worktree::is_worktree_supported(root);
+        let configured_concurrency = details.max_parallel_workers.clamp(1, 16);
+        let max_concurrency = if isolated_supported {
+            configured_concurrency
+        } else {
+            self.logger.info(
+                "orchestrator",
+                "Git コミット履歴がないディレクトリのため、worktree 隔離ではなく同一ディレクトリで 1 パーツずつ安全に実行します",
+            );
+            1
+        };
+        let require_approval = details.require_part_approval;
+        let total_parts = details.parts.len();
+
+        if resuming {
+            // Sync with persisted step completion and reset interrupted
+            // active/failed parts back to Pending while keeping already
+            // Merged / ReviewPending / Approved parts untouched.
+            self.db(|s| {
+                let p = s.get_plan(&plan.id)?;
+                let mut d = PlanDetails::from_plan(&p);
+                for part in &mut d.parts {
+                    let step_completed = p
+                        .steps
+                        .iter()
+                        .any(|st| st.id == part.step_id && st.status == "completed");
+                    if step_completed {
+                        part.status = PartStatus::Merged;
+                        part.error = None;
+                    } else if matches!(
+                        part.status,
+                        PartStatus::Running | PartStatus::Verifying | PartStatus::Merging | PartStatus::Failed
+                    ) {
+                        part.status = PartStatus::Pending;
+                        part.error = None;
+                    }
+                }
+                s.set_plan_details(&plan.id, &d.to_json())
+            })?;
+            let fresh = self.db(|s| s.get_plan(&plan.id))?;
+            self.emit(OrchestratorEvent::PlanUpdated { plan: fresh });
+        }
+
+        let start_msg = format!(
+            "🧩 パーツ並列開発を開始します（全 {total_parts} パーツ・最大並列数 {max_concurrency}・ユーザー確認: {}）",
+            if require_approval { "ON" } else { "OFF" }
+        );
+        self.logger.info("orchestrator", &start_msg);
+        self.post(session_id, "progress", &start_msg)?;
+
+        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+        let mut in_flight: HashSet<String> = HashSet::new();
+        let mut live_worktrees: HashMap<String, PartWorktree> = HashMap::new();
+        let mut seen_signal = self.part_signal.current();
+
+        let (tx, rx) = mpsc::channel::<PartWorkerDone>();
+
+        let loop_result: Result<std::result::Result<(), String>> = std::thread::scope(|scope| {
+            loop {
+                let current_plan = self.db(|s| s.get_plan(&plan.id))?;
+                let current_details = PlanDetails::from_plan(&current_plan);
+                let parts = current_details.parts;
+
+                // 1. Merge any parts that are `Approved` (either auto-approved or user-approved).
+                let approved_keys: Vec<String> = parts
+                    .iter()
+                    .filter(|p| p.status == PartStatus::Approved && !in_flight.contains(&p.part_key))
+                    .map(|p| p.part_key.clone())
+                    .collect();
+                for key in approved_keys {
+                    let Some(part) = parts.iter().find(|p| p.part_key == key) else {
+                        continue;
+                    };
+                    let wt = live_worktrees.remove(&key).unwrap_or_else(|| {
+                        reconstruct_worktree(root, part)
+                    });
+                    self.merge_and_finalize_part(&current_plan, root, session_id, part, &wt, total_parts)?;
+                }
+
+                // Reload after merges so newly unblocked parts are immediately visible.
+                let current_plan = self.db(|s| s.get_plan(&plan.id))?;
+                let current_details = PlanDetails::from_plan(&current_plan);
+                let parts = current_details.parts;
+                let merged_keys: HashSet<&str> = parts
+                    .iter()
+                    .filter(|p| p.status == PartStatus::Merged)
+                    .map(|p| p.part_key.as_str())
+                    .collect();
+
+                // 2. Schedule runnable parts up to `max_concurrency`.
+                // Prioritize `Revising` parts (user already gave feedback), then `Pending` parts whose deps are all Merged.
+                let mut candidates: Vec<&PartState> = parts
+                    .iter()
+                    .filter(|p| p.status == PartStatus::Revising && !in_flight.contains(&p.part_key))
+                    .collect();
+                candidates.extend(parts.iter().filter(|p| {
+                    p.status == PartStatus::Pending
+                        && !in_flight.contains(&p.part_key)
+                        && p.depends_on.iter().all(|dep| merged_keys.contains(dep.as_str()))
+                }));
+
+                for candidate in candidates {
+                    if in_flight.len() >= max_concurrency {
+                        break;
+                    }
+                    let Some(step) = current_plan.steps.iter().find(|s| s.id == candidate.step_id).cloned() else {
+                        continue;
+                    };
+                    let part_key = candidate.part_key.clone();
+                    let next_attempt = candidate.attempts + 1;
+                    let (_, mut running_part) = self.mutate_part(&plan.id, &part_key, |p| {
+                        p.status = PartStatus::Running;
+                        p.attempts = next_attempt;
+                        p.error = None;
+                        if p.started_at.is_none() {
+                            p.started_at = Some(Utc::now().to_rfc3339());
+                        }
+                    })?;
+                    self.db(|s| {
+                        s.update_step(
+                            &step.id,
+                            StepUpdate {
+                                status: Some("running".into()),
+                                attempts: Some(next_attempt as i64),
+                                ..Default::default()
+                            },
+                        )
+                    })?;
+                    let initial_worker = step
+                        .assigned_agent
+                        .as_deref()
+                        .and_then(WorkerKind::parse)
+                        .unwrap_or(WorkerKind::Claude);
+                    running_part.assigned_agent = Some(initial_worker.as_str().into());
+                    self.emit(OrchestratorEvent::StepStarted {
+                        plan_id: plan.id.clone(),
+                        step_id: step.id.clone(),
+                        position: step.position,
+                        title: step.title.clone(),
+                        worker: initial_worker,
+                        routing_reason: step.routing_reason.clone().unwrap_or_default(),
+                        attempt: next_attempt,
+                    });
+
+                    let merged_prereqs: Vec<(String, String, String)> = parts
+                        .iter()
+                        .filter(|p| p.status == PartStatus::Merged)
+                        .map(|p| {
+                            (
+                                p.part_key.clone(),
+                                p.title.clone(),
+                                p.summary.clone().unwrap_or_else(|| "統合済み".into()),
+                            )
+                        })
+                        .collect();
+                    let ctx = self.overseer_context(&plan.id)?;
+                    let plan_id = plan.id.clone();
+                    let project_id = plan.project_id.clone();
+                    let project_name = project_name.clone();
+                    let root_buf = root.to_path_buf();
+                    let tx_worker = tx.clone();
+
+                    in_flight.insert(part_key.clone());
+                    scope.spawn(move || {
+                        let outcome = self.run_single_part(
+                            &plan_id,
+                            &project_id,
+                            project_name.as_deref(),
+                            &root_buf,
+                            &ctx,
+                            &step,
+                            running_part,
+                            total_parts,
+                            &merged_prereqs,
+                        );
+                        let _ = tx_worker.send(PartWorkerDone { part_key, outcome });
+                    });
+                }
+
+                // 3. Check termination / wait state.
+                let latest_plan = self.db(|s| s.get_plan(&plan.id))?;
+                let latest_parts = PlanDetails::from_plan(&latest_plan).parts;
+                if in_flight.is_empty() {
+                    if latest_parts.iter().all(|p| p.status == PartStatus::Merged) {
+                        return Ok(Ok(()));
+                    }
+                    let has_ready = latest_parts.iter().any(|p| {
+                        matches!(p.status, PartStatus::Approved | PartStatus::Revising)
+                            || (p.status == PartStatus::Pending
+                                && p.depends_on.iter().all(|dep| {
+                                    latest_parts
+                                        .iter()
+                                        .any(|m| m.part_key == *dep && m.status == PartStatus::Merged)
+                                }))
+                    });
+                    if has_ready {
+                        continue;
+                    }
+                    let review_waiting = latest_parts.iter().any(|p| p.status == PartStatus::ReviewPending);
+                    if review_waiting {
+                        seen_signal = self.part_signal.wait_since(seen_signal, Duration::from_millis(400));
+                        continue;
+                    }
+                    // No active workers, no review-pending parts, and not all merged → failure.
+                    let failed_lines: Vec<String> = latest_parts
+                        .iter()
+                        .filter(|p| p.status == PartStatus::Failed)
+                        .map(|p| {
+                            format!(
+                                "「{}」(`{}`): {}",
+                                p.title,
+                                p.part_key,
+                                p.error.as_deref().unwrap_or("失敗")
+                            )
+                        })
+                        .collect();
+                    let reason = if failed_lines.is_empty() {
+                        "依存関係を満たせるパーツがなくなり停止しました".into()
+                    } else {
+                        format!("パーツ開発で失敗が発生しました: {}", failed_lines.join(" / "))
+                    };
+                    return Ok(Err(reason));
+                }
+
+                // 4. Wait briefly for a worker completion or a user approval/revision signal.
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(done) => {
+                        in_flight.remove(&done.part_key);
+                        self.handle_part_worker_done(
+                            &plan.id,
+                            session_id,
+                            require_approval,
+                            done,
+                            &mut live_worktrees,
+                        )?;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let cur_sig = self.part_signal.current();
+                        if cur_sig != seen_signal {
+                            seen_signal = cur_sig;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Ok(Err("パーツワーカーとのチャネルが切断されました".into()));
+                    }
+                }
+            }
+        });
+
+        loop_result
+    }
+
+    fn handle_part_worker_done(
+        &self,
+        plan_id: &str,
+        session_id: &str,
+        require_approval: bool,
+        done: PartWorkerDone,
+        live_worktrees: &mut HashMap<String, PartWorktree>,
+    ) -> Result<()> {
+        match done.outcome {
+            Ok(ok) => {
+                live_worktrees.insert(done.part_key.clone(), ok.worktree.clone());
+                let next_status = if require_approval {
+                    PartStatus::ReviewPending
+                } else {
+                    PartStatus::Approved
+                };
+                let (_, part) = self.mutate_part(plan_id, &done.part_key, |p| {
+                    p.status = next_status;
+                    p.summary = Some(ok.summary.clone());
+                    p.changed_files = ok.changed_files.clone();
+                    p.verification_results = ok.verification_results.clone();
+                    p.attempts = ok.attempts;
+                    p.review_feedback = None;
+                    p.error = None;
+                    if ok.worktree.isolated {
+                        p.worktree_path = Some(ok.worktree.path.to_string_lossy().into_owned());
+                        p.branch_name = Some(ok.worktree.branch.clone());
+                    }
+                })?;
+                if require_approval {
+                    let msg = format!(
+                        "👀 パーツ「{}」（`{}`）の単体テストが通過しました。確認待ちです（パーツボードから「OK（統合へ）」または「修正を指示」を選んでください）。",
+                        part.title, part.part_key
+                    );
+                    self.logger.info("orchestrator", &msg);
+                    self.post(session_id, "progress", &msg)?;
+                }
+            }
+            Err(fail) => {
+                if let Some(wt) = fail.worktree {
+                    live_worktrees.insert(done.part_key.clone(), wt);
+                }
+                let (plan, part) = self.mutate_part(plan_id, &done.part_key, |p| {
+                    p.status = PartStatus::Failed;
+                    p.error = Some(fail.error.clone());
+                    p.verification_results = fail.verification_results.clone();
+                    p.attempts = fail.attempts;
+                    p.finished_at = Some(Utc::now().to_rfc3339());
+                })?;
+                if let Some(step) = plan.steps.iter().find(|s| s.id == part.step_id) {
+                    let _ = self.db(|s| {
+                        s.update_step(
+                            &step.id,
+                            StepUpdate {
+                                status: Some("failed".into()),
+                                result_summary: Some(fail.error.clone()),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                }
+                let msg = format!(
+                    "⚠️ パーツ「{}」（`{}`）が失敗しました: {}",
+                    part.title, part.part_key, fail.error
+                );
+                self.logger.error("orchestrator", &msg);
+                self.post(session_id, "progress", &msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_part(
+        &self,
+        plan_id: &str,
+        project_id: &str,
+        project_name: Option<&str>,
+        root: &Path,
+        ctx: &super::OverseerContext,
+        step: &PlanStep,
+        mut part: PartState,
+        total_parts: usize,
+        merged_prereqs: &[(String, String, String)],
+    ) -> std::result::Result<PartVerified, Box<PartFailed>> {
+        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let kind = step.kind.as_deref().and_then(TaskKind::parse);
+        let mut worker = step
+            .assigned_agent
+            .as_deref()
+            .and_then(WorkerKind::parse)
+            .unwrap_or_else(|| {
+                router
+                    .route(&RoutingInput {
+                        title: &step.title,
+                        instructions: step.instructions.as_deref().unwrap_or(""),
+                        kind,
+                        expected_paths: &step.expected_paths,
+                        previous: None,
+                    })
+                    .worker
+            });
+
+        let guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Worker,
+            agent: worker.as_str().to_string(),
+            log_source: format!("worker:{worker}"),
+            project_id: Some(project_id.to_string()),
+            project_name: project_name.map(ToString::to_string),
+            task: format!("パーツ「{}」開発 ({})", part.title, part.part_key),
+        });
+
+        let wt = match worktree::create_part_worktree(root, plan_id, &part.part_key) {
+            Ok(wt) => wt,
+            Err(e) => {
+                return Err(Box::new(PartFailed {
+                    error: format!("worktree の作成に失敗しました: {e}"),
+                    verification_results: vec![],
+                    worktree: None,
+                    attempts: part.attempts,
+                }))
+            }
+        };
+        if wt.isolated {
+            let _ = self.mutate_part(plan_id, &part.part_key, |p| {
+                p.worktree_path = Some(wt.path.to_string_lossy().into_owned());
+                p.branch_name = Some(wt.branch.clone());
+            });
+        }
+
+        let max_rounds = self.config.max_course_corrections + 1;
+        let mut retry_reason: Option<String> = None;
+        let mut last_verifications: Vec<VerificationResult> = Vec::new();
+        let mut accumulated_changes: Vec<ChangedFile> = part.changed_files.clone();
+        let mut attempts = part.attempts;
+
+        for round in 1..=max_rounds {
+            if round > 1 {
+                attempts += 1;
+                let _ = self.mutate_part(plan_id, &part.part_key, |p| {
+                    p.status = PartStatus::Running;
+                    p.attempts = attempts;
+                    p.assigned_agent = Some(worker.as_str().into());
+                });
+            }
+            guard.update_task(format!(
+                "パーツ「{}」開発 ({}){}",
+                part.title,
+                part.part_key,
+                if round > 1 { format!(" [再試行 {round}]") } else { String::new() }
+            ));
+
+            let Some(runner) = self.workers.get(worker) else {
+                return Err(Box::new(PartFailed {
+                    error: format!("作業エージェント {worker} のランナーが設定されていません"),
+                    verification_results: last_verifications,
+                    worktree: Some(wt),
+                    attempts,
+                }));
+            };
+            let prompt = build_part_worker_prompt(
+                ctx,
+                step,
+                &part,
+                total_parts,
+                worker,
+                merged_prereqs,
+                retry_reason.as_deref(),
+            );
+            let run_record = self
+                .db(|s| {
+                    s.start_worker_run_detailed(NewWorkerRun {
+                        project_id: project_id.to_string(),
+                        plan_step_id: Some(step.id.clone()),
+                        agent: worker.as_str().into(),
+                        prompt: prompt.clone(),
+                        workdir: Some(wt.path.to_string_lossy().into_owned()),
+                        routing_reason: Some(format!("パーツ `{}` ({})", part.part_key, part.title)),
+                        attempt: attempts as i64,
+                    })
+                })
+                .ok();
+
+            let worker_source = format!("worker:{worker}");
+            self.logger.info(
+                &worker_source,
+                format!(
+                    "パーツ `{}`「{}」起動（{worker}・試行 {attempts}・workdir={}）",
+                    part.part_key,
+                    part.title,
+                    wt.path.display()
+                ),
+            );
+            let result = run_worker(
+                runner.as_ref(),
+                &WorkerTask {
+                    worker,
+                    prompt,
+                    workdir: wt.path.clone(),
+                    timeout: self.config.worker_timeout,
+                },
+            );
+            let took = Duration::from_millis(result.duration_ms);
+            if result.success {
+                self.logger.log(
+                    LogLevel::Info,
+                    &worker_source,
+                    format!(
+                        "パーツ `{}` 実装完了: exit {:?}（{}・変更 {} 件）",
+                        part.part_key,
+                        result.exit_code,
+                        secs(took),
+                        result.changed_files.len()
+                    ),
+                    Some(took),
+                );
+            } else {
+                self.logger.log(
+                    LogLevel::Error,
+                    &worker_source,
+                    format!(
+                        "パーツ `{}` 失敗: exit {:?}（{}）",
+                        part.part_key,
+                        result.exit_code,
+                        secs(took)
+                    ),
+                    Some(took),
+                );
+            }
+
+            let summary = result
+                .markers
+                .summary
+                .clone()
+                .unwrap_or_else(|| tail_lines(&result.stdout, 3));
+            if let Some(rr) = run_record {
+                let _ = self.db(|s| {
+                    s.complete_worker_run(
+                        &rr.id,
+                        WorkerRunCompletion {
+                            status: if result.success { "succeeded" } else { "failed" }.into(),
+                            exit_code: result.exit_code.map(i64::from),
+                            output_summary: Some(summary.clone()),
+                            command: Some(result.command.clone()),
+                            stdout: Some(result.stdout.clone()),
+                            stderr: Some(result.stderr.clone()),
+                            changed_files: result.changed_files.clone(),
+                            duration_ms: Some(result.duration_ms as i64),
+                        },
+                    )
+                });
+            }
+
+            for cf in &result.changed_files {
+                if let Some(existing) = accumulated_changes.iter_mut().find(|x| x.path == cf.path) {
+                    existing.change = cf.change;
+                } else {
+                    accumulated_changes.push(cf.clone());
+                }
+            }
+
+            if !result.success {
+                let tail = result
+                    .spawn_error
+                    .clone()
+                    .unwrap_or_else(|| tail_lines(&result.stderr, 10));
+                if round < max_rounds {
+                    retry_reason = Some(format!(
+                        "作業エージェント {worker} が異常終了しました (exit {:?}):\n{tail}",
+                        result.exit_code
+                    ));
+                    worker = router
+                        .route(&RoutingInput {
+                            title: &step.title,
+                            instructions: step.instructions.as_deref().unwrap_or(""),
+                            kind,
+                            expected_paths: &step.expected_paths,
+                            previous: Some(PreviousAttempt { worker, failed: true }),
+                        })
+                        .worker;
+                    continue;
+                }
+                return Err(Box::new(PartFailed {
+                    error: format!("作業エージェント {worker} が失敗しました (exit {:?}): {tail}", result.exit_code),
+                    verification_results: last_verifications,
+                    worktree: Some(wt),
+                    attempts,
+                }));
+            }
+
+            // Per-part verification inside the isolated worktree.
+            let _ = self.mutate_part(plan_id, &part.part_key, |p| {
+                p.status = PartStatus::Verifying;
+                p.changed_files = accumulated_changes.clone();
+            });
+            guard.update_task(format!("パーツ「{}」単体テスト ({})", part.title, part.part_key));
+
+            let collected = verify::collect_commands_detailed(
+                &part.verification_commands,
+                &result.markers.verify_commands,
+                &[],
+                &[],
+                &wt.path,
+            );
+            let mut vresults = Vec::with_capacity(collected.commands.len());
+            for cmd in &collected.commands {
+                self.logger.info(
+                    "verify",
+                    format!("パーツ `{}` 単体検証: `{}`", part.part_key, cmd.command),
+                );
+                let r = verify::run_command(cmd, &wt.path, self.config.verify_timeout, self.config.usage_timeout);
+                self.logger.log(
+                    if r.success { LogLevel::Info } else { LogLevel::Error },
+                    "verify",
+                    format!(
+                        "パーツ `{}` 単体検証 `{}` → exit {:?}（{}）",
+                        part.part_key,
+                        r.command,
+                        r.exit_code,
+                        secs(Duration::from_millis(r.duration_ms))
+                    ),
+                    Some(Duration::from_millis(r.duration_ms)),
+                );
+                vresults.push(r);
+            }
+            last_verifications = vresults.clone();
+            let _ = self.mutate_part(plan_id, &part.part_key, |p| {
+                p.verification_results = vresults.clone();
+            });
+
+            let failed_cmds: Vec<String> = vresults
+                .iter()
+                .filter(|r| !r.success)
+                .map(|r| {
+                    format!(
+                        "`{}` (exit {:?})\nstdout:\n{}\nstderr:\n{}",
+                        r.command, r.exit_code, r.stdout_tail, r.stderr_tail
+                    )
+                })
+                .collect();
+            if failed_cmds.is_empty() {
+                part.attempts = attempts;
+                return Ok(PartVerified {
+                    summary: if summary.trim().is_empty() {
+                        format!("パーツ「{}」を実装し単体テストを通過しました", part.title)
+                    } else {
+                        summary
+                    },
+                    changed_files: accumulated_changes,
+                    verification_results: vresults,
+                    worktree: wt,
+                    attempts,
+                });
+            }
+
+            if round < max_rounds {
+                retry_reason = Some(format!(
+                    "パーツ単体テストで以下のコマンドが失敗しました。原因を修正してすべて通してください:\n{}",
+                    failed_cmds.join("\n\n")
+                ));
+                continue;
+            }
+
+            return Err(Box::new(PartFailed {
+                error: format!(
+                    "パーツ単体テストが通りませんでした（{} 件失敗）",
+                    failed_cmds.len()
+                ),
+                verification_results: vresults,
+                worktree: Some(wt),
+                attempts,
+            }));
+        }
+
+        Err(Box::new(PartFailed {
+            error: "パーツの最大試行回数に達しました".into(),
+            verification_results: last_verifications,
+            worktree: Some(wt),
+            attempts,
+        }))
+    }
+
+    /// Merge an approved part's worktree branch sequentially into `root`,
+    /// resolving any merge conflict with an agent, cleaning up the worktree,
+    /// and marking the part `Merged` (+ step `completed`).
+    fn merge_and_finalize_part(
+        &self,
+        plan: &Plan,
+        root: &Path,
+        session_id: &str,
+        part: &PartState,
+        wt: &PartWorktree,
+        total_parts: usize,
+    ) -> Result<()> {
+        self.mutate_part(&plan.id, &part.part_key, |p| {
+            p.status = PartStatus::Merging;
+        })?;
+        self.logger.info(
+            "orchestrator",
+            format!("パーツ `{}`「{}」をメイン作業ツリーへ統合します", part.part_key, part.title),
+        );
+
+        match worktree::merge_part_worktree(root, wt, &part.part_key) {
+            Ok(MergeOutcome::Merged { .. }) | Ok(MergeOutcome::NoChanges) => {
+                worktree::cleanup_part_worktree(root, wt);
+                self.mark_part_merged(plan, session_id, part, total_parts)?;
+            }
+            Ok(MergeOutcome::Conflict { files, detail }) => {
+                self.logger.warn(
+                    "orchestrator",
+                    format!(
+                        "パーツ `{}` 統合時にコンフリクト発生（{}）— エージェントで自動解消を試みます",
+                        part.part_key,
+                        files.join(", ")
+                    ),
+                );
+                let resolved = self.resolve_merge_conflict(plan, root, part, &files, &detail);
+                match resolved {
+                    Ok(()) => {
+                        worktree::cleanup_part_worktree(root, wt);
+                        self.mark_part_merged(plan, session_id, part, total_parts)?;
+                    }
+                    Err(e) => {
+                        worktree::abort_merge(root);
+                        self.mutate_part(&plan.id, &part.part_key, |p| {
+                            p.status = PartStatus::Failed;
+                            p.error = Some(format!("マージコンフリクトを自動解消できませんでした: {e}"));
+                            p.finished_at = Some(Utc::now().to_rfc3339());
+                        })?;
+                        self.post(
+                            session_id,
+                            "progress",
+                            &format!("⚠️ パーツ「{}」の統合時にマージコンフリクトを解消できませんでした: {e}", part.title),
+                        )?;
+                    }
+                }
+            }
+            Err(e) => {
+                self.mutate_part(&plan.id, &part.part_key, |p| {
+                    p.status = PartStatus::Failed;
+                    p.error = Some(format!("パーツの統合に失敗しました: {e}"));
+                    p.finished_at = Some(Utc::now().to_rfc3339());
+                })?;
+                self.post(
+                    session_id,
+                    "progress",
+                    &format!("⚠️ パーツ「{}」の統合に失敗しました: {e}", part.title),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_merge_conflict(
+        &self,
+        plan: &Plan,
+        root: &Path,
+        part: &PartState,
+        files: &[String],
+        detail: &str,
+    ) -> std::result::Result<(), String> {
+        let worker = [WorkerKind::Claude, WorkerKind::Codex, WorkerKind::Agy]
+            .into_iter()
+            .find(|w| self.config.enabled_workers.contains(w) && self.workers.get(*w).is_some())
+            .ok_or_else(|| "コンフリクト解消に使える作業エージェントがありません".to_string())?;
+        let runner = self
+            .workers
+            .get(worker)
+            .ok_or_else(|| format!("worker {worker} unavailable"))?;
+        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+        let _guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Worker,
+            agent: worker.as_str().into(),
+            log_source: format!("worker:{worker}"),
+            project_id: Some(plan.project_id.clone()),
+            project_name,
+            task: format!("コンフリクト解消: パーツ「{}」", part.title),
+        });
+        let prompt = build_conflict_resolution_prompt(part, files, detail);
+        let res = run_worker(
+            runner.as_ref(),
+            &WorkerTask {
+                worker,
+                prompt,
+                workdir: root.to_path_buf(),
+                timeout: self.config.worker_timeout,
+            },
+        );
+        if !res.success {
+            return Err(format!(
+                "コンフリクト解消エージェント ({worker}) が失敗しました (exit {:?})",
+                res.exit_code
+            ));
+        }
+        worktree::finalize_merge_after_conflict(root, &part.part_key)?;
+        Ok(())
+    }
+
+    fn mark_part_merged(&self, plan: &Plan, session_id: &str, part: &PartState, total_parts: usize) -> Result<()> {
+        let summary = part
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("パーツ「{}」を統合しました", part.title));
+        let (fresh_plan, _) = self.mutate_part(&plan.id, &part.part_key, |p| {
+            p.status = PartStatus::Merged;
+            p.worktree_path = None;
+            p.finished_at = Some(Utc::now().to_rfc3339());
+        })?;
+        if let Some(step) = fresh_plan.steps.iter().find(|s| s.id == part.step_id) {
+            self.db(|s| {
+                s.update_step(
+                    &step.id,
+                    StepUpdate {
+                        status: Some("completed".into()),
+                        result_summary: Some(summary.clone()),
+                        ..Default::default()
+                    },
+                )
+            })?;
+            self.emit(OrchestratorEvent::StepFinished {
+                plan_id: plan.id.clone(),
+                step_id: step.id.clone(),
+                position: step.position,
+                summary: summary.clone(),
+            });
+        }
+        let merged_count = PlanDetails::from_plan(&fresh_plan)
+            .parts
+            .iter()
+            .filter(|p| p.status == PartStatus::Merged)
+            .count();
+        self.log_event(
+            &plan.project_id,
+            Some(&plan.id),
+            Some(&part.step_id),
+            "part_merged",
+            &format!("パーツ「{}」（`{}`）を統合 ({merged_count}/{total_parts})", part.title, part.part_key),
+            Some(json!({"part_key": part.part_key, "merged": merged_count, "total": total_parts})),
+        )?;
+        self.post(
+            session_id,
+            "progress",
+            &format!(
+                "🧩✔️ パーツ「{}」完了・統合済み（{merged_count}/{total_parts}）: {summary}",
+                part.title
+            ),
+        )?;
+        self.persist_context(&plan.id)?;
+        Ok(())
+    }
+
+    /// Update pre-approval options (`execution_strategy`, `max_parallel_workers`,
+    /// `require_part_approval`) directly on a `planning` plan.
+    pub fn update_plan_options(
+        &self,
+        plan_id: &str,
+        execution_strategy: Option<super::parts::ExecutionStrategy>,
+        max_parallel_workers: Option<usize>,
+        require_part_approval: Option<bool>,
+    ) -> Result<Plan> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        if plan.status != PlanStatus::Planning.as_str() {
+            return Err(OrchestratorError::InvalidState(format!(
+                "実行オプションを変更できるのは承認待ち（planning）のプランだけです（現在: {}）",
+                plan.status
+            )));
+        }
+        let updated = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            if let Some(st) = execution_strategy {
+                d.execution_strategy = st;
+            }
+            if let Some(m) = max_parallel_workers {
+                d.max_parallel_workers = m.clamp(1, 16);
+            }
+            if let Some(req) = require_part_approval {
+                d.require_part_approval = req;
+            }
+            if d.execution_strategy == super::parts::ExecutionStrategy::ParallelParts && d.parts.is_empty() {
+                d.parts = super::parts::synthesize_parts_from_steps(&p.steps);
+            }
+            s.set_plan_details(plan_id, &d.to_json())?;
+            s.get_plan(plan_id)
+        })?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: updated.clone() });
+        Ok(updated)
+    }
+
+    /// Approve a part waiting in `review_pending` so the coordinator merges it
+    /// into the main working tree and unlocks dependent parts.
+    pub fn approve_part(&self, plan_id: &str, part_key: &str) -> Result<Plan> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        let details = PlanDetails::from_plan(&plan);
+        let Some(existing) = details.parts.iter().find(|p| p.part_key == part_key) else {
+            return Err(OrchestratorError::InvalidState(format!(
+                "パーツ `{part_key}` が見つかりません"
+            )));
+        };
+        if existing.status != PartStatus::ReviewPending {
+            return Err(OrchestratorError::InvalidState(format!(
+                "パーツ `{part_key}` は確認待ちではありません（現在: {}）",
+                existing.status.as_str()
+            )));
+        }
+        let (updated, part) = self.mutate_part(plan_id, part_key, |p| {
+            p.status = PartStatus::Approved;
+            p.review_feedback = None;
+        })?;
+        if let Some(sid) = &updated.session_id {
+            let _ = self.post(
+                sid,
+                "progress",
+                &format!("👍 パーツ「{}」（`{}`）を承認しました。メインツリーへ統合します。", part.title, part.part_key),
+            );
+        }
+        self.part_signal.notify();
+        Ok(updated)
+    }
+
+    /// Send user revision feedback on a `review_pending` (or `failed`) part so
+    /// its agent revises the implementation inside the same worktree and re-runs
+    /// part verification.
+    pub fn request_part_revision(&self, plan_id: &str, part_key: &str, feedback: &str) -> Result<Plan> {
+        let fb = feedback.trim();
+        if fb.is_empty() {
+            return Err(OrchestratorError::InvalidState("修正指示を入力してください".into()));
+        }
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        let details = PlanDetails::from_plan(&plan);
+        let Some(existing) = details.parts.iter().find(|p| p.part_key == part_key) else {
+            return Err(OrchestratorError::InvalidState(format!(
+                "パーツ `{part_key}` が見つかりません"
+            )));
+        };
+        if !matches!(existing.status, PartStatus::ReviewPending | PartStatus::Failed) {
+            return Err(OrchestratorError::InvalidState(format!(
+                "パーツ `{part_key}` に修正指示を出せるのは確認待ちまたは失敗時のみです（現在: {}）",
+                existing.status.as_str()
+            )));
+        }
+        let (updated, part) = self.mutate_part(plan_id, part_key, |p| {
+            p.status = PartStatus::Revising;
+            p.review_feedback = Some(fb.to_string());
+            p.error = None;
+        })?;
+        if let Some(sid) = &updated.session_id {
+            let _ = self.post(
+                sid,
+                "progress",
+                &format!("✏️ パーツ「{}」（`{}`）に修正を指示しました: {fb}", part.title, part.part_key),
+            );
+        }
+        self.part_signal.notify();
+        Ok(updated)
+    }
+
+    /// Return a human-readable diff preview for one part's isolated worktree
+    /// (used in the Parts Board review drawer).
+    pub fn get_part_diff(&self, plan_id: &str, part_key: &str) -> Result<String> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        let project = self.db(|s| s.get_project(&plan.project_id))?;
+        let Some(root) = self.resolve_project_root(&project) else {
+            return Ok(String::new());
+        };
+        let details = PlanDetails::from_plan(&plan);
+        let Some(part) = details.parts.iter().find(|p| p.part_key == part_key) else {
+            return Err(OrchestratorError::InvalidState(format!(
+                "パーツ `{part_key}` が見つかりません"
+            )));
+        };
+        let wt_path = part.worktree_path.as_deref().map(PathBuf::from);
+        let diff = worktree::part_worktree_diff(&root, wt_path.as_deref(), part.branch_name.as_deref(), 48 * 1024);
+        if !diff.is_empty() {
+            return Ok(diff);
+        }
+        if !part.changed_files.is_empty() {
+            let list: Vec<String> = part
+                .changed_files
+                .iter()
+                .map(|c| format!("- {:?}: {}", c.change, c.path))
+                .collect();
+            return Ok(format!("（worktree は統合済みまたは差分なし。変更ファイル一覧）\n{}", list.join("\n")));
+        }
+        Ok(String::new())
+    }
+}
+
+fn reconstruct_worktree(root: &Path, part: &PartState) -> PartWorktree {
+    if let (Some(p), Some(b)) = (&part.worktree_path, &part.branch_name) {
+        let base_commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", "HEAD", b])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".into());
+        PartWorktree {
+            path: PathBuf::from(p),
+            branch: b.clone(),
+            base_commit,
+            isolated: true,
+        }
+    } else {
+        PartWorktree {
+            path: root.to_path_buf(),
+            branch: String::new(),
+            base_commit: String::new(),
+            isolated: false,
+        }
+    }
+}

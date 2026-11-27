@@ -149,6 +149,15 @@ pub struct KantokuSettings {
     pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub verify_timeout_secs: u64,
+    /// Experimental: decompose scenarios into parts and develop independent
+    /// parts in parallel isolated git worktrees before running scenario tests.
+    pub parallel_parts_mode: bool,
+    /// Maximum number of worker agents running concurrently in parallel-parts
+    /// mode (1..=16). The total number of parts itself has no upper limit.
+    pub max_parallel_workers: usize,
+    /// Default for pausing each part in `review_pending` after its unit tests
+    /// pass so the user can inspect and approve or request revisions before merge.
+    pub require_part_approval: bool,
     pub current_project_id: Option<String>,
 }
 
@@ -163,6 +172,9 @@ impl Default for KantokuSettings {
             daihon_auto_sync: true,
             max_course_corrections: 2,
             verify_timeout_secs: 600,
+            parallel_parts_mode: true,
+            max_parallel_workers: 3,
+            require_part_approval: false,
             current_project_id: None,
         }
     }

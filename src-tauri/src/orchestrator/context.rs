@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::drift::CourseCorrection;
+use super::parts::{ExecutionStrategy, PartState};
 use crate::llm::{DaihonBrief, MemorySnippet, StepOutcome, VerificationResult};
 use crate::memory::{Plan, PlanStep};
 use crate::workers::{TaskKind, WorkerKind};
@@ -32,6 +33,22 @@ pub struct PlanDetails {
     pub target_scenario_id: Option<String>,
     /// Daihon scenario / togaki this plan was registered as on approval.
     pub daihon_scenario_id: Option<String>,
+    /// Execution strategy: classic sequential pipeline or parallel isolated parts.
+    #[serde(default)]
+    pub execution_strategy: ExecutionStrategy,
+    /// Maximum worker agents running concurrently in parallel-parts mode.
+    #[serde(default = "default_max_parallel_workers")]
+    pub max_parallel_workers: usize,
+    /// Pause each part in `review_pending` after unit tests pass for user review.
+    #[serde(default)]
+    pub require_part_approval: bool,
+    /// Decomposed parts with live status, dependencies and per-part test results.
+    #[serde(default)]
+    pub parts: Vec<PartState>,
+}
+
+fn default_max_parallel_workers() -> usize {
+    3
 }
 
 impl PlanDetails {

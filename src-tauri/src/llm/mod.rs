@@ -287,6 +287,7 @@ mod tests {
                 conversation: vec![],
                 memories: vec![],
                 daihon: None,
+                parallel_parts_mode: false,
             })
             .unwrap();
         assert!(!plan.steps.is_empty());

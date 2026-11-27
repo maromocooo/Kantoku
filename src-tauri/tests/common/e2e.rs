@@ -298,6 +298,7 @@ pub fn greet_plan() -> PlanDraft {
                 instructions: "greet.sh を実装し、設計メモを docs/ に残す".into(),
                 expected_paths: vec!["greet.sh".into(), "docs/**".into()],
                 recommended_worker: None,
+                ..Default::default()
             },
             StepDraft {
                 title: "greet.sh のテスト追加と検証".into(),
@@ -305,6 +306,7 @@ pub fn greet_plan() -> PlanDraft {
                 instructions: "tests/test_greet.sh を追加して実行する".into(),
                 expected_paths: vec!["tests/**".into()],
                 recommended_worker: None,
+                ..Default::default()
             },
             StepDraft {
                 title: "README に使い方を記載".into(),
@@ -312,6 +314,7 @@ pub fn greet_plan() -> PlanDraft {
                 instructions: "README.md に使い方を書く".into(),
                 expected_paths: vec!["README.md".into()],
                 recommended_worker: None,
+                ..Default::default()
             },
         ],
         verification_commands: vec![],

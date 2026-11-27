@@ -140,6 +140,10 @@ struct StepWire {
     instructions: String,
     expected_paths: Vec<String>,
     recommended_worker: String,
+    part_key: Option<String>,
+    depends_on: Vec<String>,
+    acceptance_criteria: Vec<String>,
+    verification_commands: Vec<CommandWire>,
 }
 
 #[derive(Deserialize, Default)]
@@ -221,6 +225,21 @@ pub(crate) const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プ
  "command_purposes": {"<verification_commands / usage_commands のコマンド文字列そのもの>": "そのコマンドで何を確かめる・何をするのか（日本語 1 文）"},
  "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
 
+pub(crate) const PARALLEL_PARTS_PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約",
+ "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### パーツ分割の方針` `### 構成` `### 統合とシナリオ検証`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。参照した記憶があれば出典付きで言及",
+ "steps": [{"part_key": "短い英小文字kebab-caseのパーツID（例: audio-capture）",
+            "title": "パーツ名", "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
+            "depends_on": ["このパーツ開始前に完了・統合が必要な前提パーツの part_key（独立していれば空配列 []）"],
+            "instructions": "このパーツ単体を実装・単体テストするための具体的な指示",
+            "expected_paths": ["他パーツと極力重複しない変更ファイル範囲の glob"],
+            "acceptance_criteria": ["このパーツが意図どおり機能するか確認する観点（箇条書き）"],
+            "verification_commands": ["このパーツ単体を検証する自動テストコマンド（1 要素 1 コマンド）"],
+            "recommended_worker": "claude|codex|agy"}],
+ "verification_commands": ["全パーツ統合後に実行する全体結合・自動検証コマンド（1 要素 1 コマンド）"],
+ "usage_commands": ["成果物の起動・利用コマンド"],
+ "command_purposes": {"<verification_commands / usage_commands のコマンド文字列そのもの>": "そのコマンドで何を確かめる・何をするのか（日本語 1 文）"},
+ "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
+
 impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
     fn name(&self) -> String {
         self.completer.label()
@@ -236,39 +255,57 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             memories_section(&req.memories),
             daihon_section(&req.daihon),
         );
-        let w: PlanWire = self.structured(
-            "要望をすぐ実装せず、実装方針と 2〜6 個のステップから成るプランを作成してください。\
-             各ステップには推奨作業エージェント（設計・複雑な実装→claude、テスト・検証・修正→codex、定型・ドキュメント・調査→agy）を付けます。\
-             過去の決定や他プロジェクトの判断を使う場合は、どのプロジェクトのどの記録かを明記してください。\
-             Daihon に未達シナリオがあれば、その停止ステップの開通を本筋にしてください。",
-            PLAN_SCHEMA,
-            &user,
-        )?;
-        let steps: Vec<StepDraft> = w
-            .steps
-            .into_iter()
-            .filter(|s| !s.title.trim().is_empty())
-            .map(|s| StepDraft {
-                kind: TaskKind::parse(&s.kind),
-                instructions: if s.instructions.trim().is_empty() {
-                    s.title.clone()
-                } else {
-                    s.instructions
-                },
-                title: s.title,
-                expected_paths: s.expected_paths,
-                recommended_worker: WorkerKind::parse(&s.recommended_worker),
-            })
-            .collect();
-        if steps.is_empty() {
-            return Err(BrainError::BadResponse("プランにステップがありません".into()));
-        }
+        let (task, schema) = if req.parallel_parts_mode {
+            (
+                "要望・シナリオをすぐ実装せず、責務が明確で単体テスト可能な「パーツ（部品）」へ自動で細かく分割した並列開発プランを作成してください。\
+                 パーツの数に上限は設けません（シナリオの規模に応じて必要なだけ細かく分割してよい）。\
+                 独立して開発できるパーツ同士は depends_on を空（または共通基盤のみ）にして並列開発しやすくし、ファイル範囲（expected_paths）が他パーツと衝突しないよう配慮してください。\
+                 各パーツに part_key・depends_on・acceptance_criteria（意図どおりか判断する基準）・verification_commands（そのパーツ単体のテストコマンド）・推奨作業エージェント（設計/複雑実装→claude、テスト/検証/修正→codex、定型/ドキュメント/調査→agy）を必ず付けてください。\
+                 全パーツ統合後の検証コマンドはトップレベルの verification_commands に書き、Daihon に未達シナリオがあればその開通を本筋にしてください。",
+                PARALLEL_PARTS_PLAN_SCHEMA,
+            )
+        } else {
+            (
+                "要望をすぐ実装せず、実装方針と 2〜6 個のステップから成るプランを作成してください。\
+                 各ステップには推奨作業エージェント（設計・複雑な実装→claude、テスト・検証・修正→codex、定型・ドキュメント・調査→agy）を付けます。\
+                 過去の決定や他プロジェクトの判断を使う場合は、どのプロジェクトのどの記録かを明記してください。\
+                 Daihon に未達シナリオがあれば、その停止ステップの開通を本筋にしてください。",
+                PLAN_SCHEMA,
+            )
+        };
+        let w: PlanWire = self.structured(task, schema, &user)?;
         let mut command_purposes: BTreeMap<String, String> = w
             .command_purposes
             .into_iter()
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
             .filter(|(k, v)| !k.is_empty() && !v.is_empty())
             .collect();
+        let steps: Vec<StepDraft> = w
+            .steps
+            .into_iter()
+            .filter(|s| !s.title.trim().is_empty())
+            .map(|s| {
+                let part_verify = split_commands(s.verification_commands, &mut command_purposes);
+                StepDraft {
+                    kind: TaskKind::parse(&s.kind),
+                    instructions: if s.instructions.trim().is_empty() {
+                        s.title.clone()
+                    } else {
+                        s.instructions
+                    },
+                    title: s.title,
+                    expected_paths: s.expected_paths,
+                    recommended_worker: WorkerKind::parse(&s.recommended_worker),
+                    part_key: s.part_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+                    depends_on: s.depends_on,
+                    acceptance_criteria: s.acceptance_criteria,
+                    verification_commands: part_verify,
+                }
+            })
+            .collect();
+        if steps.is_empty() {
+            return Err(BrainError::BadResponse("プランにステップがありません".into()));
+        }
         let verification_commands = split_commands(w.verification_commands, &mut command_purposes);
         let usage_commands = split_commands(w.usage_commands, &mut command_purposes);
         Ok(PlanDraft {
@@ -477,6 +514,7 @@ mod tests {
             conversation: vec![],
             memories: vec![],
             daihon: None,
+            parallel_parts_mode: false,
         };
         let p = brain.plan(&req).unwrap();
         assert_eq!(p.steps[0].kind, Some(TaskKind::Implement));
@@ -492,6 +530,7 @@ mod tests {
             conversation: vec![],
             memories: vec![],
             daihon: None,
+            parallel_parts_mode: false,
         }
     }
 
@@ -501,9 +540,13 @@ mod tests {
         assert!(PLAN_SCHEMA.contains("箇条書き（`- `）"));
         assert!(PLAN_SCHEMA.contains("番号リスト（`1. `）"));
         assert!(PLAN_SCHEMA.contains("\"command_purposes\""));
-        // The schema example itself must stay valid JSON for the model.
+        // The schema examples themselves must stay valid JSON for the model.
         let v: serde_json::Value = serde_json::from_str(PLAN_SCHEMA).unwrap();
         assert!(v["command_purposes"].is_object());
+        let vp: serde_json::Value = serde_json::from_str(PARALLEL_PARTS_PLAN_SCHEMA).unwrap();
+        assert!(vp["steps"][0]["part_key"].is_string());
+        assert!(vp["steps"][0]["depends_on"].is_array());
+        assert!(vp["steps"][0]["acceptance_criteria"].is_array());
     }
 
     #[test]

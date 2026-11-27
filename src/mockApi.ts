@@ -14,6 +14,7 @@ import type {
   DaemonStatus,
   DaihonSnapshot,
   Decision,
+  ExecutionStrategy,
   FinalReport,
   GlossaryTerm,
   GraphEdge,
@@ -23,6 +24,7 @@ import type {
   KantokuSettings,
   Message,
   OrchestratorEvent,
+  PartState,
   Plan,
   PlanDetails,
   PlanStep,
@@ -111,6 +113,9 @@ export function defaultSettings(): KantokuSettings {
     daihon_auto_sync: true,
     max_course_corrections: 2,
     verify_timeout_secs: 600,
+    parallel_parts_mode: true,
+    max_parallel_workers: 3,
+    require_part_approval: false,
     current_project_id: null,
   };
 }
@@ -528,16 +533,49 @@ function routeWorker(title: string): { worker: WorkerKind; reason: string } {
   return { worker: "claude", reason: "設計を伴う実装は claude が得意" };
 }
 
-function makePlan(projectId: string, sessionId: string, request: string): Plan {
+function makePlan(projectId: string, sessionId: string, request: string, settings?: KantokuSettings): Plan {
   const id = uid("plan");
-  const titles = ["要件と構成を整理し雛形を作る", "中核機能を実装する", "テストを追加して検証する", "README に使い方をまとめる"];
-  const steps: PlanStep[] = titles.map((title, i) => {
-    const r = routeWorker(title);
+  const specs = [
+    {
+      key: "foundation",
+      title: "要件と構成を整理し雛形を作る",
+      wave: 0,
+      deps: [] as string[],
+      criteria: ["各パーツ間のインターフェースと配置が決まっている"],
+      verify: ["npm run build"],
+    },
+    {
+      key: "core-impl",
+      title: "中核機能を実装する",
+      wave: 1,
+      deps: ["foundation"],
+      criteria: ["コア処理が仕様どおり動作し単体テストが通る"],
+      verify: ["npm test"],
+    },
+    {
+      key: "docs-guide",
+      title: "README に使い方をまとめる",
+      wave: 1,
+      deps: ["foundation"],
+      criteria: ["概要と起動手順が README に記載されている"],
+      verify: [] as string[],
+    },
+    {
+      key: "integration-tests",
+      title: "テストを追加して検証する",
+      wave: 2,
+      deps: ["core-impl", "docs-guide"],
+      criteria: ["結合テストとシナリオチェックが全件通過する"],
+      verify: ["npm test"],
+    },
+  ];
+  const steps: PlanStep[] = specs.map((sp, i) => {
+    const r = routeWorker(sp.title);
     return {
       id: uid("step"),
       plan_id: id,
       position: i + 1,
-      title,
+      title: sp.title,
       status: "pending",
       assigned_agent: r.worker,
       routing_reason: r.reason,
@@ -548,6 +586,28 @@ function makePlan(projectId: string, sessionId: string, request: string): Plan {
       attempts: 0,
     };
   });
+  const parts: PartState[] = specs.map((sp, i) => ({
+    step_id: steps[i].id,
+    part_key: sp.key,
+    title: sp.title,
+    wave: sp.wave,
+    depends_on: sp.deps,
+    acceptance_criteria: sp.criteria,
+    verification_commands: sp.verify,
+    status: "pending",
+    assigned_agent: steps[i].assigned_agent,
+    worktree_path: null,
+    branch_name: null,
+    attempts: 0,
+    summary: null,
+    changed_files: [],
+    verification_results: [],
+    review_feedback: null,
+    error: null,
+    started_at: null,
+    finished_at: null,
+  }));
+  const parallel = settings?.parallel_parts_mode ?? true;
   const goal = request.replace(/[。！!？?]+$/, "").slice(0, 60);
   return {
     id,
@@ -556,13 +616,17 @@ function makePlan(projectId: string, sessionId: string, request: string): Plan {
     goal,
     status: "planning",
     request,
-    summary: `「${goal}」を ${steps.length} ステップで実装します。`,
-    approach: "小さく動く物を先に作り、テストで確かめながら機能を広げます。",
+    summary: `「${goal}」を ${steps.length} パーツで実装します。`,
+    approach: "小さく動くパーツに分割して並列に開発・単体検証し、すべて統合後にシナリオテストで確かめます。",
     details_json: JSON.stringify({
       verification_commands: ["npm test", "npm run build"],
       usage_commands: ["npm start"],
       command_purposes: { "npm test": "追加したユニットテストがすべて通ることを確かめる" },
       deliverable: goal,
+      execution_strategy: parallel ? "parallel_parts" : "sequential",
+      max_parallel_workers: settings?.max_parallel_workers ?? 3,
+      require_part_approval: settings?.require_part_approval ?? false,
+      parts,
     }),
     steps,
     created_at: iso(),
@@ -748,6 +812,22 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       step.status = "completed";
       step.result_summary = `${step.title} を完了`;
       log("info", `worker:${step.assigned_agent ?? "claude"}`, `作業エージェント ${step.assigned_agent ?? "claude"} 完了: exit Some(0)（${(delay / 1000).toFixed(1)}s）`, delay / 1000);
+      const stepChanged = [{ path: `src/step${step.position}.ts`, change: "added" }];
+      try {
+        const d = JSON.parse(plan.details_json ?? "{}") as PlanDetails;
+        const part = d.parts?.find((pt) => pt.step_id === step.id);
+        if (part) {
+          part.status = "merged";
+          part.attempts = step.attempts ?? 1;
+          part.summary = step.result_summary;
+          part.changed_files = stepChanged;
+          part.finished_at = iso();
+          plan.details_json = JSON.stringify(d);
+          emit({ type: "part_updated", plan_id: plan.id, part: clone(part) });
+        }
+      } catch {
+        /* ignore */
+      }
       data.workerRuns.push({
         id: uid("wr"),
         project_id: plan.project_id,
@@ -759,7 +839,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         output_summary: step.result_summary,
         started_at: iso(),
         finished_at: iso(),
-        changed_files: [{ path: `src/step${step.position}.ts`, change: "added" }],
+        changed_files: stepChanged,
         duration_ms: delay * 2,
         routing_reason: step.routing_reason,
         attempt: step.attempts,
@@ -964,7 +1044,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         intent = "dev_request";
         kind = "plan";
         if (pending) pending.status = "superseded";
-        plan = makePlan(projectId, session.id, content);
+        plan = makePlan(projectId, session.id, content, data.settings);
         data.plans.push(plan);
         body = `## プラン案: ${plan.goal}\n\n${plan.summary}\n\n内容を確認し、よければ **承認して自律開発を開始** を押してください。`;
       } else {
@@ -1049,6 +1129,77 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         plan_status: plan.status,
         original_request: plan.request ?? plan.goal,
       };
+    },
+    async updatePlanOptions(planId, executionStrategy = null, maxParallelWorkers = null, requirePartApproval = null) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      if (executionStrategy) d.execution_strategy = executionStrategy as ExecutionStrategy;
+      if (typeof maxParallelWorkers === "number") {
+        d.max_parallel_workers = Math.max(1, Math.min(16, maxParallelWorkers));
+      }
+      if (typeof requirePartApproval === "boolean") d.require_part_approval = requirePartApproval;
+      if (d.execution_strategy === "parallel_parts" && (!d.parts || d.parts.length === 0)) {
+        d.parts = plan.steps.map((s, i) => ({
+          step_id: s.id,
+          part_key: `part-${i + 1}`,
+          title: s.title,
+          wave: i === 0 ? 0 : 1,
+          depends_on: i === 0 ? [] : ["part-1"],
+          acceptance_criteria: [],
+          verification_commands: [],
+          status: "pending",
+          assigned_agent: s.assigned_agent,
+          worktree_path: null,
+          branch_name: null,
+          attempts: 0,
+          summary: null,
+          changed_files: [],
+          verification_results: [],
+          review_feedback: null,
+          error: null,
+          started_at: null,
+          finished_at: null,
+        }));
+      }
+      plan.details_json = JSON.stringify(d);
+      touchPlan(plan);
+      return clone(plan);
+    },
+    async approvePart(planId, partKey) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      const part = d.parts?.find((pt) => pt.part_key === partKey);
+      if (!part) throw new Error(`パーツが見つかりません: ${partKey}`);
+      part.status = "merged";
+      part.review_feedback = null;
+      part.finished_at = iso();
+      plan.details_json = JSON.stringify(d);
+      emit({ type: "part_updated", plan_id: plan.id, part: clone(part) });
+      touchPlan(plan);
+      return clone(plan);
+    },
+    async requestPartRevision(planId, partKey, feedback) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      const part = d.parts?.find((pt) => pt.part_key === partKey);
+      if (!part) throw new Error(`パーツが見つかりません: ${partKey}`);
+      part.status = "revising";
+      part.review_feedback = feedback;
+      plan.details_json = JSON.stringify(d);
+      emit({ type: "part_updated", plan_id: plan.id, part: clone(part) });
+      touchPlan(plan);
+      return clone(plan);
+    },
+    async getPartDiff(planId, partKey) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) return "";
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      const part = d.parts?.find((pt) => pt.part_key === partKey);
+      if (!part) return "";
+      return `+++ new file: src/${part.part_key}.ts\n+export function ${part.part_key.replace(/-/g, "_")}() {\n+  return true;\n+}\n`;
     },
     async searchMemory(query, projectHint = null, limit = 20) {
       const hits = search(query, limit);

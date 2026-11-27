@@ -129,6 +129,10 @@ pub fn run() {
             commands::get_plan_run_state,
             commands::get_worker_runs,
             commands::get_overseer_context,
+            commands::update_plan_options,
+            commands::approve_part,
+            commands::request_part_revision,
+            commands::get_part_diff,
             // memory & Q&A
             commands::search_memory,
             commands::record_decision,

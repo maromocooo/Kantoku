@@ -65,6 +65,7 @@ pub enum DaemonRequest {
     StartInvestigation { request: InvestigationRequest },
     PollEvents { after_id: u64 },
     ListActiveAgents,
+    NotifyPartDecision { plan_id: String, part_key: String },
     Shutdown,
 }
 
@@ -327,6 +328,10 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
             Ok(DaemonRequest::ListActiveAgents) => DaemonResponse::ActiveAgents {
                 agents: state.active_agents.list(),
             },
+            Ok(DaemonRequest::NotifyPartDecision { .. }) => {
+                state.part_signal.notify();
+                DaemonResponse::Ack
+            }
             Ok(DaemonRequest::Shutdown) => {
                 shutdown.store(true, Ordering::SeqCst);
                 if !state.running_plans().is_empty() {
@@ -465,6 +470,17 @@ impl DaemonClient {
     pub fn list_active_agents(&self) -> Result<Vec<ActiveAgent>, String> {
         match self.send(&DaemonRequest::ListActiveAgents)? {
             DaemonResponse::ActiveAgents { agents } => Ok(agents),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn notify_part_decision(&self, plan_id: &str, part_key: &str) -> Result<(), String> {
+        match self.send(&DaemonRequest::NotifyPartDecision {
+            plan_id: plan_id.to_string(),
+            part_key: part_key.to_string(),
+        })? {
+            DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }

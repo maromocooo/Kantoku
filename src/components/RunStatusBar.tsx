@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { CheckCircle2, Compass, Loader2, ShieldCheck, Terminal, Workflow, XCircle } from "lucide-react";
-import type { Plan, VerificationResult } from "../api";
+import { CheckCircle2, Compass, Eye, Layers, Loader2, ShieldCheck, Terminal, Workflow, XCircle } from "lucide-react";
+import { planDetails, type Plan, type VerificationResult } from "../api";
 import AgentBadge from "./AgentBadge";
 import { inline } from "./Markdown";
 import VerificationLogModal, { formatDuration, type LiveVerifyCommand } from "./VerificationLogModal";
@@ -26,6 +26,7 @@ interface Props {
   verification?: VerificationProgress | null;
   correction: string | null;
   daihonHeadline: string | null;
+  onOpenPartsBoard?: () => void;
 }
 
 /** Split `"[P0] タイトル (`id`) — 停止: Step 1..."` into headline + stop detail. */
@@ -40,10 +41,27 @@ function splitDaihonHeadline(headline: string): { summary: string; stopDetail: s
  * on which step, live per-command verification progress, and a structured card
  * when Daihon or the overseer course-corrected.
  */
-export default function RunStatusBar({ plan, activity, verification = null, correction, daihonHeadline }: Props) {
+export default function RunStatusBar({
+  plan,
+  activity,
+  verification = null,
+  correction,
+  daihonHeadline,
+  onOpenPartsBoard,
+}: Props) {
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
-  const total = plan.steps.length || 1;
-  const done = plan.steps.filter((s) => s.status === "completed").length;
+  const details = planDetails(plan);
+  const parts = details.execution_strategy === "parallel_parts" ? (details.parts ?? []) : [];
+  const isParallel = parts.length > 0;
+  const activeParts = parts.filter((p) =>
+    ["running", "verifying", "merging", "revising", "approved"].includes(p.status),
+  );
+  const mergedParts = parts.filter((p) => p.status === "merged");
+  const reviewParts = parts.filter((p) => p.status === "review_pending");
+  const maxWorkers = details.max_parallel_workers ?? 3;
+
+  const total = isParallel ? parts.length : plan.steps.length || 1;
+  const done = isParallel ? mergedParts.length : plan.steps.filter((s) => s.status === "completed").length;
   const verifying = plan.status === "verifying";
   const activeVerify = verifying && verification && verification.planId === plan.id ? verification : null;
   const pct =
@@ -64,7 +82,9 @@ export default function RunStatusBar({ plan, activity, verification = null, corr
             <span>
               {activeVerify && activeVerify.total > 0
                 ? `成果物を検証しています（${activeVerify.results.length}/${activeVerify.total}）`
-                : "成果物を検証しています…"}
+                : isParallel
+                  ? "全パーツ統合完了 — 結合検証＆シナリオテストを実行中…"
+                  : "成果物を検証しています…"}
             </span>
             {hasVerifyDetails && (
               <button
@@ -76,6 +96,28 @@ export default function RunStatusBar({ plan, activity, verification = null, corr
                 検証ログを見る
                 {passedCount > 0 && <span className="ok-num">✓{passedCount}</span>}
                 {failedCount > 0 && <span className="ng-num">×{failedCount}</span>}
+              </button>
+            )}
+          </>
+        ) : isParallel ? (
+          <>
+            {reviewParts.length > 0 && activeParts.length === 0 ? (
+              <Eye size={14} className="review-icon" aria-hidden="true" />
+            ) : (
+              <Loader2 size={14} className="spin" aria-hidden="true" />
+            )}
+            <span className="run-step">
+              パーツ並列開発（稼働 {activeParts.length}/{maxWorkers}
+              {reviewParts.length > 0 ? ` ・ 確認待ち ${reviewParts.length} 件` : ""}）
+            </span>
+            {onOpenPartsBoard && (
+              <button
+                type="button"
+                className={`run-parts-open-btn${reviewParts.length > 0 ? " review-urgent" : ""}`}
+                onClick={onOpenPartsBoard}
+              >
+                <Layers size={11} aria-hidden="true" />
+                {reviewParts.length > 0 ? `確認待ち ${reviewParts.length} 件を確認` : "パーツボードを開く"}
               </button>
             )}
           </>
@@ -101,6 +143,34 @@ export default function RunStatusBar({ plan, activity, verification = null, corr
       <div className="progress" aria-hidden="true">
         <div className="progress-fill" style={{ width: `${pct}%` }} />
       </div>
+
+      {isParallel && !verifying && (
+        <ul className="run-parts-strip" aria-label="パーツ別進捗" data-testid="run-parts-strip">
+          {parts.map((pt) => (
+            <li key={pt.part_key}>
+              <button
+                type="button"
+                className={`run-part-chip st-${pt.status}`}
+                onClick={onOpenPartsBoard}
+                title={`${pt.title}（${pt.part_key} / ${pt.status}）`}
+              >
+                {pt.status === "merged" ? (
+                  <CheckCircle2 size={11} aria-hidden="true" />
+                ) : pt.status === "review_pending" ? (
+                  <Eye size={11} aria-hidden="true" />
+                ) : pt.status === "failed" ? (
+                  <XCircle size={11} aria-hidden="true" />
+                ) : ["running", "verifying", "merging", "revising"].includes(pt.status) ? (
+                  <Loader2 size={11} className="spin" aria-hidden="true" />
+                ) : (
+                  <span className="part-dot" aria-hidden="true" />
+                )}
+                <span className="truncate">{pt.title}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
 
       {hasVerifyDetails && activeVerify && (
         <div className="run-verify-live" data-testid="run-verify-live">

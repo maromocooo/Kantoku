@@ -16,13 +16,13 @@ describe("App shell", () => {
     expect(screen.getByRole("note")).toHaveTextContent("ブラウザプレビュー中");
   });
 
-  it("switches between the five views from the sidebar", async () => {
+  it("switches between the six views from the sidebar", async () => {
     const { api } = fakeApi();
     const user = userEvent.setup();
     render(<App api={api} />);
     const nav = screen.getByRole("navigation", { name: "ビュー切替" });
     const labels = within(nav).getAllByRole("button").map((b) => b.textContent);
-    expect(labels).toEqual(["俯瞰チャット", "コンテキストグラフ", "記憶＆用語", "Daihon＆作業状況", "設定"]);
+    expect(labels).toEqual(["俯瞰チャット", "パーツボード", "コンテキストグラフ", "記憶＆用語", "Daihon＆作業状況", "設定"]);
     for (const label of labels.slice(1)) {
       await user.click(within(nav).getByRole("button", { name: label! }));
       expect(screen.getByRole("heading", { level: 2, name: label! })).toBeInTheDocument();

@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
-import { Check, Info, Loader2, Play, RotateCcw, Server, ShieldCheck, Workflow, X } from "lucide-react";
-import { planDetails, type Plan, type PlanStep } from "../api";
+import { Check, Eye, GitBranch, Info, Layers, Loader2, Play, RotateCcw, Server, ShieldCheck, Workflow, X } from "lucide-react";
+import { planDetails, type ExecutionStrategy, type PartState, type Plan, type PlanStep } from "../api";
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
 import Markdown, { inline } from "./Markdown";
@@ -137,11 +137,43 @@ interface Props {
   runnerMode?: string;
   /** Approval will register the plan in Daihon (setting on + project root set). */
   daihonAutoSync?: boolean;
+  /** Update execution strategy / max parallel workers / human checkpoint before approval. */
+  onUpdateOptions?: (
+    executionStrategy: ExecutionStrategy,
+    maxParallelWorkers: number,
+    requirePartApproval: boolean,
+  ) => void;
+  updatingOptions?: boolean;
+  /** Jump to the full Parts Board view. */
+  onOpenPartsBoard?: () => void;
+}
+
+const PART_MINI_LABEL: Record<string, string> = {
+  pending: "待機",
+  running: "開発中",
+  verifying: "単体検証",
+  review_pending: "確認待ち",
+  approved: "承認済み",
+  revising: "修正中",
+  merging: "統合中",
+  merged: "統合済み",
+  failed: "失敗",
+};
+
+function groupPartsByWave(parts: PartState[]): [number, PartState[]][] {
+  const map = new Map<number, PartState[]>();
+  for (const p of parts) {
+    const arr = map.get(p.wave) ?? [];
+    arr.push(p);
+    map.set(p.wave, arr);
+  }
+  return [...map.entries()].sort((a, b) => a[0] - b[0]);
 }
 
 /**
- * Plan approval card: approach, the ordered step pipeline with the agent in
- * charge of each step, and the commands that run after completion.
+ * Plan approval card: approach, the ordered step pipeline (or wave-grouped
+ * parallel parts view) with the agent in charge of each step, and the commands
+ * that run after completion.
  */
 export default function PlanCard({
   plan,
@@ -152,6 +184,9 @@ export default function PlanCard({
   resuming = false,
   runnerMode,
   daihonAutoSync = false,
+  onUpdateOptions,
+  updatingOptions = false,
+  onOpenPartsBoard,
 }: Props) {
   const details = planDetails(plan);
   const linked = details.daihon_scenario_id ?? null;
@@ -162,11 +197,18 @@ export default function PlanCard({
   const waiting = plan.status === "planning";
   const counts = agentCounts(plan.steps);
   const completedCount = plan.steps.filter((s) => s.status === "completed").length;
+  const strategy: ExecutionStrategy = details.execution_strategy ?? "sequential";
+  const parts = details.parts ?? [];
+  const isParallel = strategy === "parallel_parts" && parts.length > 0;
+  const maxParallel = details.max_parallel_workers ?? 3;
+  const requireApproval = details.require_part_approval ?? false;
+  const waves = isParallel ? groupPartsByWave(parts) : [];
+  const reviewPendingCount = parts.filter((p) => p.status === "review_pending").length;
   return (
     <section className={`plan-card status-${plan.status}`} aria-label="プラン承認カード" data-plan-status={plan.status}>
       <header className="plan-card-head">
         <div>
-          <p className="eyebrow">実装プラン</p>
+          <p className="eyebrow">{isParallel ? "実装プラン（パーツ並列モード）" : "実装プラン"}</p>
           <h3>{inline(plan.goal)}</h3>
         </div>
         <div className="plan-head-pills">
@@ -191,36 +233,155 @@ export default function PlanCard({
           <Markdown text={formatApproachMarkdown(plan.approach)} className="approach-md" />
         </div>
       )}
+
+      {waiting && onUpdateOptions && (
+        <div className="plan-parallel-controls" data-testid="plan-parallel-controls">
+          <div className="plan-control-group">
+            <span className="plan-control-label">実行方式</span>
+            <div className="segmented sm" role="group" aria-label="実行方式の切替">
+              <button
+                type="button"
+                className={strategy === "parallel_parts" ? "seg-btn active" : "seg-btn"}
+                disabled={updatingOptions}
+                onClick={() => onUpdateOptions("parallel_parts", maxParallel, requireApproval)}
+              >
+                <Layers size={12} aria-hidden="true" />
+                パーツ並列
+              </button>
+              <button
+                type="button"
+                className={strategy === "sequential" ? "seg-btn active" : "seg-btn"}
+                disabled={updatingOptions}
+                onClick={() => onUpdateOptions("sequential", maxParallel, requireApproval)}
+              >
+                順次実行
+              </button>
+            </div>
+          </div>
+          {strategy === "parallel_parts" && (
+            <>
+              <label className="plan-control-group">
+                <span className="plan-control-label">最大並列数</span>
+                <select
+                  aria-label="最大並列数"
+                  value={maxParallel}
+                  disabled={updatingOptions}
+                  onChange={(e) => onUpdateOptions("parallel_parts", Number(e.target.value) || 3, requireApproval)}
+                >
+                  {[1, 2, 3, 4, 5, 6, 8, 12].map((n) => (
+                    <option key={n} value={n}>
+                      {n} 並列
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="plan-control-check">
+                <input
+                  type="checkbox"
+                  checked={requireApproval}
+                  disabled={updatingOptions}
+                  onChange={(e) => onUpdateOptions("parallel_parts", maxParallel, e.target.checked)}
+                />
+                <Eye size={12} aria-hidden="true" />
+                <span>パーツごとにユーザー確認を挟む</span>
+              </label>
+            </>
+          )}
+        </div>
+      )}
+
       <div className="plan-steps-section">
         <div className="plan-steps-head">
           <div className="plan-steps-title">
-            <h4>実行ステップと役割分担</h4>
-            <span className="hint">上から順にすべて自動実行します</span>
+            <h4>{isParallel ? `分解パーツと依存ウェーブ（全 ${parts.length} パーツ）` : "実行ステップと役割分担"}</h4>
+            <span className="hint">
+              {isParallel
+                ? `git worktree で隔離し最大 ${maxParallel} 並列で開発＆単体検証 → 統合後にシナリオテスト${requireApproval ? "（パーツ確認 ON）" : ""}`
+                : "上から順にすべて自動実行します"}
+            </span>
           </div>
-          <ul className="agent-summary" aria-label="エージェント別の担当件数">
-            {counts.map(([agent, n]) => (
-              <li key={agent} className={`agent-count agent-${AGENT_ORDER.includes(agent) ? agent : "none"}`}>
-                <span className="agent-dot" aria-hidden="true" />
-                {agent} {n}
+          <div className="plan-steps-head-right">
+            {isParallel && onOpenPartsBoard && (
+              <button
+                type="button"
+                className={`btn ghost sm${reviewPendingCount > 0 ? " review-cta" : ""}`}
+                onClick={onOpenPartsBoard}
+              >
+                <Layers size={12} aria-hidden="true" />
+                {reviewPendingCount > 0 ? `確認待ち ${reviewPendingCount} 件を見る` : "パーツボードで見る"}
+              </button>
+            )}
+            <ul className="agent-summary" aria-label="エージェント別の担当件数">
+              {counts.map(([agent, n]) => (
+                <li key={agent} className={`agent-count agent-${AGENT_ORDER.includes(agent) ? agent : "none"}`}>
+                  <span className="agent-dot" aria-hidden="true" />
+                  {agent} {n}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+
+        {isParallel ? (
+          <div className="plan-parts-waves" data-testid="plan-parts-preview">
+            {waves.map(([waveIdx, list]) => (
+              <div key={waveIdx} className="plan-wave-group">
+                <div className="plan-wave-label">
+                  <span className="wave-pill sm">Wave {waveIdx + 1}</span>
+                  <span className="muted small">
+                    {list.length > 1 ? `${list.length} パーツを並列開発可能` : "1 パーツ"}
+                  </span>
+                </div>
+                <div className="plan-parts-grid">
+                  {list.map((part) => (
+                    <div
+                      key={part.part_key}
+                      className={`plan-part-tile status-${part.status}`}
+                      data-testid="plan-part-tile"
+                    >
+                      <div className="plan-part-tile-head">
+                        <code className="part-key-chip sm">{part.part_key}</code>
+                        <span className={`part-mini-status st-${part.status}`}>
+                          {PART_MINI_LABEL[part.status] ?? part.status}
+                        </span>
+                      </div>
+                      <div className="plan-part-tile-title">{inline(part.title)}</div>
+                      <div className="plan-part-tile-meta">
+                        <AgentBadge agent={part.assigned_agent} />
+                        {part.depends_on.length > 0 && (
+                          <span className="muted small" title={`前提パーツ: ${part.depends_on.join(", ")}`}>
+                            <GitBranch size={10} aria-hidden="true" /> 依存 {part.depends_on.length}
+                          </span>
+                        )}
+                        {part.verification_commands.length > 0 && (
+                          <span className="muted small" title={part.verification_commands.join(" / ")}>
+                            <ShieldCheck size={10} aria-hidden="true" /> 単体検証 {part.verification_commands.length}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <ol className="plan-steps pipeline" aria-label="ステップ一覧">
+            {plan.steps.map((s) => (
+              <li key={s.id} className={`plan-step step-${s.status}`} data-step-status={s.status}>
+                <StepMarker step={s} />
+                <div className="plan-step-body">
+                  <div className="plan-step-title">
+                    <span className="plan-step-name">{inline(s.title)}</span>
+                    <AgentBadge agent={s.assigned_agent} role="担当" />
+                  </div>
+                  {s.routing_reason && <p className="routing-reason">選定理由: {inline(s.routing_reason)}</p>}
+                  {s.result_summary && s.status === "completed" && <p className="step-result">{inline(s.result_summary)}</p>}
+                </div>
               </li>
             ))}
-          </ul>
-        </div>
-        <ol className="plan-steps pipeline" aria-label="ステップ一覧">
-          {plan.steps.map((s) => (
-            <li key={s.id} className={`plan-step step-${s.status}`} data-step-status={s.status}>
-              <StepMarker step={s} />
-              <div className="plan-step-body">
-                <div className="plan-step-title">
-                  <span className="plan-step-name">{inline(s.title)}</span>
-                  <AgentBadge agent={s.assigned_agent} role="担当" />
-                </div>
-                {s.routing_reason && <p className="routing-reason">選定理由: {inline(s.routing_reason)}</p>}
-                {s.result_summary && s.status === "completed" && <p className="step-result">{inline(s.result_summary)}</p>}
-              </div>
-            </li>
-          ))}
-        </ol>
+          </ol>
+        )}
       </div>
       {commands.length > 0 && (
         <div className="plan-commands">

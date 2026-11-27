@@ -125,21 +125,27 @@ describe("chat — IME-safe input", () => {
 });
 
 describe("chat — plan approval and autonomous run", () => {
-  it("shows the plan card with steps, worker badges, reasons and verification commands", async () => {
+  it("shows the plan card with parallel parts by default and toggles to sequential steps", async () => {
     const { user } = setup();
     await send(user, "挨拶 CLI が欲しい");
     const card = await screen.findByRole("region", { name: "プラン承認カード" });
     expect(card).toHaveAttribute("data-plan-status", "planning");
     expect(within(card).getByText("承認待ち")).toBeInTheDocument();
     expect(within(card).getByText("挨拶 CLI が欲しい")).toBeInTheDocument();
-    const steps = within(within(card).getByRole("list", { name: "ステップ一覧" })).getAllByRole("listitem");
-    expect(steps).toHaveLength(4);
-    const agents = card.querySelectorAll("[data-agent]");
-    expect([...agents].map((a) => a.getAttribute("data-agent"))).toEqual(["claude", "claude", "codex", "agy"]);
-    expect(within(card).getByText("選定理由: テストと厳密な修正は codex が得意")).toBeInTheDocument();
+    // Default mode is parallel_parts with wave preview + inline controls.
+    expect(within(card).getByTestId("plan-parallel-controls")).toBeInTheDocument();
+    expect(within(card).getAllByTestId("plan-part-tile")).toHaveLength(4);
     expect(within(card).getByText("npm test")).toBeInTheDocument();
     expect(within(card).getByText("npm run build")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "承認して自律開発を開始" })).toBeEnabled();
+
+    // Switching to 順次実行 shows the classic ordered step pipeline.
+    await user.click(within(card).getByRole("button", { name: "順次実行" }));
+    const steps = within(within(card).getByRole("list", { name: "ステップ一覧" })).getAllByRole("listitem");
+    expect(steps).toHaveLength(4);
+    const agents = card.querySelectorAll("[data-agent]");
+    expect([...agents].map((a) => a.getAttribute("data-agent"))).toEqual(["claude", "claude", "agy", "codex"]);
+    expect(within(card).getByText("選定理由: テストと厳密な修正は codex が得意")).toBeInTheDocument();
   });
 
   it("approving calls approve_plan then run_plan_autonomous and the run completes with a report", async () => {
@@ -165,6 +171,7 @@ describe("chat — plan approval and autonomous run", () => {
 
   it("shows which worker runs which step and a quiet course-correction badge", async () => {
     const { api, emit, user } = setup();
+    api.data.settings.parallel_parts_mode = false;
     await send(user, "挨拶 CLI が欲しい");
     const plan = api.data.plans[0];
     // Drive the run with explicit events (the backend's sink).
@@ -174,16 +181,16 @@ describe("chat — plan approval and autonomous run", () => {
     await emit({
       type: "step_started",
       plan_id: plan.id,
-      step_id: plan.steps[2].id,
-      position: 3,
-      title: plan.steps[2].title,
+      step_id: plan.steps[3].id,
+      position: 4,
+      title: plan.steps[3].title,
       worker: "codex",
       routing_reason: "テストは codex",
       attempt: 2,
     });
     const status = screen.getByRole("status", { name: "自律実行の状況" });
     expect(within(status).getByText("codex")).toBeInTheDocument();
-    expect(status).toHaveTextContent("Step 3/4「テストを追加して検証する」");
+    expect(status).toHaveTextContent("Step 4/4「テストを追加して検証する」");
     expect(status).toHaveTextContent("再試行 2");
     await emit({
       type: "course_correction_issued",

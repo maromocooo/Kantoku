@@ -4,9 +4,11 @@ import {
   brainLabel,
   errorText,
   isTauri,
+  planDetails,
   tauriApi,
   type ActiveAgent,
   type KantokuApi,
+  type PartState,
   type Project,
   type Session,
   type SettingsView,
@@ -16,6 +18,7 @@ import ActiveAgentsPopover from "./components/ActiveAgentsPopover";
 import Sidebar, { NAV_ITEMS, type ViewId } from "./components/Sidebar";
 import ProjectForm from "./components/ProjectForm";
 import ChatView from "./views/ChatView";
+import PartsBoardView from "./views/PartsBoardView";
 import GraphView from "./views/GraphView";
 import MemoryView from "./views/MemoryView";
 import DaihonView from "./views/DaihonView";
@@ -43,9 +46,23 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [activeAgents, setActiveAgents] = useState<ActiveAgent[]>([]);
+  const [partsBadge, setPartsBadge] = useState<{ running: number; reviewPending: number }>({
+    running: 0,
+    reviewPending: 0,
+  });
   const [logFocus, setLogFocus] = useState<{ agentId: string; role: ActiveAgent["role"]; seq: number } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const countBadge = useCallback((parts: PartState[]) => {
+    let running = 0;
+    let reviewPending = 0;
+    for (const p of parts) {
+      if (p.status === "review_pending") reviewPending += 1;
+      else if (["running", "verifying", "merging", "revising", "approved"].includes(p.status)) running += 1;
+    }
+    return { running, reviewPending };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,6 +79,17 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
       .onOrchestratorEvent((event) => {
         if (event.type === "active_agents_changed") {
           setActiveAgents(event.agents);
+        } else if (event.type === "plan_updated" && (!projectId || event.plan.project_id === projectId)) {
+          setPartsBadge(countBadge(planDetails(event.plan).parts ?? []));
+        } else if (event.type === "part_updated" && projectId) {
+          api
+            .getActivePlan(projectId)
+            .then((p) => {
+              if (!cancelled) setPartsBadge(countBadge(planDetails(p).parts ?? []));
+            })
+            .catch(() => {
+              /* ignore */
+            });
         }
       })
       .then((u) => {
@@ -75,7 +103,26 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
       cancelled = true;
       unlisten?.();
     };
-  }, [api]);
+  }, [api, projectId, countBadge]);
+
+  useEffect(() => {
+    if (!projectId) {
+      setPartsBadge({ running: 0, reviewPending: 0 });
+      return;
+    }
+    let cancelled = false;
+    api
+      .getActivePlan(projectId)
+      .then((p) => {
+        if (!cancelled) setPartsBadge(countBadge(planDetails(p).parts ?? []));
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, projectId, countBadge]);
 
   useEffect(() => {
     const onHash = () => setView(initialView());
@@ -192,6 +239,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
           setView("chat");
         }}
         onNewSession={newSession}
+        partsBadge={partsBadge}
       />
       <main className={`main view-${view}`} aria-labelledby="view-title">
         <header className="main-head" data-tauri-drag-region>
@@ -235,6 +283,15 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
             <Onboarding onCreate={createProject} />
           ) : view === "daihon" ? (
             project && <DaihonView api={api} project={project} activeAgents={activeAgents} />
+          ) : view === "parts" ? (
+            project && (
+              <PartsBoardView
+                api={api}
+                project={project}
+                activeAgents={activeAgents}
+                onOpenChat={() => setView("chat")}
+              />
+            )
           ) : (
             project && (
               <ChatView
@@ -247,6 +304,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 daihonAutoSync={settings?.settings.daihon_auto_sync ?? true}
                 activeAgents={activeAgents}
                 logFocus={logFocus}
+                onOpenPartsBoard={() => setView("parts")}
               />
             )
           )}

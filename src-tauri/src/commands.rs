@@ -19,8 +19,8 @@ use crate::memory::{
 };
 use crate::models::{self, ModelCatalog};
 use crate::orchestrator::{
-    ChatResponse, Intent, InvestigationRequest, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent,
-    OverseerContext, ProgressSink, RunOutcome,
+    ChatResponse, ExecutionStrategy, Intent, InvestigationRequest, NullSink, Orchestrator, OrchestratorConfig,
+    OrchestratorEvent, OverseerContext, PartDecisionSignal, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
 use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
@@ -44,6 +44,8 @@ pub struct AppState {
     pub daemon_active_agents: Arc<Mutex<Vec<ActiveAgent>>>,
     /// Project roots currently running an automatic background `daihon watch`.
     watching_roots: Arc<Mutex<HashSet<String>>>,
+    /// Shared wakeup signal for parallel-parts human checkpoints.
+    pub part_signal: Arc<PartDecisionSignal>,
     brain_override: Option<Arc<dyn OverseerBrain>>,
     workers_override: Option<WorkerSet>,
 }
@@ -90,6 +92,7 @@ impl AppState {
             active_agents: Arc::new(ActiveAgentRegistry::new(runner_mode)),
             daemon_active_agents: Arc::new(Mutex::new(Vec::new())),
             watching_roots: Arc::new(Mutex::new(HashSet::new())),
+            part_signal: Arc::new(PartDecisionSignal::new()),
             brain_override: None,
             workers_override: None,
         }
@@ -187,7 +190,8 @@ impl AppState {
         .with_sink(sink)
         .with_runtime_logger(logger)
         .with_active_agents(self.active_agents.clone())
-        .with_extra_active_agents(extra_agents))
+        .with_extra_active_agents(extra_agents)
+        .with_part_signal(self.part_signal.clone()))
     }
 
     // -- projects -------------------------------------------------------
@@ -296,6 +300,56 @@ impl AppState {
             self.spawn_run(plan_id, sink)?;
         }
         Ok(plan)
+    }
+
+    pub fn update_plan_options(
+        &self,
+        plan_id: &str,
+        execution_strategy: Option<ExecutionStrategy>,
+        max_parallel_workers: Option<usize>,
+        require_part_approval: Option<bool>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        self.orchestrator(sink)?
+            .update_plan_options(plan_id, execution_strategy, max_parallel_workers, require_part_approval)
+            .map_err(err)
+    }
+
+    pub fn approve_part(
+        &self,
+        plan_id: &str,
+        part_key: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        let plan = self.orchestrator(sink)?.approve_part(plan_id, part_key).map_err(err)?;
+        // Also nudge a running background daemon so it wakes immediately.
+        if daemon::socket_path(&self.state_dir).exists() {
+            let _ = DaemonClient::new(&self.state_dir).notify_part_decision(plan_id, part_key);
+        }
+        Ok(plan)
+    }
+
+    pub fn request_part_revision(
+        &self,
+        plan_id: &str,
+        part_key: &str,
+        feedback: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        let plan = self
+            .orchestrator(sink)?
+            .request_part_revision(plan_id, part_key, feedback)
+            .map_err(err)?;
+        if daemon::socket_path(&self.state_dir).exists() {
+            let _ = DaemonClient::new(&self.state_dir).notify_part_decision(plan_id, part_key);
+        }
+        Ok(plan)
+    }
+
+    pub fn get_part_diff(&self, plan_id: &str, part_key: &str) -> Result<String, String> {
+        self.orchestrator(Arc::new(NullSink))?
+            .get_part_diff(plan_id, part_key)
+            .map_err(err)
     }
 
     /// Run synchronously (used by tests and the headless CLI).
@@ -820,6 +874,52 @@ pub fn get_worker_runs(
 #[tauri::command]
 pub fn get_overseer_context(state: State<'_, AppState>, plan_id: String) -> Result<OverseerContext, String> {
     state.get_overseer_context(&plan_id)
+}
+
+#[tauri::command]
+pub fn update_plan_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan_id: String,
+    execution_strategy: Option<ExecutionStrategy>,
+    max_parallel_workers: Option<usize>,
+    require_part_approval: Option<bool>,
+) -> Result<Plan, String> {
+    state.update_plan_options(
+        &plan_id,
+        execution_strategy,
+        max_parallel_workers,
+        require_part_approval,
+        sink(&app),
+    )
+}
+
+#[tauri::command]
+pub fn approve_part(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan_id: String,
+    part_key: String,
+) -> Result<Plan, String> {
+    state.approve_part(&plan_id, &part_key, sink(&app))
+}
+
+#[tauri::command]
+pub fn request_part_revision(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan_id: String,
+    part_key: String,
+    feedback: String,
+) -> Result<Plan, String> {
+    state.request_part_revision(&plan_id, &part_key, &feedback, sink(&app))
+}
+
+#[tauri::command]
+pub async fn get_part_diff(app: AppHandle, plan_id: String, part_key: String) -> Result<String, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().get_part_diff(&plan_id, &part_key)).await
 }
 
 // ---------------------------------------------------------------------------

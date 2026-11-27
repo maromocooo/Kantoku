@@ -16,11 +16,14 @@
 pub mod context;
 pub mod drift;
 pub mod intent;
+pub mod parallel;
+pub mod parts;
 pub mod verify;
 
 pub use context::{build_worker_prompt, render_plan_message, FinalReport, OverseerContext, PlanDetails};
 pub use drift::{brief_from_snapshot, detect_drift_or_deviation, CourseCorrection, DriftInput};
 pub use intent::{classify_intent, requested_worker_hint, Intent};
+pub use parts::{ExecutionStrategy, PartDecisionSignal, PartState, PartStatus};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -118,6 +121,13 @@ pub struct OrchestratorConfig {
     pub verify_timeout: Duration,
     pub usage_timeout: Duration,
     pub enabled_workers: Vec<WorkerKind>,
+    /// Experimental: decompose scenarios into parts and execute independent
+    /// parts concurrently inside isolated git worktrees.
+    pub parallel_parts_mode: bool,
+    /// Maximum worker agents running concurrently in parallel-parts mode.
+    pub max_parallel_workers: usize,
+    /// Pause each part in `review_pending` after unit tests pass for user review.
+    pub require_part_approval: bool,
 }
 
 impl OrchestratorConfig {
@@ -135,6 +145,9 @@ impl OrchestratorConfig {
             verify_timeout: Duration::from_secs(600),
             usage_timeout: Duration::from_secs(60),
             enabled_workers: WorkerKind::ALL.to_vec(),
+            parallel_parts_mode: false,
+            max_parallel_workers: 3,
+            require_part_approval: false,
         }
     }
 
@@ -147,6 +160,9 @@ impl OrchestratorConfig {
             worker_timeout: Duration::from_secs(s.workers.timeout_secs.max(1)),
             verify_timeout: Duration::from_secs(s.verify_timeout_secs.max(1)),
             enabled_workers: s.workers.enabled.clone(),
+            parallel_parts_mode: s.parallel_parts_mode,
+            max_parallel_workers: s.max_parallel_workers.clamp(1, 16),
+            require_part_approval: s.require_part_approval,
             ..Self::new(state_dir)
         }
     }
@@ -214,6 +230,8 @@ pub enum OrchestratorEvent {
     RuntimeLog { entry: RuntimeLogEntry },
     /// Ground-truth list of currently active agents across app & daemon.
     ActiveAgentsChanged { agents: Vec<ActiveAgent> },
+    /// Live state transition of one decomposed part in parallel-parts mode.
+    PartUpdated { plan_id: String, part: PartState },
 }
 
 pub trait ProgressSink: Send + Sync {
@@ -333,6 +351,7 @@ pub struct Orchestrator {
     logger: RuntimeLogger,
     active_agents: Arc<ActiveAgentRegistry>,
     extra_active_agents: Vec<ActiveAgent>,
+    part_signal: Arc<PartDecisionSignal>,
 }
 
 const RECALL_LIMIT: usize = 6;
@@ -354,7 +373,15 @@ impl Orchestrator {
             logger: RuntimeLogger::disabled(),
             active_agents: Arc::new(ActiveAgentRegistry::new("in_app")),
             extra_active_agents: Vec::new(),
+            part_signal: Arc::new(PartDecisionSignal::new()),
         }
+    }
+
+    /// Share a wakeup signal with `AppState` / daemon so approving or revising
+    /// a `review_pending` part wakes the coordinator immediately.
+    pub fn with_part_signal(mut self, signal: Arc<PartDecisionSignal>) -> Self {
+        self.part_signal = signal;
+        self
     }
 
     pub fn with_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
@@ -1113,6 +1140,7 @@ impl Orchestrator {
             conversation,
             memories: memories.clone(),
             daihon: daihon.clone(),
+            parallel_parts_mode: self.config.parallel_parts_mode,
         };
         let draft = self.brain.plan(&req)?;
 
@@ -1146,7 +1174,17 @@ impl Orchestrator {
                 }
             })
             .collect();
-        let details = PlanDetails {
+        let has_decomposed_parts = self.config.parallel_parts_mode
+            && draft
+                .steps
+                .iter()
+                .any(|s| s.part_key.as_deref().is_some_and(|k| !k.trim().is_empty()));
+        let execution_strategy = if has_decomposed_parts {
+            ExecutionStrategy::ParallelParts
+        } else {
+            ExecutionStrategy::Sequential
+        };
+        let mut details = PlanDetails {
             verification_commands: draft.verification_commands.clone(),
             usage_commands: draft.usage_commands.clone(),
             command_purposes: draft.command_purposes.clone(),
@@ -1158,8 +1196,12 @@ impl Orchestrator {
             final_report: None,
             target_scenario_id,
             daihon_scenario_id: None,
+            execution_strategy,
+            max_parallel_workers: self.config.max_parallel_workers.clamp(1, 16),
+            require_part_approval: self.config.require_part_approval,
+            parts: Vec::new(),
         };
-        let plan = self.db(|s| {
+        let mut plan = self.db(|s| {
             for old in s.list_plans(project_id)? {
                 if old.status == PlanStatus::Planning.as_str() {
                     s.set_plan_status(&old.id, PlanStatus::Superseded.as_str())?;
@@ -1177,6 +1219,13 @@ impl Orchestrator {
                 steps,
             })
         })?;
+        if has_decomposed_parts {
+            details.parts = parts::build_parts_from_drafts(&plan.steps, &draft.steps);
+            plan = self.db(|s| {
+                s.set_plan_details(&plan.id, &details.to_json())?;
+                s.get_plan(&plan.id)
+            })?;
+        }
         self.log_event(
             project_id,
             Some(&plan.id),
@@ -1378,11 +1427,24 @@ impl Orchestrator {
         }
         let mut corrections = Vec::new();
         let total = plan.steps.len();
-        for step in plan.steps.iter().filter(|s| s.status != "completed") {
-            if let StepExit::Failed(reason) =
-                self.execute_step(&plan, &step.id, total, &root, &mut prev_snap, &session_id, focus.as_deref(), &mut corrections)?
-            {
+        if details.execution_strategy == ExecutionStrategy::ParallelParts && !details.parts.is_empty() {
+            if let Err(reason) = self.execute_parallel_parts(&plan, &root, &session_id, resuming)? {
                 return self.fail_plan(&plan, &session_id, &reason, corrections);
+            }
+        } else {
+            for step in plan.steps.iter().filter(|s| s.status != "completed") {
+                if let StepExit::Failed(reason) = self.execute_step(
+                    &plan,
+                    &step.id,
+                    total,
+                    &root,
+                    &mut prev_snap,
+                    &session_id,
+                    focus.as_deref(),
+                    &mut corrections,
+                )? {
+                    return self.fail_plan(&plan, &session_id, &reason, corrections);
+                }
             }
         }
 

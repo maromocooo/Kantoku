@@ -11,6 +11,7 @@
 mod router;
 mod runner;
 pub mod workspace;
+pub mod worktree;
 
 pub use router::{PreviousAttempt, RoutingDecision, RoutingInput, WorkerRouter};
 pub use runner::{

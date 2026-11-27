@@ -7,6 +7,7 @@ import {
   Download,
   KeyRound,
   Laptop,
+  Layers,
   Loader2,
   Play,
   RefreshCw,
@@ -310,6 +311,9 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         daihon_auto_sync: draft.daihon_auto_sync,
         max_course_corrections: draft.max_course_corrections,
         verify_timeout_secs: draft.verify_timeout_secs,
+        parallel_parts_mode: draft.parallel_parts_mode ?? true,
+        max_parallel_workers: Math.max(1, Math.min(16, Number(draft.max_parallel_workers) || 3)),
+        require_part_approval: draft.require_part_approval ?? false,
       };
       const next = await api.updateSettings(patch);
       adopt(next);
@@ -819,6 +823,54 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             </p>
           </div>
         )}
+      </section>
+
+      <section className="settings-card" data-testid="parallel-parts-settings">
+        <header>
+          <Layers size={16} aria-hidden="true" />
+          <div>
+            <h3>パーツ並列開発（実験機能）</h3>
+            <p className="muted">
+              シナリオを細かくパーツに自動分割し、git worktree
+              で隔離しながら並列に実装＆単体テスト→全パーツ完了後にシナリオテストを実行します。
+            </p>
+          </div>
+        </header>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={draft.parallel_parts_mode ?? true}
+            onChange={(e) => setTop({ parallel_parts_mode: e.target.checked })}
+          />
+          新規プランでパーツ並列開発を既定で有効にする
+        </label>
+        <div className="form-grid">
+          <label>
+            <span>エージェントの最大並列数（1〜16）</span>
+            <input
+              type="number"
+              min={1}
+              max={16}
+              aria-label="エージェントの最大並列数"
+              value={draft.max_parallel_workers ?? 3}
+              onChange={(e) => setTop({ max_parallel_workers: Math.max(1, Math.min(16, Number(e.target.value) || 1)) })}
+            />
+          </label>
+        </div>
+        <p className="muted check-hint">
+          同時に動かすエージェント数の上限です。分割されるパーツ数自体に上限はありません（承認前のプランカードでも個別に変更できます）。
+        </p>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={draft.require_part_approval ?? false}
+            onChange={(e) => setTop({ require_part_approval: e.target.checked })}
+          />
+          パーツごとにユーザー確認（OK／修正指示）を挟む（既定）
+        </label>
+        <p className="muted check-hint">
+          オンにすると、各パーツの単体テスト通過後に「パーツボード」で確認待ちになります。確認中も独立した他パーツは止まらず並列開発が続きます。
+        </p>
       </section>
 
       <section className="settings-card">

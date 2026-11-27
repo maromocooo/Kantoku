@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 34 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 38 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -38,6 +38,10 @@ describe("Tauri IPC contract", () => {
     await tauriApi.getPlanRunState("plan");
     await tauriApi.getWorkerRuns("pid");
     await tauriApi.getOverseerContext("plan");
+    await tauriApi.updatePlanOptions("plan", "parallel_parts", 4, true);
+    await tauriApi.approvePart("plan", "core-impl");
+    await tauriApi.requestPartRevision("plan", "core-impl", "エラー処理を追加して");
+    await tauriApi.getPartDiff("plan", "core-impl");
     await tauriApi.searchMemory("q", "pid", 5);
     await tauriApi.recordDecision({ project_id: "p", session_id: null, title: "t", conclusion: "c", rationale: null, tradeoffs: null, source_ref: null });
     await tauriApi.recordTerm({ project_id: "p", session_id: null, term: "t", meaning: "m", context: null, source_ref: null });
@@ -61,10 +65,23 @@ describe("Tauri IPC contract", () => {
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(34);
+    expect(registered).toHaveLength(38);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);
+    expect(args.update_plan_options).toEqual({
+      planId: "plan",
+      executionStrategy: "parallel_parts",
+      maxParallelWorkers: 4,
+      requirePartApproval: true,
+    });
+    expect(args.approve_part).toEqual({ planId: "plan", partKey: "core-impl" });
+    expect(args.request_part_revision).toEqual({
+      planId: "plan",
+      partKey: "core-impl",
+      feedback: "エラー処理を追加して",
+    });
+    expect(args.get_part_diff).toEqual({ planId: "plan", partKey: "core-impl" });
     expect(args.ensure_daihon_watch).toEqual({ projectId: "pid" });
     expect(args.create_project).toEqual({ name: "p", rootPath: "/r", description: null });
     expect(args.send_message).toEqual({ projectId: "pid", sessionId: null, content: "hi" });

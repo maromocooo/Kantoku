@@ -104,6 +104,41 @@ export interface FinalReport {
   markdown: string;
 }
 
+export type ExecutionStrategy = "sequential" | "parallel_parts";
+
+export type PartStatus =
+  | "pending"
+  | "running"
+  | "verifying"
+  | "review_pending"
+  | "approved"
+  | "revising"
+  | "merging"
+  | "merged"
+  | "failed";
+
+export interface PartState {
+  step_id: string;
+  part_key: string;
+  title: string;
+  wave: number;
+  depends_on: string[];
+  acceptance_criteria: string[];
+  verification_commands: string[];
+  status: PartStatus;
+  assigned_agent: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  attempts: number;
+  summary: string | null;
+  changed_files: ChangedFile[];
+  verification_results: VerificationResult[];
+  review_feedback: string | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
 export interface PlanDetails {
   verification_commands?: string[];
   usage_commands?: string[];
@@ -117,6 +152,14 @@ export interface PlanDetails {
   target_scenario_id?: string | null;
   /** Daihon scenario / togaki this plan was registered as on approval. */
   daihon_scenario_id?: string | null;
+  /** Execution strategy: classic sequential pipeline or parallel isolated parts. */
+  execution_strategy?: ExecutionStrategy;
+  /** Maximum worker agents running concurrently in parallel-parts mode. */
+  max_parallel_workers?: number;
+  /** Pause each part in `review_pending` after unit tests pass for user review. */
+  require_part_approval?: boolean;
+  /** Decomposed parts with live status, dependencies and per-part test results. */
+  parts?: PartState[];
 }
 
 export type HitKind = "term" | "decision" | "project" | "message";
@@ -464,6 +507,12 @@ export interface KantokuSettings {
   daihon_auto_sync: boolean;
   max_course_corrections: number;
   verify_timeout_secs: number;
+  /** Experimental: decompose scenarios into parts and develop them in parallel worktrees. */
+  parallel_parts_mode?: boolean;
+  /** Maximum worker agents running concurrently in parallel-parts mode (parts count is unbounded). */
+  max_parallel_workers?: number;
+  /** Default for pausing each part in `review_pending` after unit tests pass. */
+  require_part_approval?: boolean;
   current_project_id: string | null;
 }
 
@@ -599,7 +648,8 @@ export type OrchestratorEvent =
   | { type: "plan_completed"; plan_id: string; report: FinalReport }
   | { type: "plan_failed"; plan_id: string; reason: string }
   | { type: "runtime_log"; entry: RuntimeLogEntry }
-  | { type: "active_agents_changed"; agents: ActiveAgent[] };
+  | { type: "active_agents_changed"; agents: ActiveAgent[] }
+  | { type: "part_updated"; plan_id: string; part: PartState };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
@@ -627,6 +677,15 @@ export interface KantokuApi {
   getPlanRunState(planId: string): Promise<PlanRunState>;
   getWorkerRuns(projectId: string, planId?: string | null): Promise<WorkerRun[]>;
   getOverseerContext(planId: string): Promise<OverseerContext>;
+  updatePlanOptions(
+    planId: string,
+    executionStrategy?: ExecutionStrategy | null,
+    maxParallelWorkers?: number | null,
+    requirePartApproval?: boolean | null,
+  ): Promise<Plan>;
+  approvePart(planId: string, partKey: string): Promise<Plan>;
+  requestPartRevision(planId: string, partKey: string, feedback: string): Promise<Plan>;
+  getPartDiff(planId: string, partKey: string): Promise<string>;
   // memory & Q&A
   searchMemory(query: string, projectHint?: string | null, limit?: number): Promise<SearchHit[]>;
   recordDecision(input: NewDecision): Promise<Decision>;
@@ -673,6 +732,11 @@ export const tauriApi: KantokuApi = {
   getPlanRunState: (planId) => invoke("get_plan_run_state", { planId }),
   getWorkerRuns: (projectId, planId = null) => invoke("get_worker_runs", { projectId, planId }),
   getOverseerContext: (planId) => invoke("get_overseer_context", { planId }),
+  updatePlanOptions: (planId, executionStrategy = null, maxParallelWorkers = null, requirePartApproval = null) =>
+    invoke("update_plan_options", { planId, executionStrategy, maxParallelWorkers, requirePartApproval }),
+  approvePart: (planId, partKey) => invoke("approve_part", { planId, partKey }),
+  requestPartRevision: (planId, partKey, feedback) => invoke("request_part_revision", { planId, partKey, feedback }),
+  getPartDiff: (planId, partKey) => invoke("get_part_diff", { planId, partKey }),
   searchMemory: (query, projectHint = null, limit = 20) =>
     invoke("search_memory", { query, projectHint, limit }),
   recordDecision: (input) => invoke("record_decision", { input }),

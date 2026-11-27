@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   Database,
   FolderGit2,
+  Layers,
   MessageSquare,
   MessagesSquare,
   Network,
@@ -13,7 +14,7 @@ import {
 import type { Project, Session } from "../api";
 import ProjectForm from "./ProjectForm";
 
-export type ViewId = "chat" | "graph" | "memory" | "daihon" | "settings";
+export type ViewId = "chat" | "parts" | "graph" | "memory" | "daihon" | "settings";
 
 export interface NavItem {
   id: ViewId;
@@ -30,6 +31,13 @@ export const NAV_ITEMS: NavItem[] = [
     sub: "Chat",
     icon: MessageSquare,
     description: "唯一の対話窓口。要望を伝えるとプランニングから自律開発・完了報告まで進めます。",
+  },
+  {
+    id: "parts",
+    label: "パーツボード",
+    sub: "Parts Board",
+    icon: Layers,
+    description: "シナリオを分解した各パーツの並列開発・単体検証・ユーザー確認の進捗をひと目で管理します。",
   },
   {
     id: "graph",
@@ -57,7 +65,7 @@ export const NAV_ITEMS: NavItem[] = [
     label: "設定",
     sub: "Settings",
     icon: Settings,
-    description: "俯瞰エージェントの脳と Daihon の設定を変更します。",
+    description: "俯瞰エージェントの脳・並列開発・Daihon の設定を変更します。",
   },
 ];
 
@@ -74,6 +82,7 @@ interface Props {
   currentSessionId: string | null;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  partsBadge?: { running: number; reviewPending: number };
 }
 
 export default function Sidebar(props: Props) {
@@ -118,6 +127,15 @@ export default function Sidebar(props: Props) {
                 >
                   <Icon size={16} aria-hidden="true" />
                   <span>{item.label}</span>
+                  {item.id === "parts" && props.partsBadge && props.partsBadge.reviewPending > 0 ? (
+                    <span className="nav-badge badge-review" data-testid="nav-parts-review-badge">
+                      確認 {props.partsBadge.reviewPending}
+                    </span>
+                  ) : item.id === "parts" && props.partsBadge && props.partsBadge.running > 0 ? (
+                    <span className="nav-badge badge-running" data-testid="nav-parts-running-badge">
+                      並列 {props.partsBadge.running}
+                    </span>
+                  ) : null}
                 </button>
               </li>
             );

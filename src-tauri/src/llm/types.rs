@@ -209,9 +209,14 @@ pub struct PlanRequest {
     pub conversation: Vec<(String, String)>,
     pub memories: Vec<MemorySnippet>,
     pub daihon: Option<DaihonBrief>,
+    /// When true, ask the overseer to decompose the scenario into fine-grained
+    /// independently verifiable parts (with no upper limit on count) that can
+    /// be developed in parallel isolated worktrees.
+    #[serde(default)]
+    pub parallel_parts_mode: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepDraft {
     pub title: String,
     pub kind: Option<TaskKind>,
@@ -220,6 +225,18 @@ pub struct StepDraft {
     pub expected_paths: Vec<String>,
     #[serde(default)]
     pub recommended_worker: Option<WorkerKind>,
+    /// Short kebab-case identifier for this part (used in parallel-parts mode).
+    #[serde(default)]
+    pub part_key: Option<String>,
+    /// `part_key`s that must be verified and merged before this part starts.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Human-readable acceptance criteria checked for this part alone.
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    /// Per-part unit/component test commands run inside this part's worktree.
+    #[serde(default)]
+    pub verification_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
