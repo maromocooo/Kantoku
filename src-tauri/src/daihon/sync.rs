@@ -160,9 +160,7 @@ impl DaihonClient {
             .target_scenario_id
             .clone()
             .filter(|id| scenarios.iter().any(|s| &s.id == id))
-            .or_else(|| {
-                infer_target_scenario(plan.request.as_deref().unwrap_or(&plan.goal), &scenarios)
-            });
+            .or_else(|| infer_target_scenario_for_plan(plan, &scenarios));
         if let Some(id) = target {
             if let Some(f) = files.iter().find(|f| f.id == id) {
                 return Ok(self.result_for_existing(f, initialized, SyncOutcome::ReusedExisting));
@@ -247,6 +245,28 @@ impl DaihonClient {
 // ---------------------------------------------------------------------------
 // Target inference
 // ---------------------------------------------------------------------------
+
+/// Same as [`infer_target_scenario`], also checking whether `plan.goal` or
+/// `plan.summary` explicitly names an existing unpassed scenario id (e.g.
+/// when the overseer tailored the plan to pass an existing P0 scenario).
+pub fn infer_target_scenario_for_plan(plan: &Plan, scenarios: &[ScenarioState]) -> Option<String> {
+    let open: Vec<&ScenarioState> = scenarios
+        .iter()
+        .filter(|s| OPEN_STATUSES.contains(&s.status.as_str()))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    for text in [plan.request.as_deref(), Some(plan.goal.as_str()), plan.summary.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(s) = open.iter().find(|s| text.contains(s.id.as_str())) {
+            return Some(s.id.clone());
+        }
+    }
+    infer_target_scenario(plan.request.as_deref().unwrap_or(&plan.goal), scenarios)
+}
 
 /// The existing unpassed scenario a request is meant to fix / continue:
 /// one whose id is named in the request, or — when the request says "fix /
@@ -751,6 +771,34 @@ mod tests {
 
         assert_eq!(std::fs::read_dir(dir.path().join("scenarios")).unwrap().count(), 2);
         assert_eq!(std::fs::read(dir.path().join(".daihon.toml")).unwrap(), config_before);
+
+        // When the overseer explicitly names an existing unpassed scenario in
+        // `plan.goal` or `plan.summary` (even if `plan.request` was plain prose),
+        // reuse that scenario rather than creating a duplicate file.
+        let p5 = plan(
+            "plan-five",
+            &format!("最初の版を作り、Daihon の `{}` を通す", r1.scenario_id),
+            "動画や配信で使えるアプリを作りたいです",
+            &["作る"],
+        );
+        let r5 = client.sync_approved_plan(&p5, &PlanDetails::default()).unwrap();
+        assert_eq!(r5.outcome, SyncOutcome::ReusedExisting);
+        assert_eq!(r5.scenario_id, r1.scenario_id);
+        assert_eq!(std::fs::read_dir(dir.path().join("scenarios")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn normalize_dir_path_recovers_missing_leading_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let abs = dir.path().to_string_lossy().into_owned();
+        assert_eq!(crate::normalize_dir_path(&abs), Some(dir.path().to_path_buf()));
+        if let Some(without_slash) = abs.strip_prefix('/') {
+            let recovered = crate::normalize_dir_path(without_slash).expect("recovers missing leading slash");
+            assert!(recovered.is_absolute(), "{recovered:?}");
+            assert!(recovered.is_dir(), "{recovered:?}");
+            let client = DaihonClient::new(without_slash);
+            assert!(client.project_root().is_absolute());
+        }
     }
 
     #[test]

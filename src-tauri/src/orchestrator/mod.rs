@@ -421,6 +421,20 @@ impl Orchestrator {
 
     // -- Daihon -------------------------------------------------------------
 
+    /// Resolve a project's `root_path` to an absolute directory, healing any
+    /// stored relative path (such as a missing leading `/`) back into SQLite.
+    fn resolve_project_root(&self, project: &crate::memory::Project) -> Option<PathBuf> {
+        let raw = project.root_path.as_deref()?;
+        let resolved = crate::normalize_dir_path(raw)?;
+        let resolved_str = resolved.to_string_lossy();
+        if resolved_str != raw {
+            let _ = self.db(|s| {
+                s.upsert_project(&project.name, Some(resolved_str.as_ref()), project.description.as_deref())
+            });
+        }
+        Some(resolved)
+    }
+
     fn daihon_client(&self, root: &Path) -> DaihonClient {
         DaihonClient::new(root)
             .with_binary(&self.config.daihon_binary)
@@ -429,12 +443,16 @@ impl Orchestrator {
 
     /// Daihon snapshot of a project root (None if it cannot be read).
     pub fn daihon_snapshot(&self, root: &Path) -> Option<DaihonSnapshot> {
+        let root = root
+            .to_str()
+            .and_then(crate::normalize_dir_path)
+            .unwrap_or_else(|| root.to_path_buf());
         if !root.is_dir() {
             return None;
         }
         let started = std::time::Instant::now();
         self.logger.info("daihon", format!("daihon: シナリオ状態を取得中（{}）", root.display()));
-        match self.daihon_client(root).snapshot() {
+        match self.daihon_client(&root).snapshot() {
             Ok(snap) => {
                 let took = started.elapsed();
                 self.logger.log(
@@ -505,7 +523,7 @@ impl Orchestrator {
             return Ok(plan);
         }
         let project = self.db(|s| s.get_project(&plan.project_id))?;
-        let Some(root) = project.root_path.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) else {
+        let Some(root) = self.resolve_project_root(&project) else {
             return Ok(plan);
         };
         let session_id = match &plan.session_id {
@@ -794,12 +812,12 @@ impl Orchestrator {
     /// state, route each step, and store it as `planning` (awaiting approval).
     pub fn create_plan_from_request(&self, project_id: &str, session_id: Option<&str>, request: &str) -> Result<Plan> {
         let project = self.db(|s| s.get_project(project_id))?;
+        let resolved_root = self.resolve_project_root(&project);
         let bundle = self.db(|s| s.recall_for_project(project_id, request, RECALL_LIMIT))?;
         let memories = snippets_from_bundle(&bundle, project_id);
-        let snapshot = project
-            .root_path
+        let snapshot = resolved_root
             .as_deref()
-            .and_then(|r| self.daihon_snapshot(Path::new(r)));
+            .and_then(|r| self.daihon_snapshot(r));
         let daihon = snapshot.as_ref().and_then(brief_of);
         let target_scenario_id = snapshot
             .as_ref()
@@ -1030,17 +1048,12 @@ impl Orchestrator {
             }
         }
         let project = self.db(|s| s.get_project(&plan.project_id))?;
-        let root = project
-            .root_path
-            .clone()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| {
-                OrchestratorError::Config(format!(
-                    "プロジェクト「{}」の作業ディレクトリ（root_path）が未設定か存在しません",
-                    project.name
-                ))
-            })?;
+        let root = self.resolve_project_root(&project).ok_or_else(|| {
+            OrchestratorError::Config(format!(
+                "プロジェクト「{}」の作業ディレクトリ（root_path）が未設定か存在しません",
+                project.name
+            ))
+        })?;
         let session_id = match &plan.session_id {
             Some(s) => s.clone(),
             None => self.ensure_session(&project.id, None)?.id,

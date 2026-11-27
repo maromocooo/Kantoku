@@ -25,9 +25,48 @@ pub mod runtime_log;
 pub mod settings;
 pub mod workers;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tauri::Manager;
+
+/// Resolve a user-supplied or stored directory path to an absolute directory
+/// path. Expands a leading `~/` and recovers Unix paths missing their leading
+/// `/` (e.g. `Users/alice/proj` accepted when a macOS `.app` launches with
+/// `cwd = /`). Existing absolute paths are returned unchanged so symlinks and
+/// test temp dirs keep their spelling.
+pub fn normalize_dir_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if trimmed == "~" {
+        std::env::var_os("HOME").map(PathBuf::from)?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.is_absolute() {
+        return expanded.is_dir().then_some(expanded);
+    }
+    if expanded.is_dir() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let joined = cwd.join(&expanded);
+            if joined.is_dir() {
+                return Some(joined);
+            }
+        }
+        return std::fs::canonicalize(&expanded).ok();
+    }
+    #[cfg(unix)]
+    {
+        let rooted = Path::new("/").join(&expanded);
+        if rooted.is_dir() {
+            return Some(rooted);
+        }
+    }
+    None
+}
 
 /// Database location: `$KANTOKU_DB_PATH`, else `<app data dir>/kantoku.db`.
 fn database_path(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {

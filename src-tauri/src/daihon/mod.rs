@@ -356,8 +356,13 @@ pub struct DaihonClient {
 
 impl DaihonClient {
     pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        let raw = project_root.into();
+        let project_root = raw
+            .to_str()
+            .and_then(crate::normalize_dir_path)
+            .unwrap_or(raw);
         Self {
-            project_root: project_root.into(),
+            project_root,
             binary: PathBuf::from("daihon"),
             mode: SnapshotMode::Auto,
             status_timeout: Duration::from_secs(20),

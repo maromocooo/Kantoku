@@ -2,7 +2,7 @@
 //! whose methods hold the behaviour so it is testable without a window.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -125,12 +125,15 @@ impl AppState {
         root_path: Option<&str>,
         description: Option<&str>,
     ) -> Result<Project, String> {
-        if let Some(root) = root_path {
-            if !Path::new(root).is_dir() {
-                return Err(format!("作業ディレクトリが存在しません: {root}"));
+        let normalized = match root_path {
+            Some(raw) if !raw.trim().is_empty() => {
+                let p = crate::normalize_dir_path(raw)
+                    .ok_or_else(|| format!("作業ディレクトリが存在しません: {raw}"))?;
+                Some(p.to_string_lossy().into_owned())
             }
-        }
-        self.with_store(|s| s.upsert_project(name, root_path, description).map_err(err))
+            _ => None,
+        };
+        self.with_store(|s| s.upsert_project(name, normalized.as_deref(), description).map_err(err))
     }
 
     pub fn select_project(&self, project_id: &str) -> Result<Project, String> {
@@ -272,7 +275,22 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
-    state.with_store(|s| s.list_projects().map_err(err))
+    state.with_store(|s| {
+        let mut projects = s.list_projects().map_err(err)?;
+        for p in &mut projects {
+            if let Some(raw) = p.root_path.as_deref() {
+                if let Some(norm) = crate::normalize_dir_path(raw) {
+                    let norm_str = norm.to_string_lossy();
+                    if norm_str != raw {
+                        if let Ok(healed) = s.upsert_project(&p.name, Some(norm_str.as_ref()), p.description.as_deref()) {
+                            *p = healed;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(projects)
+    })
 }
 
 #[tauri::command]
@@ -420,7 +438,8 @@ pub fn list_terms(state: State<'_, AppState>, project_id: Option<String>) -> Res
 pub async fn get_daihon_snapshot(app: AppHandle, project_root: String) -> Result<DaihonSnapshot, String> {
     use tauri::Manager;
     let binary = app.state::<AppState>().settings()?.daihon_binary;
-    blocking(move || DaihonClient::new(project_root).with_binary(binary).snapshot().map_err(err)).await
+    let root = crate::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
+    blocking(move || DaihonClient::new(root).with_binary(binary).snapshot().map_err(err)).await
 }
 
 #[tauri::command]
@@ -431,8 +450,9 @@ pub async fn run_daihon_watch(
 ) -> Result<WatchOutcome, String> {
     use tauri::Manager;
     let binary = app.state::<AppState>().settings()?.daihon_binary;
+    let root = crate::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
     blocking(move || {
-        DaihonClient::new(project_root)
+        DaihonClient::new(root)
             .with_binary(binary)
             .watch(&WatchOptions {
                 scenario,
