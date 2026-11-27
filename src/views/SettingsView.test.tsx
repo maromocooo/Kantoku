@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import SettingsScreen from "./SettingsView";
 import { fakeApi } from "../test/fakes";
@@ -141,5 +141,64 @@ describe("settings view", () => {
     vi.spyOn(api, "updateSettings").mockRejectedValue(new Error("invalid settings"));
     await user.click(await screen.findByRole("button", { name: "設定を保存" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("invalid settings");
+  });
+
+  it("shows a floating save bar when edited while the bottom save button is out of view, and hides it when scrolled into view", async () => {
+    let notify: ((isIntersecting: boolean) => void) | null = null;
+    const OriginalIO = globalThis.IntersectionObserver;
+    class FakeIO {
+      private cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        notify = (isIntersecting: boolean) =>
+          this.cb([{ isIntersecting, target } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+        notify(false);
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = "";
+      thresholds = [];
+    }
+    globalThis.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    try {
+      const { api, user } = setup();
+      await screen.findByTestId("worker-preview-codex");
+
+      // Scrolled up, no changes yet → no floating bar.
+      expect(screen.queryByTestId("floating-save-bar")).toBeNull();
+
+      // Edit while bottom button is off-screen → floating save bar appears.
+      await user.selectOptions(screen.getByLabelText("codex のモデル"), "gpt-6.1-sol");
+      const bar = screen.getByTestId("floating-save-bar");
+      expect(within(bar).getByText("未保存の変更があります")).toBeInTheDocument();
+      expect(within(bar).getByRole("button", { name: "設定を保存" })).toBeInTheDocument();
+
+      // Reverting back to the saved value hides it again.
+      await user.selectOptions(screen.getByLabelText("codex のモデル"), "");
+      expect(screen.queryByTestId("floating-save-bar")).toBeNull();
+
+      // Edit again, then scroll bottom button into view → floating bar hides.
+      await user.selectOptions(screen.getByLabelText("codex のモデル"), "gpt-6.1-sol");
+      expect(screen.getByTestId("floating-save-bar")).toBeInTheDocument();
+      act(() => notify?.(true));
+      expect(screen.queryByTestId("floating-save-bar")).toBeNull();
+
+      // Scroll back up → floating bar returns; clicking its button saves and shows confirmation.
+      act(() => notify?.(false));
+      const barAgain = screen.getByTestId("floating-save-bar");
+      await user.click(within(barAgain).getByRole("button", { name: "設定を保存" }));
+      await waitFor(() => expect(api.data.settings.workers.codex_model).toBe("gpt-6.1-sol"));
+      expect(within(screen.getByTestId("floating-save-bar")).getByText("保存しました")).toBeInTheDocument();
+      expect(within(screen.getByTestId("floating-save-bar")).queryByRole("button", { name: "設定を保存" })).toBeNull();
+    } finally {
+      globalThis.IntersectionObserver = OriginalIO;
+    }
   });
 });

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Bot, Cloud, Cpu, KeyRound, Loader2, RefreshCw, Save, Terminal, Workflow, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Bot, Check, Cloud, Cpu, KeyRound, Loader2, RefreshCw, Save, Terminal, Workflow, WifiOff } from "lucide-react";
 import {
   errorText,
   type BrainSettings,
@@ -86,6 +86,34 @@ function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
   return parts.join(" ");
 }
 
+function normalizeWorkers(w: WorkerSettings): WorkerSettings {
+  const opt = (v: string | null | undefined) => {
+    const trimmed = (v ?? "").trim();
+    return trimmed ? trimmed : null;
+  };
+  return {
+    ...w,
+    claude_binary: w.claude_binary.trim() || "claude",
+    claude_model: w.claude_model.trim(),
+    claude_effort: w.claude_effort.trim(),
+    codex_binary: w.codex_binary.trim() || "codex",
+    codex_model: opt(w.codex_model),
+    codex_effort: opt(w.codex_effort),
+    agy_binary: w.agy_binary.trim() || "agy",
+    agy_model: opt(w.agy_model),
+    agy_effort: opt(w.agy_effort),
+    enabled: [...w.enabled].sort(),
+  };
+}
+
+function comparableSettings(s: KantokuSettings): KantokuSettings {
+  return {
+    ...s,
+    brain: { ...s.brain, anthropic_api_key: null, openai_api_key: null },
+    workers: normalizeWorkers(s.workers),
+  };
+}
+
 const PROVIDERS: { id: ProviderKind; title: string; sub: string; icon: typeof Terminal }[] = [
   { id: "cli", title: "ローカル CLI", sub: "claude --model claude-opus-5-5 --effort high（既定）", icon: Terminal },
   { id: "anthropic_api", title: "Anthropic API", sub: "API キーで Claude を直接呼び出す", icon: Cloud },
@@ -106,6 +134,10 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [savedToast, setSavedToast] = useState(false);
+  const [actionsVisible, setActionsVisible] = useState(true);
+  const actionsRef = useRef<HTMLDivElement | null>(null);
+  const loaded = Boolean(draft && view);
 
   const refreshModels = useCallback(() => {
     setLoadingModels(true);
@@ -135,6 +167,31 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     refreshModels();
   }, [api, refreshModels]);
 
+  useEffect(() => {
+    if (!loaded || typeof IntersectionObserver === "undefined") return;
+    const el = actionsRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (entry) setActionsVisible(entry.isIntersecting);
+      },
+      { root: el.closest(".main-body"), threshold: 0.2 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [loaded]);
+
+  useEffect(() => {
+    if (!savedToast) return;
+    const timer = window.setTimeout(() => setSavedToast(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [savedToast]);
+
+  useEffect(() => {
+    if (actionsVisible && savedToast) setSavedToast(false);
+  }, [actionsVisible, savedToast]);
+
   if (!draft || !view) {
     return (
       <section className="settings-view" aria-label="設定">
@@ -152,16 +209,25 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const b = draft.brain;
   const setBrain = (patch: Partial<KantokuSettings["brain"]>) => {
     setSaved(false);
+    setSavedToast(false);
     setDraft((d) => (d ? { ...d, brain: { ...d.brain, ...patch } } : d));
   };
   const setWorkers = (patch: Partial<KantokuSettings["workers"]>) => {
     setSaved(false);
+    setSavedToast(false);
     setDraft((d) => (d ? { ...d, workers: { ...d.workers, ...patch } } : d));
   };
   const setTop = (patch: Partial<KantokuSettings>) => {
     setSaved(false);
+    setSavedToast(false);
     setDraft((d) => (d ? { ...d, ...patch } : d));
   };
+
+  const isDirty =
+    JSON.stringify(comparableSettings(draft)) !== JSON.stringify(comparableSettings(view.settings)) ||
+    anthropicKey !== (view.settings.brain.anthropic_api_key ?? "") ||
+    openaiKey !== (view.settings.brain.openai_api_key ?? "");
+  const showFloatingBar = !actionsVisible && (isDirty || savedToast || Boolean(error));
 
   function keyPatch(value: string, source: string): string | null | undefined {
     if (value === MASK) return undefined; // unchanged
@@ -182,21 +248,9 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       const ok = keyPatch(openaiKey, view.openai_key_source);
       if (ak !== undefined) brain.anthropic_api_key = ak;
       if (ok !== undefined) brain.openai_api_key = ok;
-      const opt = (v: string | null | undefined) => {
-        const trimmed = (v ?? "").trim();
-        return trimmed ? trimmed : null;
-      };
       const workers: WorkerSettings = {
-        ...draft.workers,
-        claude_binary: draft.workers.claude_binary.trim() || "claude",
-        claude_model: draft.workers.claude_model.trim(),
-        claude_effort: draft.workers.claude_effort.trim(),
-        codex_binary: draft.workers.codex_binary.trim() || "codex",
-        codex_model: opt(draft.workers.codex_model),
-        codex_effort: opt(draft.workers.codex_effort),
-        agy_binary: draft.workers.agy_binary.trim() || "agy",
-        agy_model: opt(draft.workers.agy_model),
-        agy_effort: opt(draft.workers.agy_effort),
+        ...normalizeWorkers(draft.workers),
+        enabled: draft.workers.enabled,
       };
       const patch: SettingsPatch = {
         brain,
@@ -210,6 +264,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       const next = await api.updateSettings(patch);
       adopt(next);
       setSaved(true);
+      if (!actionsVisible) setSavedToast(true);
       onSaved?.(next);
     } catch (err) {
       setError(errorText(err));
@@ -622,7 +677,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         </label>
       </section>
 
-      <div className="settings-actions">
+      <div className="settings-actions" ref={actionsRef}>
         {error && (
           <p className="form-error" role="alert">
             {error}
@@ -638,6 +693,32 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           設定を保存
         </button>
       </div>
+
+      {showFloatingBar && (
+        <div className="settings-floating-save" role="region" aria-label="未保存の設定" data-testid="floating-save-bar">
+          {error ? (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          ) : isDirty ? (
+            <span className="unsaved-indicator">
+              <span className="unsaved-dot" aria-hidden="true" />
+              未保存の変更があります
+            </span>
+          ) : (
+            <span className="saved-note floating-saved" role="status">
+              <Check size={14} aria-hidden="true" />
+              保存しました
+            </span>
+          )}
+          {(isDirty || Boolean(error)) && (
+            <button type="submit" className="btn primary" disabled={busy}>
+              {busy ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
+              設定を保存
+            </button>
+          )}
+        </div>
+      )}
     </form>
   );
 }
