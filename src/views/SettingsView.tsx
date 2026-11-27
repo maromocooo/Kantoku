@@ -89,7 +89,7 @@ function brainCliPreview(b: BrainSettings): string {
 
 function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
   if (w === "claude") {
-    const parts = [workers.claude_binary.trim() || "claude", "-p", "--permission-mode", "acceptEdits"];
+    const parts = [workers.claude_binary.trim() || "claude", "-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash"];
     if (workers.claude_model.trim()) parts.push("--model", workers.claude_model.trim());
     if (workers.claude_effort.trim()) parts.push("--effort", workers.claude_effort.trim());
     return parts.join(" ");
@@ -100,7 +100,7 @@ function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
     if (workers.codex_effort?.trim()) parts.push("-c", `model_reasoning_effort=${workers.codex_effort.trim()}`);
     return parts.join(" ");
   }
-  const parts = [workers.agy_binary.trim() || "agy", "--disable-slash-commands", "--mode", "accept-edits"];
+  const parts = [workers.agy_binary.trim() || "agy", "--disable-slash-commands", "--sandbox", "--dangerously-skip-permissions"];
   if (workers.agy_model?.trim()) parts.push("--model", workers.agy_model.trim());
   if (workers.agy_effort?.trim()) parts.push("--effort", workers.agy_effort.trim());
   return parts.join(" ");

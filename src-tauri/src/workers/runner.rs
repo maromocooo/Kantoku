@@ -105,11 +105,18 @@ pub fn run_worker(runner: &dyn WorkerRunner, task: &WorkerTask) -> WorkerRunResu
     let after = workspace::capture(&task.workdir);
     let changed_files = workspace::diff(&before, &after, &task.workdir);
     let markers = parse_markers(&out.stdout);
+    let silent_permission_failure = out.exit_code == Some(0)
+        && out.stdout.trim().is_empty()
+        && changed_files.is_empty()
+        && out.stderr.to_ascii_lowercase().contains("permission");
     WorkerRunResult {
         worker: runner.kind(),
         command: out.command,
         workdir: task.workdir.to_string_lossy().into_owned(),
-        success: out.spawn_error.is_none() && !out.timed_out && out.exit_code == Some(0),
+        success: out.spawn_error.is_none()
+            && !out.timed_out
+            && out.exit_code == Some(0)
+            && !silent_permission_failure,
         exit_code: out.exit_code,
         timed_out: out.timed_out,
         spawn_error: out.spawn_error,
@@ -151,7 +158,12 @@ fn execute_spec(spec: &CommandSpec, timeout: Duration) -> ExecOutcome {
 // Real CLI runners
 // ---------------------------------------------------------------------------
 
-/// `claude -p --permission-mode acceptEdits --model <m> --effort <e> <prompt>`
+/// `claude -p --permission-mode acceptEdits --allowedTools Bash --model <m> --effort <e> <prompt>`
+///
+/// `--allowedTools Bash` gives `claude` the same workspace command-execution
+/// capability as `codex -s workspace-write` and `agy --sandbox
+/// --dangerously-skip-permissions`, so every worker can run build/test commands
+/// reproducibly in headless mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeWorkerRunner {
     pub binary: String,
@@ -172,7 +184,8 @@ impl ClaudeWorkerRunner {
 
     pub fn command(&self, task: &WorkerTask) -> CommandSpec {
         let mut spec = CommandSpec::new(&self.binary)
-            .args(["-p", "--permission-mode", "acceptEdits"])
+            .args(["-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
+            .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
         if let Some(m) = &self.model {
             spec = spec.args(["--model", m]);
@@ -218,6 +231,7 @@ impl CodexWorkerRunner {
             .arg("-C")
             .arg(task.workdir.to_string_lossy())
             .args(["-s", "workspace-write", "--skip-git-repo-check"])
+            .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["-m", m]);
@@ -238,7 +252,11 @@ impl WorkerRunner for CodexWorkerRunner {
     }
 }
 
-/// `agy --disable-slash-commands --mode accept-edits [--model <m>] [--effort <e>] --print=<prompt>`
+/// `agy --disable-slash-commands --sandbox --dangerously-skip-permissions [--model <m>] [--effort <e>] --print=<prompt>`
+///
+/// `--sandbox` restricts terminal commands to the workspace while
+/// `--dangerously-skip-permissions` lets headless `--print` runs execute
+/// build/test commands instead of auto-denying `"command"` permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyWorkerRunner {
     pub binary: String,
@@ -259,7 +277,12 @@ impl AgyWorkerRunner {
 
     pub fn command(&self, task: &WorkerTask) -> CommandSpec {
         let mut spec = CommandSpec::new(&self.binary)
-            .args(["--disable-slash-commands", "--mode", "accept-edits"])
+            .args([
+                "--disable-slash-commands",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+            ])
+            .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["--model", m]);
@@ -444,17 +467,36 @@ mod tests {
         let c = ClaudeWorkerRunner::new("claude").command(&t);
         assert_eq!(
             c.args,
-            ["-p", "--permission-mode", "acceptEdits", "--model", "claude-opus-5-5", "--effort", "high", "do it"]
+            [
+                "-p",
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Bash",
+                "--model",
+                "claude-opus-5-5",
+                "--effort",
+                "high",
+                "do it",
+            ]
         );
+        assert_eq!(c.env.get("DAIHON_INTERNAL_RUN").map(String::as_str), Some("1"));
         let c = CodexWorkerRunner::new("codex").command(&t);
         assert_eq!(c.args[..2], ["exec", "-C"]);
         assert!(c.args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        assert_eq!(c.env.get("DAIHON_INTERNAL_RUN").map(String::as_str), Some("1"));
         assert_eq!(c.args.last().unwrap(), "do it");
         let c = AgyWorkerRunner::new("agy").command(&t);
         assert_eq!(
             c.args,
-            ["--disable-slash-commands", "--mode", "accept-edits", "--print=do it"]
+            [
+                "--disable-slash-commands",
+                "--sandbox",
+                "--dangerously-skip-permissions",
+                "--print=do it",
+            ]
         );
+        assert_eq!(c.env.get("DAIHON_INTERNAL_RUN").map(String::as_str), Some("1"));
         let mut codex = CodexWorkerRunner::new("codex");
         codex.model = Some("gpt-5.4".into());
         codex.effort = Some("high".into());
@@ -470,8 +512,8 @@ mod tests {
             c.args,
             [
                 "--disable-slash-commands",
-                "--mode",
-                "accept-edits",
+                "--sandbox",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-3-pro",
                 "--effort",
@@ -480,6 +522,19 @@ mod tests {
             ]
         );
         assert_eq!(c.cwd.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn silent_exit_zero_permission_denial_is_treated_as_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockWorkerRunner::new(WorkerKind::Agy, |_, _| MockResponse {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: "jetski: no output produced — a tool required the \"command\" permission".into(),
+            ..Default::default()
+        });
+        let r = run_worker(&mock, &task(dir.path()));
+        assert!(!r.success, "silent exit-0 permission denial must surface as failure");
     }
 
     #[test]

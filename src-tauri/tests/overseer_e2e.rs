@@ -218,6 +218,7 @@ fn s2_c2_cli_runners_return_structured_results_and_persist_them() {
     assert_eq!(r.exit_code, Some(0));
     assert_eq!(r.worker, WorkerKind::Claude);
     assert!(r.command.contains("--permission-mode acceptEdits"));
+    assert!(r.command.contains("--allowedTools Bash"));
     assert_eq!(r.markers.summary.as_deref(), Some("greet.sh と設計メモ docs/design.md を作成"));
     assert_eq!(r.markers.usage_commands, ["./greet.sh Kantoku"]);
     let changed: Vec<_> = r.changed_files.iter().map(|c| (c.path.as_str(), c.change)).collect();
@@ -234,7 +235,7 @@ fn s2_c2_cli_runners_return_structured_results_and_persist_them() {
     let agy = workers.get(WorkerKind::Agy).unwrap();
     let r = run_worker(agy.as_ref(), &task(WorkerKind::Agy, "## 今回のステップ: Step 3/3「README」"));
     assert!(r.success);
-    assert!(r.command.contains("--mode accept-edits"));
+    assert!(r.command.contains("--sandbox --dangerously-skip-permissions"));
     assert_eq!(r.changed_files[0].path, "README.md");
     assert_eq!(r.changed_files[0].change, FileChange::Modified);
 

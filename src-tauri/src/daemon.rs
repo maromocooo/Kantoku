@@ -275,6 +275,10 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
 
     let db_str = db_path.to_string_lossy().into_owned();
     let handle_conn = |mut stream: UnixStream| {
+        // On macOS/BSD, accepted streams inherit non-blocking mode from the
+        // listener; switch back to blocking I/O (bounded by RPC_TIMEOUT) so
+        // responses larger than the socket buffer (>8 KiB) are never truncated.
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
         let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
         let mut line = String::new();
@@ -319,6 +323,7 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
         if let Ok(mut encoded) = serde_json::to_string(&resp) {
             encoded.push('\n');
             let _ = stream.write_all(encoded.as_bytes());
+            let _ = stream.flush();
         }
     };
 

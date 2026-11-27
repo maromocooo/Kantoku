@@ -57,10 +57,12 @@ describe("settings view", () => {
   it("toggles worker agents and selects numbered models, custom models, effort and timeout", async () => {
     const { api, user } = setup();
     expect(await screen.findByTestId("worker-preview-claude")).toHaveTextContent(
-      "claude -p --permission-mode acceptEdits --model claude-opus-5-5 --effort high",
+      "claude -p --permission-mode acceptEdits --allowedTools Bash --model claude-opus-5-5 --effort high",
     );
     expect(screen.getByTestId("worker-preview-codex")).toHaveTextContent("codex exec -s workspace-write");
-    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent("agy --disable-slash-commands --mode accept-edits");
+    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent(
+      "agy --disable-slash-commands --sandbox --dangerously-skip-permissions",
+    );
 
     await user.selectOptions(screen.getByLabelText("claude のモデル"), "claude-sonnet-5-5");
     await user.selectOptions(screen.getByLabelText("claude の effort"), "medium");
@@ -76,7 +78,7 @@ describe("settings view", () => {
     await user.type(screen.getByLabelText("agy のモデル（カスタム入力）"), "gemini-4-neon-custom");
     await user.selectOptions(screen.getByLabelText("agy の effort"), "xhigh");
     expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent(
-      "agy --disable-slash-commands --mode accept-edits --model gemini-4-neon-custom --effort xhigh",
+      "agy --disable-slash-commands --sandbox --dangerously-skip-permissions --model gemini-4-neon-custom --effort xhigh",
     );
 
     await user.clear(screen.getByLabelText("作業エージェントのタイムアウト（秒）"));
