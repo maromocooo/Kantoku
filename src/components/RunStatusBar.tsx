@@ -1,7 +1,9 @@
-import { Compass, Loader2, ShieldCheck, Workflow } from "lucide-react";
-import type { Plan } from "../api";
+import { useState } from "react";
+import { CheckCircle2, Compass, Loader2, ShieldCheck, Terminal, Workflow, XCircle } from "lucide-react";
+import type { Plan, VerificationResult } from "../api";
 import AgentBadge from "./AgentBadge";
 import { inline } from "./Markdown";
+import VerificationLogModal, { formatDuration, type LiveVerifyCommand } from "./VerificationLogModal";
 
 export interface RunActivity {
   planId: string;
@@ -11,9 +13,17 @@ export interface RunActivity {
   attempt: number;
 }
 
+export interface VerificationProgress {
+  planId: string;
+  total: number;
+  current: LiveVerifyCommand | null;
+  results: VerificationResult[];
+}
+
 interface Props {
   plan: Plan;
   activity: RunActivity | null;
+  verification?: VerificationProgress | null;
   correction: string | null;
   daihonHeadline: string | null;
 }
@@ -27,22 +37,47 @@ function splitDaihonHeadline(headline: string): { summary: string; stopDetail: s
 
 /**
  * Quiet progress strip shown while a plan runs autonomously: which worker is
- * on which step, overall progress, and a structured card when Daihon or the
- * overseer course-corrected. Raw worker logs never go into the chat.
+ * on which step, live per-command verification progress, and a structured card
+ * when Daihon or the overseer course-corrected.
  */
-export default function RunStatusBar({ plan, activity, correction, daihonHeadline }: Props) {
+export default function RunStatusBar({ plan, activity, verification = null, correction, daihonHeadline }: Props) {
+  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
   const total = plan.steps.length || 1;
   const done = plan.steps.filter((s) => s.status === "completed").length;
   const verifying = plan.status === "verifying";
-  const pct = Math.round((done / total) * 100);
+  const activeVerify = verifying && verification && verification.planId === plan.id ? verification : null;
+  const pct =
+    activeVerify && activeVerify.total > 0
+      ? Math.round((activeVerify.results.length / activeVerify.total) * 100)
+      : Math.round((done / total) * 100);
   const daihon = daihonHeadline ? splitDaihonHeadline(daihonHeadline) : null;
+  const passedCount = activeVerify ? activeVerify.results.filter((r) => r.success).length : 0;
+  const failedCount = activeVerify ? activeVerify.results.length - passedCount : 0;
+  const hasVerifyDetails = Boolean(activeVerify && (activeVerify.current || activeVerify.results.length > 0));
+
   return (
     <div className="run-status" role="status" aria-label="自律実行の状況" data-testid="run-status">
       <div className="run-status-main">
         {verifying ? (
           <>
             <ShieldCheck size={14} aria-hidden="true" />
-            <span>成果物を検証しています…</span>
+            <span>
+              {activeVerify && activeVerify.total > 0
+                ? `成果物を検証しています（${activeVerify.results.length}/${activeVerify.total}）`
+                : "成果物を検証しています…"}
+            </span>
+            {hasVerifyDetails && (
+              <button
+                type="button"
+                className="run-verify-open-btn"
+                onClick={() => setVerifyModalOpen(true)}
+              >
+                <Terminal size={11} aria-hidden="true" />
+                検証ログを見る
+                {passedCount > 0 && <span className="ok-num">✓{passedCount}</span>}
+                {failedCount > 0 && <span className="ng-num">×{failedCount}</span>}
+              </button>
+            )}
           </>
         ) : activity ? (
           <>
@@ -66,6 +101,43 @@ export default function RunStatusBar({ plan, activity, correction, daihonHeadlin
       <div className="progress" aria-hidden="true">
         <div className="progress-fill" style={{ width: `${pct}%` }} />
       </div>
+
+      {hasVerifyDetails && activeVerify && (
+        <div className="run-verify-live" data-testid="run-verify-live">
+          {activeVerify.current && (
+            <div className="run-verify-current">
+              <Loader2 size={12} className="spin" aria-hidden="true" />
+              <span className="run-verify-idx">
+                {activeVerify.current.index}/{activeVerify.current.total}
+              </span>
+              <code className="truncate">{activeVerify.current.command}</code>
+            </div>
+          )}
+          {activeVerify.results.length > 0 && (
+            <ul className="run-verify-chips">
+              {activeVerify.results.map((r, i) => (
+                <li key={`${r.command}-${i}`}>
+                  <button
+                    type="button"
+                    className={`run-verify-chip ${r.success ? "ok" : "ng"}`}
+                    onClick={() => setVerifyModalOpen(true)}
+                    title={`${r.command}（クリックして出力を表示）`}
+                  >
+                    {r.success ? (
+                      <CheckCircle2 size={11} aria-hidden="true" />
+                    ) : (
+                      <XCircle size={11} aria-hidden="true" />
+                    )}
+                    <code className="truncate">{r.command}</code>
+                    <span className="run-verify-dur">{formatDuration(r.duration_ms)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {(correction || daihon) && (
         <div className="run-status-notes">
           {correction && (
@@ -97,6 +169,15 @@ export default function RunStatusBar({ plan, activity, correction, daihonHeadlin
             </div>
           )}
         </div>
+      )}
+
+      {activeVerify && (
+        <VerificationLogModal
+          open={verifyModalOpen}
+          results={activeVerify.results}
+          running={activeVerify.current}
+          onClose={() => setVerifyModalOpen(false)}
+        />
       )}
     </div>
   );

@@ -44,6 +44,136 @@ pub struct RejectedCommand {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CollectedCommands {
+    pub commands: Vec<PlannedCommand>,
+    pub rejected: Vec<RejectedCommand>,
+    /// Usage commands intentionally kept out of unattended verification
+    /// (interactive, long-running recording/streaming, or user-data dependent).
+    pub manual_usage: Vec<RejectedCommand>,
+}
+
+const RUNNER_HEADS: &[&[&str]] = &[
+    &["uv", "run"],
+    &["poetry", "run"],
+    &["pipenv", "run"],
+    &["pdm", "run"],
+    &["rye", "run"],
+    &["bundle", "exec"],
+    &["npx"],
+    &["pnpx"],
+    &["bunx"],
+    &["uvx"],
+];
+
+fn strip_runner_prefix(argv: &[String]) -> &[String] {
+    let mut rest = argv;
+    loop {
+        let mut stripped = false;
+        for prefix in RUNNER_HEADS {
+            if rest.len() > prefix.len()
+                && prefix.iter().enumerate().all(|(i, p)| rest[i] == *p)
+            {
+                rest = &rest[prefix.len()..];
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    // `python -m pkg.subcmd ...` → skip `python -m` so `pkg.subcmd` is inspected.
+    if rest.len() >= 3
+        && matches!(rest[0].as_str(), "python" | "python3")
+        && rest[1] == "-m"
+    {
+        rest = &rest[2..];
+    }
+    rest
+}
+
+fn flag_value<'a>(argv: &'a [String], names: &[&str]) -> Option<&'a str> {
+    for (i, tok) in argv.iter().enumerate() {
+        for name in names {
+            if tok == name {
+                return argv.get(i + 1).map(String::as_str);
+            }
+            if let Some(val) = tok.strip_prefix(&format!("{name}=")) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_placeholder_arg(arg: &str, dir: &Path) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "mypersona" | "my_persona" | "my-persona" | "myvoice" | "my_voice" | "your_profile"
+    ) {
+        return true;
+    }
+    let looks_like_sample_media = matches!(
+        lower.as_str(),
+        "input.mp4" | "output.mp4" | "video.mp4" | "sample.mp4" | "talk.wav" | "input.wav"
+    );
+    looks_like_sample_media && !dir.join(arg).exists()
+}
+
+/// Returns a Japanese explanation if a `usage` command is meant for manual
+/// human execution (long recording, live streaming/server, or unrecorded user
+/// assets) rather than unattended post-build verification.
+pub fn manual_usage_reason(argv: &[String], dir: &Path) -> Option<&'static str> {
+    if argv.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-V")) {
+        return None;
+    }
+    if argv
+        .iter()
+        .any(|a| matches!(a.as_str(), "--minutes" | "--mins" | "--hours") || a.starts_with("--minutes=") || a.starts_with("--hours="))
+    {
+        return Some("長時間の実行を伴う使い方コマンドのため自動実行せず手動手順に残します");
+    }
+    if let Some(secs_str) = flag_value(argv, &["--seconds", "--duration", "--secs"]) {
+        if let Ok(secs) = secs_str.trim_end_matches('s').parse::<f64>() {
+            if secs > 30.0 {
+                return Some("30 秒を超える長時間コマンドのため自動実行せず手動手順に残します");
+            }
+        }
+    }
+    let trimmed = strip_runner_prefix(argv);
+    let has_non_interactive_flag = argv.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--dry-run" | "--check" | "--once" | "--test" | "--devices" | "--list" | "--import" | "--sample"
+        )
+    });
+    // Inspect the primary command / subcommand tokens (e.g. `veilvoice record`, `veilvoice.record`).
+    let subcommands: Vec<String> = trimmed
+        .iter()
+        .take(3)
+        .filter(|t| !t.starts_with('-'))
+        .flat_map(|t| t.rsplit('.').take(1))
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if !has_non_interactive_flag {
+        if subcommands.iter().any(|s| s == "record") {
+            return Some("実機マイク録音を伴うコマンドのため自動実行せず手動手順に残します");
+        }
+        if subcommands
+            .iter()
+            .any(|s| matches!(s.as_str(), "stream" | "live" | "serve" | "server" | "watch" | "repl" | "gui" | "tui"))
+        {
+            return Some("常駐・リアルタイム実行コマンドのため自動実行せず手動手順に残します");
+        }
+    }
+    if argv.iter().skip(1).any(|a| looks_like_placeholder_arg(a, dir)) {
+        return Some("実機で用意する素材やプロファイル前提の使い方例のため自動実行せず手動手順に残します");
+    }
+    None
+}
+
 fn has_parent_or_root(p: &str) -> bool {
     let path = Path::new(p);
     path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir))
@@ -133,18 +263,24 @@ pub fn autodetect_commands(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// Ordered, de-duplicated, validated list: explicit verification commands
-/// (plan, then worker-declared), auto-detected ones if none were declared,
-/// and usage commands last (they double as basic operation checks).
-pub fn collect_commands(
+/// Ordered, de-duplicated, validated command sets:
+/// - `commands`: explicit verification commands (plan, then worker-declared),
+///   auto-detected ones if none were declared, plus short non-interactive usage
+///   commands that double as smoke checks.
+/// - `manual_usage`: usage commands meant for human execution (recording,
+///   streaming, placeholder user files) — skipped during automated verification
+///   and kept for the "使い方" section.
+/// - `rejected`: commands that failed the safety check.
+pub fn collect_commands_detailed(
     plan_verify: &[String],
     worker_verify: &[String],
     plan_usage: &[String],
     worker_usage: &[String],
     dir: &Path,
-) -> (Vec<PlannedCommand>, Vec<RejectedCommand>) {
+) -> CollectedCommands {
     let mut out = Vec::new();
     let mut rejected = Vec::new();
+    let mut manual_usage = Vec::new();
     for c in plan_verify.iter().chain(worker_verify) {
         push_unique(&mut out, &mut rejected, c, "ビルド・テスト検証", false, dir);
     }
@@ -154,9 +290,55 @@ pub fn collect_commands(
         }
     }
     for c in plan_usage.iter().chain(worker_usage) {
-        push_unique(&mut out, &mut rejected, c, "基本動作（使い方の実行例）", true, dir);
+        let trimmed = c.trim();
+        if trimmed.is_empty()
+            || out.iter().any(|p| p.command == trimmed)
+            || rejected.iter().any(|r| r.command == trimmed)
+            || manual_usage.iter().any(|m: &RejectedCommand| m.command == trimmed)
+        {
+            continue;
+        }
+        match validate_command(trimmed, dir) {
+            Ok(argv) => {
+                if let Some(reason) = manual_usage_reason(&argv, dir) {
+                    manual_usage.push(RejectedCommand {
+                        command: trimmed.to_string(),
+                        reason: reason.to_string(),
+                    });
+                } else {
+                    out.push(PlannedCommand {
+                        command: trimmed.to_string(),
+                        argv,
+                        purpose: "基本動作（使い方の実行例）".to_string(),
+                        usage: true,
+                    });
+                }
+            }
+            Err(reason) => rejected.push(RejectedCommand {
+                command: trimmed.to_string(),
+                reason,
+            }),
+        }
     }
-    (out, rejected)
+    CollectedCommands {
+        commands: out,
+        rejected,
+        manual_usage,
+    }
+}
+
+/// Ordered, de-duplicated, validated list: explicit verification commands
+/// (plan, then worker-declared), auto-detected ones if none were declared,
+/// and non-interactive usage commands last.
+pub fn collect_commands(
+    plan_verify: &[String],
+    worker_verify: &[String],
+    plan_usage: &[String],
+    worker_usage: &[String],
+    dir: &Path,
+) -> (Vec<PlannedCommand>, Vec<RejectedCommand>) {
+    let collected = collect_commands_detailed(plan_verify, worker_verify, plan_usage, worker_usage, dir);
+    (collected.commands, collected.rejected)
 }
 
 fn resolve_in_workdir(dir: &Path, program: &str) -> Result<String, String> {
@@ -173,6 +355,68 @@ fn resolve_in_workdir(dir: &Path, program: &str) -> Result<String, String> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+const VERIFY_OUTPUT_TAIL_LINES: usize = 50;
+
+/// Execute a single validated verification command and return its outcome
+/// (including up to 50 lines each of stdout/stderr so the UI can show proof).
+pub fn run_command(
+    c: &PlannedCommand,
+    dir: &Path,
+    verify_timeout: Duration,
+    usage_timeout: Duration,
+) -> VerificationResult {
+    let timeout = if c.usage { usage_timeout } else { verify_timeout };
+    // Relative programs are resolved against the workdir now (after earlier
+    // build commands ran) and must stay inside it.
+    let program = if c.argv[0].contains('/') {
+        match resolve_in_workdir(dir, &c.argv[0]) {
+            Ok(p) => p,
+            Err(reason) => {
+                return VerificationResult {
+                    command: c.command.clone(),
+                    purpose: c.purpose.clone(),
+                    exit_code: None,
+                    success: false,
+                    stdout_tail: String::new(),
+                    stderr_tail: reason,
+                    duration_ms: 0,
+                }
+            }
+        }
+    } else {
+        c.argv[0].clone()
+    };
+    let spec = CommandSpec::new(program).args(c.argv[1..].to_vec()).cwd(dir);
+    match process::run(&spec, timeout) {
+        Ok(o) => VerificationResult {
+            command: c.command.clone(),
+            purpose: c.purpose.clone(),
+            exit_code: o.exit_code,
+            success: o.success(),
+            stdout_tail: tail_lines(&o.stdout, VERIFY_OUTPUT_TAIL_LINES),
+            stderr_tail: if o.timed_out {
+                format!(
+                    "timed out after {}s\n{}",
+                    timeout.as_secs(),
+                    tail_lines(&o.stderr, 30)
+                )
+            } else {
+                tail_lines(&o.stderr, VERIFY_OUTPUT_TAIL_LINES)
+            },
+            duration_ms: o.duration_ms,
+        },
+        Err(e) => VerificationResult {
+            command: c.command.clone(),
+            purpose: c.purpose.clone(),
+            exit_code: None,
+            success: false,
+            stdout_tail: String::new(),
+            stderr_tail: e.to_string(),
+            duration_ms: 0,
+        },
+    }
+}
+
 pub fn run_commands(
     commands: &[PlannedCommand],
     dir: &Path,
@@ -181,54 +425,7 @@ pub fn run_commands(
 ) -> Vec<VerificationResult> {
     commands
         .iter()
-        .map(|c| {
-            let timeout = if c.usage { usage_timeout } else { verify_timeout };
-            // Relative programs are resolved against the workdir now (after
-            // earlier build commands ran) and must stay inside it.
-            let program = if c.argv[0].contains('/') {
-                match resolve_in_workdir(dir, &c.argv[0]) {
-                    Ok(p) => p,
-                    Err(reason) => {
-                        return VerificationResult {
-                            command: c.command.clone(),
-                            purpose: c.purpose.clone(),
-                            exit_code: None,
-                            success: false,
-                            stdout_tail: String::new(),
-                            stderr_tail: reason,
-                            duration_ms: 0,
-                        }
-                    }
-                }
-            } else {
-                c.argv[0].clone()
-            };
-            let spec = CommandSpec::new(program).args(c.argv[1..].to_vec()).cwd(dir);
-            match process::run(&spec, timeout) {
-                Ok(o) => VerificationResult {
-                    command: c.command.clone(),
-                    purpose: c.purpose.clone(),
-                    exit_code: o.exit_code,
-                    success: o.success(),
-                    stdout_tail: tail_lines(&o.stdout, 15),
-                    stderr_tail: if o.timed_out {
-                        format!("timed out after {}s\n{}", timeout.as_secs(), tail_lines(&o.stderr, 10))
-                    } else {
-                        tail_lines(&o.stderr, 15)
-                    },
-                    duration_ms: o.duration_ms,
-                },
-                Err(e) => VerificationResult {
-                    command: c.command.clone(),
-                    purpose: c.purpose.clone(),
-                    exit_code: None,
-                    success: false,
-                    stdout_tail: String::new(),
-                    stderr_tail: e.to_string(),
-                    duration_ms: 0,
-                },
-            }
-        })
+        .map(|c| run_command(c, dir, verify_timeout, usage_timeout))
         .collect()
 }
 
@@ -350,5 +547,44 @@ mod tests {
         );
         assert_eq!(r[0].stdout_tail, "hi Kantoku");
         assert!(r[0].success && r[1].success);
+    }
+
+    #[test]
+    fn manual_usage_commands_are_separated_from_auto_verification() {
+        let d = workdir();
+        let collected = collect_commands_detailed(
+            &["uv run pytest -q".into()],
+            &[],
+            &[
+                "uv run veilvoice doctor --devices".into(),
+                "uv run veilvoice record --minutes 15".into(),
+                "uv run python -m veilvoice.record --minutes 10".into(),
+                "uv run veilvoice persona build --name mypersona".into(),
+                "uv run veilvoice stream".into(),
+                "uv run veilvoice stream --dry-run --seconds 10".into(),
+            ],
+            &[],
+            d.path(),
+        );
+        let auto_cmds: Vec<&str> = collected.commands.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(
+            auto_cmds,
+            [
+                "uv run pytest -q",
+                "uv run veilvoice doctor --devices",
+                "uv run veilvoice stream --dry-run --seconds 10",
+            ]
+        );
+        let manual_cmds: Vec<&str> = collected.manual_usage.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(
+            manual_cmds,
+            [
+                "uv run veilvoice record --minutes 15",
+                "uv run python -m veilvoice.record --minutes 10",
+                "uv run veilvoice persona build --name mypersona",
+                "uv run veilvoice stream",
+            ]
+        );
+        assert!(collected.rejected.is_empty());
     }
 }

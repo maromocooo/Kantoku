@@ -18,7 +18,7 @@ import Markdown from "../components/Markdown";
 import PlanCard from "../components/PlanCard";
 import CitationCards from "../components/CitationCards";
 import ReportCard from "../components/ReportCard";
-import RunStatusBar, { type RunActivity } from "../components/RunStatusBar";
+import RunStatusBar, { type RunActivity, type VerificationProgress } from "../components/RunStatusBar";
 import Composer from "../components/Composer";
 import RuntimeLogDrawer, { RuntimeLogToggle, ThinkingStatus } from "../components/RuntimeLogDrawer";
 
@@ -68,6 +68,7 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   const [report, setReport] = useState<FinalReport | null>(null);
   const [qaById, setQaById] = useState<Record<string, QaAnswer>>({});
   const [activity, setActivity] = useState<RunActivity | null>(null);
+  const [verification, setVerification] = useState<VerificationProgress | null>(null);
   const [correction, setCorrection] = useState<string | null>(null);
   const [daihonHeadline, setDaihonHeadline] = useState<string | null>(null);
   const [input, setInput] = useState("");
@@ -183,12 +184,16 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             if (p.project_id !== project.id) return;
             const current = planRef.current;
             if (current?.id === p.id || relevant(p, sessionRef.current)) adoptPlan(p);
-            if (!RUNNING.has(p.status)) setActivity(null);
+            if (!RUNNING.has(p.status)) {
+              setActivity(null);
+              setVerification(null);
+            }
             return;
           }
           case "step_started":
             if (planRef.current?.id !== event.plan_id) return;
             setRunState((prev) => (prev ? { ...prev, running: true, can_resume: false } : prev));
+            setVerification(null);
             setActivity({
               planId: event.plan_id,
               position: event.position,
@@ -199,6 +204,41 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             return;
           case "step_finished":
             if (planRef.current?.id === event.plan_id) setActivity(null);
+            return;
+          case "verification_command_started":
+            if (planRef.current?.id !== event.plan_id) return;
+            setVerification((prev) => ({
+              planId: event.plan_id,
+              total: event.total,
+              current: {
+                index: event.index,
+                total: event.total,
+                command: event.command,
+                purpose: event.purpose,
+              },
+              results: prev && prev.planId === event.plan_id && event.index > 1 ? prev.results : [],
+            }));
+            return;
+          case "verification_command_finished":
+            if (planRef.current?.id !== event.plan_id) return;
+            setVerification((prev) => {
+              const prevResults = prev && prev.planId === event.plan_id ? prev.results : [];
+              return {
+                planId: event.plan_id,
+                total: event.total,
+                current: null,
+                results: [...prevResults, event.result],
+              };
+            });
+            return;
+          case "verification_finished":
+            if (planRef.current?.id !== event.plan_id) return;
+            setVerification({
+              planId: event.plan_id,
+              total: event.results.length,
+              current: null,
+              results: event.results,
+            });
             return;
           case "daihon_checked":
             if (planRef.current?.id === event.plan_id) setDaihonHeadline(event.headline);
@@ -225,12 +265,14 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             if (planRef.current?.id !== event.plan_id) return;
             setReport(event.report);
             setActivity(null);
+            setVerification(null);
             setCorrection(null);
             refreshRunState(event.plan_id);
             return;
           case "plan_failed":
             if (planRef.current?.id !== event.plan_id) return;
             setActivity(null);
+            setVerification(null);
             setNotice(`自律実行が停止しました: ${event.reason}`);
             refreshRunState(event.plan_id);
             return;
@@ -480,7 +522,13 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
 
       <div className="chat-dock">
         {plan && running && (
-          <RunStatusBar plan={plan} activity={activity} correction={correction} daihonHeadline={daihonHeadline} />
+          <RunStatusBar
+            plan={plan}
+            activity={activity}
+            verification={verification}
+            correction={correction}
+            daihonHeadline={daihonHeadline}
+          />
         )}
         {notice && (
           <p className="banner info" role="status">

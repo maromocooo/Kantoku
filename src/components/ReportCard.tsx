@@ -1,8 +1,21 @@
-import { AlertTriangle, CheckCircle2, FolderOpen, PackageCheck, Route, XCircle } from "lucide-react";
-import type { FinalReport } from "../api";
+import { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  PackageCheck,
+  Route,
+  Terminal,
+  Workflow,
+  XCircle,
+} from "lucide-react";
+import type { FinalReport, VerificationResult } from "../api";
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
 import { inline } from "./Markdown";
+import VerificationLogModal, { formatDuration } from "./VerificationLogModal";
 
 const STATUS: Record<string, { label: string; cls: string }> = {
   verified: { label: "検証済み", cls: "ok" },
@@ -10,9 +23,27 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   needs_attention: { label: "要確認あり", cls: "warn" },
 };
 
-/** Final deliverable report: overview, verified commands (copyable), usage. */
+function lastNonEmptyLine(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.length > 0 ? lines[lines.length - 1] : "";
+}
+
+/** Final deliverable report: overview, verified commands with inspectable outputs, usage & Daihon watch. */
 export default function ReportCard({ report }: { report: FinalReport }) {
+  const [logOpen, setLogOpen] = useState(false);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const st = STATUS[report.status] ?? { label: report.status, cls: "neutral" };
+  const allResults: VerificationResult[] = [...report.verified_commands, ...report.failed_commands];
+  const skipped = report.skipped_commands ?? [];
+  const hasInspectableLogs = allResults.length > 0 || skipped.length > 0 || Boolean(report.daihon_watch);
+
+  function toggleOutput(key: string) {
+    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
   return (
     <section className={`report-card report-${st.cls}`} aria-label="完了レポート" data-report-status={report.status}>
       <header className="report-head">
@@ -21,7 +52,15 @@ export default function ReportCard({ report }: { report: FinalReport }) {
           <p className="eyebrow">完了レポート</p>
           <h3>{report.goal}</h3>
         </div>
-        <span className={`status-pill pill-${st.cls}`}>{st.label}</span>
+        <div className="report-head-actions">
+          {hasInspectableLogs && (
+            <button type="button" className="btn ghost verify-log-btn" onClick={() => setLogOpen(true)}>
+              <Terminal size={13} aria-hidden="true" />
+              検証ログを見る
+            </button>
+          )}
+          <span className={`status-pill pill-${st.cls}`}>{st.label}</span>
+        </div>
       </header>
       <p className="report-overview">{report.overview}</p>
       {report.workdir && (
@@ -34,14 +73,47 @@ export default function ReportCard({ report }: { report: FinalReport }) {
         <div className="report-section">
           <h4>実行確認済みのコマンド</h4>
           <ul className="command-list">
-            {report.verified_commands.map((v) => (
-              <li key={v.command} className="command-row">
-                <CheckCircle2 size={14} className="ok-icon" aria-hidden="true" />
-                <code>{v.command}</code>
-                <span className="command-purpose">{v.purpose}</span>
-                <CopyButton text={v.command} label={`${v.command} をコピー`} />
-              </li>
-            ))}
+            {report.verified_commands.map((v, i) => {
+              const key = `ok-${i}-${v.command}`;
+              const hasOutput = Boolean(v.stdout_tail.trim() || v.stderr_tail.trim());
+              const isOpen = Boolean(expanded[key]);
+              return (
+                <li key={key} className="command-item">
+                  <div className="command-row">
+                    <CheckCircle2 size={14} className="ok-icon" aria-hidden="true" />
+                    <code>{v.command}</code>
+                    <span className="command-purpose">{v.purpose}</span>
+                    {v.duration_ms > 0 && <span className="command-dur">{formatDuration(v.duration_ms)}</span>}
+                    {hasOutput && (
+                      <button
+                        type="button"
+                        className="output-toggle-btn"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleOutput(key)}
+                      >
+                        {isOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                        出力
+                      </button>
+                    )}
+                    <CopyButton text={v.command} label={`${v.command} をコピー`} />
+                  </div>
+                  {isOpen && hasOutput && (
+                    <div className="command-output-drawer">
+                      {v.stdout_tail.trim() && (
+                        <pre className="command-output-pre">
+                          <code>{v.stdout_tail.trim()}</code>
+                        </pre>
+                      )}
+                      {v.stderr_tail.trim() && (
+                        <pre className="command-output-pre stderr">
+                          <code>{v.stderr_tail.trim()}</code>
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}
@@ -52,15 +124,77 @@ export default function ReportCard({ report }: { report: FinalReport }) {
             <AlertTriangle size={14} aria-hidden="true" /> 要確認（失敗したコマンド）
           </h4>
           <ul className="command-list">
-            {report.failed_commands.map((v) => (
-              <li key={v.command} className="command-row failed">
-                <XCircle size={14} aria-hidden="true" />
-                <code>{v.command}</code>
-                <span className="command-purpose">exit {v.exit_code ?? "なし"}</span>
-              </li>
-            ))}
+            {report.failed_commands.map((v, i) => {
+              const key = `ng-${i}-${v.command}`;
+              const hasOutput = Boolean(v.stdout_tail.trim() || v.stderr_tail.trim());
+              const isOpen = Boolean(expanded[key]);
+              const preview = lastNonEmptyLine(v.stderr_tail) || lastNonEmptyLine(v.stdout_tail);
+              return (
+                <li key={key} className="command-item">
+                  <div className="command-row failed">
+                    <XCircle size={14} aria-hidden="true" />
+                    <code>{v.command}</code>
+                    <span className="command-purpose">
+                      exit {v.exit_code ?? "なし"}
+                      {v.duration_ms > 0 ? `（${formatDuration(v.duration_ms)}）` : ""}
+                    </span>
+                    {hasOutput && (
+                      <button
+                        type="button"
+                        className="output-toggle-btn failed"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleOutput(key)}
+                      >
+                        {isOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                        詳細
+                      </button>
+                    )}
+                    <CopyButton text={v.command} label={`${v.command} をコピー`} />
+                  </div>
+                  {!isOpen && preview && <p className="command-error-preview">{preview}</p>}
+                  {isOpen && hasOutput && (
+                    <div className="command-output-drawer">
+                      {v.stderr_tail.trim() && (
+                        <pre className="command-output-pre stderr">
+                          <code>{v.stderr_tail.trim()}</code>
+                        </pre>
+                      )}
+                      {v.stdout_tail.trim() && (
+                        <pre className="command-output-pre">
+                          <code>{v.stdout_tail.trim()}</code>
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
+      )}
+
+      {report.daihon_watch && (
+        <div className="report-section">
+          <div className="run-note daihon report-daihon-watch" data-testid="report-daihon-watch">
+            <span className="run-note-icon" aria-hidden="true">
+              <Workflow size={13} />
+            </span>
+            <div className="run-note-body">
+              <span className="run-note-label">Daihon 見張り:</span> {inline(report.daihon_watch)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {skipped.length > 0 && (
+        <details className="report-section report-skipped">
+          <summary>自動実行しなかったコマンド（{skipped.length}）</summary>
+          <ul>
+            {skipped.map((s, i) => (
+              <li key={i}>{inline(s)}</li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {(report.usage_steps.length > 0 || report.usage_commands.length > 0) && (
@@ -111,6 +245,14 @@ export default function ReportCard({ report }: { report: FinalReport }) {
           </ul>
         </details>
       )}
+
+      <VerificationLogModal
+        open={logOpen}
+        results={allResults}
+        skippedCommands={skipped}
+        daihonWatch={report.daihon_watch}
+        onClose={() => setLogOpen(false)}
+      />
     </section>
   );
 }

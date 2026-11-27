@@ -550,6 +550,21 @@ export type OrchestratorEvent =
     }
   | { type: "daihon_sync_failed"; plan_id: string; reason: string }
   | { type: "course_correction_issued"; correction: CourseCorrection }
+  | {
+      type: "verification_command_started";
+      plan_id: string;
+      index: number;
+      total: number;
+      command: string;
+      purpose: string;
+    }
+  | {
+      type: "verification_command_finished";
+      plan_id: string;
+      index: number;
+      total: number;
+      result: VerificationResult;
+    }
   | { type: "verification_finished"; plan_id: string; results: VerificationResult[] }
   | { type: "plan_completed"; plan_id: string; report: FinalReport }
   | { type: "plan_failed"; plan_id: string; reason: string }

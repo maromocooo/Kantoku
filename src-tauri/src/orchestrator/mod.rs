@@ -186,6 +186,19 @@ pub enum OrchestratorEvent {
     /// Automatic Daihon registration failed; the approval itself stands.
     DaihonSyncFailed { plan_id: String, reason: String },
     CourseCorrectionIssued { correction: CourseCorrection },
+    VerificationCommandStarted {
+        plan_id: String,
+        index: usize,
+        total: usize,
+        command: String,
+        purpose: String,
+    },
+    VerificationCommandFinished {
+        plan_id: String,
+        index: usize,
+        total: usize,
+        result: VerificationResult,
+    },
     VerificationFinished {
         plan_id: String,
         results: Vec<VerificationResult>,
@@ -1108,7 +1121,7 @@ impl Orchestrator {
 
         // Verification (+ one fix-up round when something fails).
         self.set_status(&plan, PlanStatus::Verifying)?;
-        let (mut results, mut skipped) = self.verify(&plan, &root)?;
+        let (mut results, mut skipped, mut manual_usage) = self.verify(&plan, &root)?;
         let mut fix_rounds = 0;
         while results.iter().any(|r| !r.success) && fix_rounds < self.config.max_fix_rounds {
             fix_rounds += 1;
@@ -1139,7 +1152,7 @@ impl Orchestrator {
             {
                 return self.fail_plan(&plan, &session_id, &reason, corrections);
             }
-            (results, skipped) = self.verify(&plan, &root)?;
+            (results, skipped, manual_usage) = self.verify(&plan, &root)?;
         }
 
         let watch_note = if self.config.daihon_watch_after_plan {
@@ -1148,7 +1161,7 @@ impl Orchestrator {
             None
         };
 
-        let report = self.compose_report(plan_id, &results, &skipped, &corrections, watch_note)?;
+        let report = self.compose_report(plan_id, &results, &skipped, &manual_usage, &corrections, watch_note)?;
         let final_status = if report.status == "verified" || report.status == "unverified" {
             PlanStatus::Completed
         } else {
@@ -1598,30 +1611,82 @@ impl Orchestrator {
         Ok((verify, usage))
     }
 
-    /// Run the validated verification commands. Commands that fail the
-    /// safety check (shell metacharacters, programs outside the workdir or
-    /// the allow-list) are returned as skipped and never executed.
-    fn verify(&self, plan: &Plan, root: &Path) -> Result<(Vec<VerificationResult>, Vec<String>)> {
+    /// Run the validated verification commands one by one, streaming start and
+    /// completion events in real time so the UI shows live verification
+    /// progress. Interactive / long-running usage commands are separated into
+    /// `manual_usage` instead of timing out during unattended verification.
+    fn verify(&self, plan: &Plan, root: &Path) -> Result<(Vec<VerificationResult>, Vec<String>, Vec<String>)> {
         let plan = self.db(|s| s.get_plan(&plan.id))?;
         let details = PlanDetails::from_plan(&plan);
         let (wv, wu) = self.plan_marker_commands(&plan)?;
-        let (cmds, rejected) =
-            verify::collect_commands(&details.verification_commands, &wv, &details.usage_commands, &wu, root);
-        self.logger.info("verify", format!("検証コマンドを {} 件実行します", cmds.len()));
-        for r in &rejected {
+        let collected =
+            verify::collect_commands_detailed(&details.verification_commands, &wv, &details.usage_commands, &wu, root);
+        let total = collected.commands.len();
+        self.logger.info("verify", format!("検証コマンドを {total} 件実行します"));
+        for r in &collected.rejected {
             self.logger.warn("verify", format!("安全確認で未実行: `{}` — {}", r.command, r.reason));
         }
-        let results = verify::run_commands(&cmds, root, self.config.verify_timeout, self.config.usage_timeout);
-        for r in &results {
+        for m in &collected.manual_usage {
+            self.logger.info("verify", format!("手動確認用（自動実行対象外）: `{}` — {}", m.command, m.reason));
+        }
+        let mut results = Vec::with_capacity(total);
+        for (idx, cmd) in collected.commands.iter().enumerate() {
+            let index = idx + 1;
+            self.logger.info(
+                "verify",
+                format!("検証中 ({index}/{total}): `{}`（{}）", cmd.command, cmd.purpose),
+            );
+            self.emit(OrchestratorEvent::VerificationCommandStarted {
+                plan_id: plan.id.clone(),
+                index,
+                total,
+                command: cmd.command.clone(),
+                purpose: cmd.purpose.clone(),
+            });
+            let r = verify::run_command(cmd, root, self.config.verify_timeout, self.config.usage_timeout);
             let took = Duration::from_millis(r.duration_ms);
+            let err_hint = if r.success {
+                String::new()
+            } else {
+                r.stderr_tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .or_else(|| r.stdout_tail.lines().rev().find(|l| !l.trim().is_empty()))
+                    .map(|l| format!(" — {}", l.trim()))
+                    .unwrap_or_default()
+            };
             self.logger.log(
                 if r.success { LogLevel::Info } else { LogLevel::Error },
                 "verify",
-                format!("`{}` → exit {:?}（{}）", r.command, r.exit_code, secs(took)),
+                format!(
+                    "({index}/{total}) `{}` → exit {:?}（{}）{err_hint}",
+                    r.command,
+                    r.exit_code,
+                    secs(took)
+                ),
                 Some(took),
             );
+            self.emit(OrchestratorEvent::VerificationCommandFinished {
+                plan_id: plan.id.clone(),
+                index,
+                total,
+                result: r.clone(),
+            });
+            results.push(r);
         }
-        let skipped: Vec<String> = rejected.iter().map(|r| format!("`{}` — {}", r.command, r.reason)).collect();
+        let mut skipped: Vec<String> = collected
+            .rejected
+            .iter()
+            .map(|r| format!("`{}` — {}", r.command, r.reason))
+            .collect();
+        skipped.extend(
+            collected
+                .manual_usage
+                .iter()
+                .map(|m| format!("`{}` — 手動確認用: {}", m.command, m.reason)),
+        );
+        let manual_usage: Vec<String> = collected.manual_usage.into_iter().map(|m| m.command).collect();
         let ok = results.iter().filter(|r| r.success).count();
         self.log_event(
             &plan.project_id,
@@ -1631,7 +1696,7 @@ impl Orchestrator {
             &format!(
                 "成果物の自動検証: {ok}/{} 成功{}",
                 results.len(),
-                if skipped.is_empty() { String::new() } else { format!("（安全確認で未実行 {} 件）", skipped.len()) }
+                if skipped.is_empty() { String::new() } else { format!("（未実行 {} 件）", skipped.len()) }
             ),
             Some(json!({"results": results, "skipped": skipped})),
         )?;
@@ -1639,7 +1704,7 @@ impl Orchestrator {
             plan_id: plan.id.clone(),
             results: results.clone(),
         });
-        Ok((results, skipped))
+        Ok((results, skipped, manual_usage))
     }
 
     fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<String> {
@@ -1694,6 +1759,7 @@ impl Orchestrator {
         plan_id: &str,
         results: &[VerificationResult],
         skipped: &[String],
+        manual_usage: &[String],
         corrections: &[CourseCorrection],
         daihon_watch: Option<String>,
     ) -> Result<FinalReport> {
@@ -1727,10 +1793,11 @@ impl Orchestrator {
             .usage_commands
             .iter()
             .chain(worker_usage.iter())
-            .filter(|c| verified.iter().any(|v| v.command == c.trim()))
+            .filter(|c| verified.iter().any(|v| v.command == c.trim()) || manual_usage.iter().any(|m| m == c.trim()))
             .fold(Vec::new(), |mut acc, c| {
-                if !acc.contains(&c.trim().to_string()) {
-                    acc.push(c.trim().to_string());
+                let trimmed = c.trim().to_string();
+                if !acc.contains(&trimmed) {
+                    acc.push(trimmed);
                 }
                 acc
             });

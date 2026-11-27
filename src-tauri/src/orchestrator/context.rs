@@ -216,7 +216,7 @@ pub fn build_worker_prompt(
         "\n## 報告ルール\n\
          - このステップの範囲外の作業（脇道・周辺の最適化）はしないこと。\n\
          - 最後に `KANTOKU_SUMMARY: <何をしたかの1行要約>` を出力すること。\n\
-         - 成果物を検証するコマンドがあれば `KANTOKU_VERIFY: <command>`、使い方の実行例があれば `KANTOKU_USAGE: <command>` を出力すること（作業ディレクトリで実行できる形）。\n",
+         - 自動実行できるテスト・非対話検証コマンドがあれば `KANTOKU_VERIFY: <command>`、ユーザーが使う実行例があれば `KANTOKU_USAGE: <command>` を出力すること（録音や常駐など対話的・長時間コマンドは `KANTOKU_VERIFY:` に入れないこと）。\n",
     );
     out
 }
