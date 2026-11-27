@@ -43,6 +43,7 @@ use crate::memory::{
     WorkerRun, WorkerRunCompletion,
 };
 use crate::process::tail_lines;
+use crate::runtime_log::{secs, LogLevel, RuntimeLogEntry, RuntimeLogger};
 use crate::settings::KantokuSettings;
 use crate::workers::{
     run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
@@ -191,6 +192,9 @@ pub enum OrchestratorEvent {
     },
     PlanCompleted { plan_id: String, report: FinalReport },
     PlanFailed { plan_id: String, reason: String },
+    /// One line of the behind-the-scenes runtime log (process launches,
+    /// heartbeats, stderr, exits) — shown in the chat's runtime-log drawer.
+    RuntimeLog { entry: RuntimeLogEntry },
 }
 
 pub trait ProgressSink: Send + Sync {
@@ -294,6 +298,7 @@ pub struct Orchestrator {
     workers: WorkerSet,
     config: OrchestratorConfig,
     sink: Arc<dyn ProgressSink>,
+    logger: RuntimeLogger,
 }
 
 const RECALL_LIMIT: usize = 6;
@@ -312,11 +317,18 @@ impl Orchestrator {
             workers,
             config,
             sink: Arc::new(NullSink),
+            logger: RuntimeLogger::disabled(),
         }
     }
 
     pub fn with_sink(mut self, sink: Arc<dyn ProgressSink>) -> Self {
         self.sink = sink;
+        self
+    }
+
+    /// Report worker / `daihon` / verification activity to the runtime log.
+    pub fn with_runtime_logger(mut self, logger: RuntimeLogger) -> Self {
+        self.logger = logger;
         self
     }
 
@@ -420,7 +432,29 @@ impl Orchestrator {
         if !root.is_dir() {
             return None;
         }
-        self.daihon_client(root).snapshot().ok()
+        let started = std::time::Instant::now();
+        self.logger.info("daihon", format!("daihon: シナリオ状態を取得中（{}）", root.display()));
+        match self.daihon_client(root).snapshot() {
+            Ok(snap) => {
+                let took = started.elapsed();
+                self.logger.log(
+                    LogLevel::Info,
+                    "daihon",
+                    format!("daihon: 状態取得完了（シナリオ {} 件・{}）", snap.scenarios.len(), secs(took)),
+                    Some(took),
+                );
+                Some(snap)
+            }
+            Err(e) => {
+                self.logger.log(
+                    LogLevel::Warn,
+                    "daihon",
+                    format!("daihon: 状態を取得できませんでした: {e}"),
+                    Some(started.elapsed()),
+                );
+                None
+            }
+        }
     }
 
     fn daihon_brief_for(&self, root: Option<&str>) -> Option<DaihonBrief> {
@@ -431,10 +465,29 @@ impl Orchestrator {
     /// and remember the scenario id in the plan details.
     fn sync_plan_to_daihon(&self, plan: &Plan, root: &Path) -> std::result::Result<(Plan, DaihonSyncResult), String> {
         let mut details = PlanDetails::from_plan(plan);
-        let result = self
-            .daihon_client(root)
-            .sync_approved_plan(plan, &details)
-            .map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        self.logger.info("daihon", "daihon: 承認済みプランを台本へ登録中…");
+        let result = match self.daihon_client(root).sync_approved_plan(plan, &details) {
+            Ok(r) => {
+                let took = started.elapsed();
+                self.logger.log(
+                    LogLevel::Info,
+                    "daihon",
+                    format!("daihon: 台本登録完了 `{}`（{}）", r.scenario_id, secs(took)),
+                    Some(took),
+                );
+                r
+            }
+            Err(e) => {
+                self.logger.log(
+                    LogLevel::Error,
+                    "daihon",
+                    format!("daihon: 台本登録に失敗: {e}"),
+                    Some(started.elapsed()),
+                );
+                return Err(e.to_string());
+            }
+        };
         details.daihon_scenario_id = Some(result.scenario_id.clone());
         let plan = self
             .db(|s| {
@@ -526,6 +579,11 @@ impl Orchestrator {
         let session = self.ensure_session(project_id, session_id)?;
         let pending = self.pending_plan(project_id)?;
         let intent = classify_intent(text, pending.is_some());
+        let received = std::time::Instant::now();
+        self.logger.info(
+            "orchestrator",
+            format!("メッセージ受信: {} として処理を開始（俯瞰エージェント: {}）", intent_label(&intent), self.brain.name()),
+        );
 
         let mut extracted_decisions = Vec::new();
         let mut extracted_terms = Vec::new();
@@ -596,6 +654,13 @@ impl Orchestrator {
             reply_text.push_str(&format!("\n\n> ℹ️ {n}"));
         }
         let reply = self.post(&session.id, reply_kind, &reply_text)?;
+        let took = received.elapsed();
+        self.logger.log(
+            LogLevel::Info,
+            "orchestrator",
+            format!("応答完了（{}）", secs(took)),
+            Some(took),
+        );
         Ok(ChatResponse {
             session_id: session.id,
             intent,
@@ -786,6 +851,7 @@ impl Orchestrator {
         let details = PlanDetails {
             verification_commands: draft.verification_commands.clone(),
             usage_commands: draft.usage_commands.clone(),
+            command_purposes: draft.command_purposes.clone(),
             deliverable: draft.deliverable.clone(),
             memory_references: draft.memory_references.clone(),
             related_memories: memories,
@@ -1230,6 +1296,18 @@ impl Orchestrator {
                 attempt: attempt + 1,
             });
 
+            let worker_source = format!("worker:{worker}");
+            self.logger.info(
+                &worker_source,
+                format!(
+                    "作業エージェント {worker} 起動: Step {}/{}「{}」（試行 {} / タイムアウト {}s）",
+                    step.position,
+                    total,
+                    step.title,
+                    attempt + 1,
+                    self.config.worker_timeout.as_secs()
+                ),
+            );
             let result = run_worker(
                 runner.as_ref(),
                 &WorkerTask {
@@ -1239,6 +1317,37 @@ impl Orchestrator {
                     timeout: self.config.worker_timeout,
                 },
             );
+            let took = Duration::from_millis(result.duration_ms);
+            if result.success {
+                self.logger.log(
+                    LogLevel::Info,
+                    &worker_source,
+                    format!(
+                        "作業エージェント {worker} 完了: exit {:?}（{}・変更 {} ファイル）",
+                        result.exit_code,
+                        secs(took),
+                        result.changed_files.len()
+                    ),
+                    Some(took),
+                );
+            } else {
+                let tail = result
+                    .spawn_error
+                    .clone()
+                    .unwrap_or_else(|| tail_lines(&result.stderr, 3));
+                self.logger.log(
+                    LogLevel::Error,
+                    &worker_source,
+                    format!(
+                        "作業エージェント {worker} {}: exit {:?}（{}）{}",
+                        if result.timed_out { "タイムアウト" } else { "失敗" },
+                        result.exit_code,
+                        secs(took),
+                        if tail.is_empty() { String::new() } else { format!(" — {tail}") }
+                    ),
+                    Some(took),
+                );
+            }
             self.db(|s| {
                 s.complete_worker_run(
                     &run.id,
@@ -1455,7 +1564,20 @@ impl Orchestrator {
         let (wv, wu) = self.plan_marker_commands(&plan)?;
         let (cmds, rejected) =
             verify::collect_commands(&details.verification_commands, &wv, &details.usage_commands, &wu, root);
+        self.logger.info("verify", format!("検証コマンドを {} 件実行します", cmds.len()));
+        for r in &rejected {
+            self.logger.warn("verify", format!("安全確認で未実行: `{}` — {}", r.command, r.reason));
+        }
         let results = verify::run_commands(&cmds, root, self.config.verify_timeout, self.config.usage_timeout);
+        for r in &results {
+            let took = Duration::from_millis(r.duration_ms);
+            self.logger.log(
+                if r.success { LogLevel::Info } else { LogLevel::Error },
+                "verify",
+                format!("`{}` → exit {:?}（{}）", r.command, r.exit_code, secs(took)),
+                Some(took),
+            );
+        }
         let skipped: Vec<String> = rejected.iter().map(|r| format!("`{}` — {}", r.command, r.reason)).collect();
         let ok = results.iter().filter(|r| r.success).count();
         self.log_event(
@@ -1478,10 +1600,25 @@ impl Orchestrator {
     }
 
     fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<String> {
+        let started = std::time::Instant::now();
+        self.logger.info(
+            "daihon",
+            format!("daihon watch 実行中…{}", focus.map(|f| format!("（対象: {f}）")).unwrap_or_default()),
+        );
         let outcome = self.daihon_client(root).watch(&WatchOptions {
             scenario: focus.map(str::to_string),
             dry_run_notify: true,
         });
+        let took = started.elapsed();
+        match &outcome {
+            Ok(o) => self.logger.log(
+                if o.exit_code == Some(0) { LogLevel::Info } else { LogLevel::Warn },
+                "daihon",
+                format!("daihon watch 完了: exit {:?}（{}）", o.exit_code, secs(took)),
+                Some(took),
+            ),
+            Err(e) => self.logger.log(LogLevel::Error, "daihon", format!("daihon watch エラー: {e}"), Some(took)),
+        };
         let note = match outcome {
             Ok(o) => {
                 let runs: Vec<String> = o
@@ -1597,6 +1734,16 @@ impl Orchestrator {
         };
         report.render_markdown();
         Ok(report)
+    }
+}
+
+fn intent_label(i: &Intent) -> &'static str {
+    match i {
+        Intent::MemoryQuestion => "記憶への質問",
+        Intent::ApprovePlan => "プランの承認",
+        Intent::DevRequest => "開発の要望（プラン作成）",
+        Intent::RefinePlan => "プランの修正",
+        Intent::Chat => "会話",
     }
 }
 

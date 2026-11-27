@@ -4,13 +4,21 @@ const AGENT_LABEL: Record<string, string> = {
   agy: "agy",
 };
 
-/** Colour-coded badge for a worker agent (claude / codex / agy). */
-export default function AgentBadge({ agent }: { agent: string | null | undefined }) {
+/**
+ * Colour-coded badge for a worker agent (claude / codex / agy). With `role`
+ * (e.g. `担当`) it reads `担当: claude`, making the division of labour explicit.
+ */
+export default function AgentBadge({ agent, role }: { agent: string | null | undefined; role?: string }) {
   const key = agent && AGENT_LABEL[agent] ? agent : "none";
+  const name = agent ?? "未割当";
   return (
-    <span className={`agent-badge agent-${key}`} data-agent={key}>
+    <span
+      className={`agent-badge agent-${key}${role ? " with-role" : ""}`}
+      data-agent={key}
+      title={role ? `${role}エージェント: ${name}` : undefined}
+    >
       <span className="agent-dot" aria-hidden="true" />
-      {agent ?? "未割当"}
+      {role ? `${role}: ${name}` : name}
     </span>
   );
 }

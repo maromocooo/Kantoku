@@ -9,6 +9,8 @@ import {
   type Plan,
   type Project,
   type QaAnswer,
+  type RuntimeLogEntry,
+  RUNTIME_LOG_CAPACITY,
 } from "../api";
 import Markdown from "../components/Markdown";
 import PlanCard from "../components/PlanCard";
@@ -16,6 +18,7 @@ import CitationCards from "../components/CitationCards";
 import ReportCard from "../components/ReportCard";
 import RunStatusBar, { type RunActivity } from "../components/RunStatusBar";
 import Composer from "../components/Composer";
+import RuntimeLogDrawer, { RuntimeLogToggle, ThinkingStatus } from "../components/RuntimeLogDrawer";
 
 interface Props {
   api: KantokuApi;
@@ -70,6 +73,13 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   const [approving, setApproving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Behind-the-scenes runtime log (drawer closed by default).
+  const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
+  const [logsOpen, setLogsOpen] = useState(false);
+  // The in-flight send: when it started and the last log id before it.
+  const [pending, setPending] = useState<{ startedAt: number; logMark: number } | null>(null);
+  const [failedDraft, setFailedDraft] = useState<string | null>(null);
+  const logsRef = useRef<RuntimeLogEntry[]>([]);
   // The session in use: the prop, or the one the backend opened on first send.
   const [currentSession, setCurrentSession] = useState<string | null>(sessionId);
   const sessionRef = useRef(sessionId);
@@ -78,6 +88,24 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
 
   sessionRef.current = currentSession;
   planRef.current = plan;
+  logsRef.current = logs;
+
+  // Runtime log entries recorded before this view mounted.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getRuntimeLogs()
+      .then((initial) => {
+        if (cancelled) return;
+        setLogs((prev) => mergeLogs(initial, prev));
+      })
+      .catch(() => {
+        /* runtime log unavailable */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
 
   useEffect(() => {
     setCurrentSession(sessionId);
@@ -176,6 +204,9 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             setActivity(null);
             setNotice(`自律実行が停止しました: ${event.reason}`);
             return;
+          case "runtime_log":
+            setLogs((prev) => mergeLogs(prev, [event.entry]));
+            return;
           default:
             return;
         }
@@ -201,28 +232,60 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   async function send(text?: string) {
     const content = (text ?? input).trim();
     if (!content || busy) return;
+    // Optimistic: clear the input and show the user's bubble immediately.
+    const tempId = `pending-${Date.now()}`;
+    const optimistic: Message = {
+      id: tempId,
+      session_id: currentSession ?? "",
+      role: "user",
+      kind: "chat",
+      content,
+      created_at: new Date().toISOString(),
+    };
+    const wasEmpty = messages.length === 0;
+    setInput("");
+    setMessages((prev) => [...prev, optimistic]);
+    const mark = logsRef.current.length ? logsRef.current[logsRef.current.length - 1].id : 0;
+    setPending({ startedAt: Date.now(), logMark: mark });
     setBusy(true);
     setError(null);
     setNotice(null);
+    setFailedDraft(null);
     try {
       const resp = await api.sendMessage(project.id, currentSession, content);
       sessionRef.current = resp.session_id;
       setCurrentSession(resp.session_id);
       setMessages((prev) => {
-        const next = [...prev];
-        for (const m of [resp.user_message, resp.reply]) if (!next.some((x) => x.id === m.id)) next.push(m);
+        const confirmed = prev.some((x) => x.id === resp.user_message.id);
+        const next = confirmed
+          ? prev.filter((x) => x.id !== tempId)
+          : prev.map((x) => (x.id === tempId ? resp.user_message : x));
+        if (!next.some((x) => x.id === resp.reply.id)) next.push(resp.reply);
         return next;
       });
       const qa = resp.qa;
       if (qa) setQaById((prev) => ({ ...prev, [resp.reply.id]: qa }));
       if (resp.plan) adoptPlan(resp.plan);
       if (resp.notices?.length) setNotice(resp.notices.join(" / "));
-      setInput("");
-      if (resp.session_id !== currentSession || messages.length === 0) onSessionUsed?.(resp.session_id);
+      if (resp.session_id !== currentSession || wasEmpty) onSessionUsed?.(resp.session_id);
     } catch (e) {
+      // Take the optimistic bubble back and keep the text for a resend.
+      setMessages((prev) => prev.filter((x) => x.id !== tempId));
+      setInput((cur) => (cur.trim() ? cur : content));
+      setFailedDraft(content);
       setError(errorText(e));
     } finally {
       setBusy(false);
+      setPending(null);
+    }
+  }
+
+  async function clearLogs() {
+    setLogs([]);
+    try {
+      await api.clearRuntimeLogs();
+    } catch {
+      /* the local view is cleared either way */
     }
   }
 
@@ -248,6 +311,8 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   const planAnchored = plan !== null && lastPlanIdx >= 0;
   const running = plan !== null && RUNNING.has(plan.status);
   const other = projects.find((p) => p.id !== project.id);
+  const errorCount = logs.filter((l) => l.level === "error").length;
+  const latestLog = pending ? [...logs].reverse().find((l) => l.id > pending.logMark) ?? null : null;
 
   function renderMessage(m: Message, index: number): ReactNode {
     const isUser = m.role === "user";
@@ -332,15 +397,13 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
                 </div>
               </li>
             )}
-            {busy && (
+            {busy && pending && (
               <li className="msg from-overseer pending" aria-label="応答を待っています">
                 <div className="avatar" aria-hidden="true">
                   監
                 </div>
-                <div className="typing">
-                  <span />
-                  <span />
-                  <span />
+                <div className="msg-content">
+                  <ThinkingStatus startedAt={pending.startedAt} latest={latestLog} onOpenLogs={() => setLogsOpen(true)} />
                 </div>
               </li>
             )}
@@ -358,15 +421,24 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
           </p>
         )}
         {error && (
-          <p className="banner error" role="alert">
-            {error}
-          </p>
+          <div className="banner error" role="alert">
+            <span>{error}</span>
+            {failedDraft && !busy && (
+              <button type="button" className="banner-action" onClick={() => void send(failedDraft)}>
+                再送する
+              </button>
+            )}
+          </div>
         )}
+        <RuntimeLogDrawer open={logsOpen} logs={logs} onClose={() => setLogsOpen(false)} onClear={() => void clearLogs()} />
         <Composer
           value={input}
           onChange={setInput}
           onSubmit={() => void send()}
           busy={busy}
+          accessory={
+            <RuntimeLogToggle open={logsOpen} errorCount={errorCount} onToggle={() => setLogsOpen((v) => !v)} />
+          }
           placeholder="作りたい物や質問を入力（例: 〜が欲しい / 〇〇プロジェクトの△△ってどういう意味だっけ？）"
         />
       </div>
@@ -422,6 +494,14 @@ function ActivityLog({ messages }: { messages: Message[] }) {
       )}
     </li>
   );
+}
+
+/** Merge runtime log entries by id (oldest first, capped like the backend). */
+function mergeLogs(a: RuntimeLogEntry[], b: RuntimeLogEntry[]): RuntimeLogEntry[] {
+  const byId = new Map<number, RuntimeLogEntry>();
+  for (const e of [...a, ...b]) byId.set(e.id, e);
+  const merged = [...byId.values()].sort((x, y) => x.id - y.id);
+  return merged.length > RUNTIME_LOG_CAPACITY ? merged.slice(merged.length - RUNTIME_LOG_CAPACITY) : merged;
 }
 
 function findLastIndex<T>(arr: T[], pred: (v: T) => boolean): number {

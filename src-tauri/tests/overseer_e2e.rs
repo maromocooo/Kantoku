@@ -663,3 +663,53 @@ fn in_memory_mock_workers_drive_the_same_flow() {
 
 #[allow(dead_code)]
 fn _assert_runner_object_safe(_: &dyn WorkerRunner) {}
+
+// ---------------------------------------------------------------------------
+// Behind-the-scenes runtime log (chat "実行ログ" drawer)
+// ---------------------------------------------------------------------------
+
+/// A chat message and an autonomous run through `AppState` record runtime
+/// log lines in the ring buffer and emit them as `RuntimeLog` events, and
+/// `clear_runtime_logs` empties the buffer.
+#[test]
+fn runtime_log_records_and_emits_orchestrator_worker_and_daihon_activity() {
+    let e = E2e::new();
+    let state = AppState::new(MemoryStore::open(&e.db).unwrap(), &e.state_dir)
+        .with_overrides(Some(mock_brain()), Some(e.cli_workers()));
+    let project = state
+        .create_project("greet", Some(&e.root.to_string_lossy()), None)
+        .unwrap();
+    let sink = Arc::new(CollectingSink::new());
+    let resp = state.send_message(&project.id, None, REQUEST, sink.clone()).unwrap();
+    let plan = resp.plan.unwrap();
+
+    let logs = state.get_runtime_logs();
+    assert!(logs[0].message.starts_with("メッセージ受信: 開発の要望（プラン作成）"), "{logs:?}");
+    assert!(logs.iter().any(|l| l.source == "orchestrator" && l.message.starts_with("応答完了")));
+    let emitted: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            OrchestratorEvent::RuntimeLog { entry } => Some(entry),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted.len(), logs.len(), "every entry is pushed to the UI too");
+    let json = serde_json::to_value(OrchestratorEvent::RuntimeLog { entry: logs[0].clone() }).unwrap();
+    assert_eq!(json["type"], "runtime_log");
+    assert_eq!(json["entry"]["level"], "info");
+
+    state.approve_plan(&plan.id, false, sink.clone()).unwrap();
+    let outcome = state.run_plan_blocking(&plan.id, sink.clone()).unwrap();
+    assert_eq!(outcome.plan.status, "completed", "{:?}", outcome.failure);
+    let logs = state.get_runtime_logs();
+    let msgs: Vec<&str> = logs.iter().map(|l| l.message.as_str()).collect();
+    assert!(msgs.iter().any(|m| m.starts_with("作業エージェント claude 起動: Step 1/3")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.starts_with("作業エージェント codex 完了: exit Some(0)")), "{msgs:?}");
+    assert!(logs.iter().any(|l| l.source == "daihon" && l.message.starts_with("daihon: 状態取得完了")));
+    assert!(logs.iter().any(|l| l.source == "verify" && l.message.starts_with("検証コマンドを")));
+    assert!(logs.len() <= kantoku_lib::runtime_log::RUNTIME_LOG_CAPACITY);
+
+    state.clear_runtime_logs();
+    assert!(state.get_runtime_logs().is_empty());
+}

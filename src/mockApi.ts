@@ -32,7 +32,10 @@ import type {
   SettingsView,
   WorkerKind,
   WorkerRun,
+  RuntimeLogEntry,
+  RuntimeLogLevel,
 } from "./api";
+import { RUNTIME_LOG_CAPACITY } from "./api";
 
 export interface MockOptions {
   /** Delay between simulated autonomous-run events (ms). */
@@ -552,6 +555,7 @@ function makePlan(projectId: string, sessionId: string, request: string): Plan {
     details_json: JSON.stringify({
       verification_commands: ["npm test", "npm run build"],
       usage_commands: ["npm start"],
+      command_purposes: { "npm test": "追加したユニットテストがすべて通ることを確かめる" },
       deliverable: goal,
     }),
     steps,
@@ -583,6 +587,16 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
   const emit = (e: OrchestratorEvent) => listeners.forEach((l) => l(e));
   const later = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+  // Mirror of the backend's runtime-log ring buffer (`get_runtime_logs`).
+  const runtimeLogs: RuntimeLogEntry[] = [];
+  let runtimeLogId = 0;
+  const log = (level: RuntimeLogLevel, source: string, message: string, elapsed: number | null = null) => {
+    runtimeLogId += 1;
+    const entry: RuntimeLogEntry = { id: runtimeLogId, timestamp: iso(), level, source, message, elapsed_secs: elapsed };
+    runtimeLogs.push(entry);
+    while (runtimeLogs.length > RUNTIME_LOG_CAPACITY) runtimeLogs.shift();
+    emit({ type: "runtime_log", entry: clone(entry) });
+  };
 
   const project = (id: string) => {
     const p = data.projects.find((x) => x.id === id);
@@ -684,6 +698,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         routing_reason: step.routing_reason ?? "",
         attempt: step.attempts,
       });
+      log("info", `worker:${step.assigned_agent ?? "claude"}`, `作業エージェント ${step.assigned_agent ?? "claude"} 起動: Step ${step.position}/${plan.steps.length}「${step.title}」（試行 ${step.attempts}）`);
       touchPlan(plan);
       await later(delay);
       if (step.position === 2) {
@@ -708,6 +723,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       }
       step.status = "completed";
       step.result_summary = `${step.title} を完了`;
+      log("info", `worker:${step.assigned_agent ?? "claude"}`, `作業エージェント ${step.assigned_agent ?? "claude"} 完了: exit Some(0)（${(delay / 1000).toFixed(1)}s）`, delay / 1000);
       data.workerRuns.push({
         id: uid("wr"),
         project_id: plan.project_id,
@@ -893,6 +909,12 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async sendMessage(projectId, sessionId, content) {
       project(projectId);
+      const b = data.settings.brain;
+      log("info", "orchestrator", "メッセージ受信: 俯瞰エージェントへ問い合わせます");
+      if (b.provider === "cli") {
+        log("info", `overseer/cli:${b.cli_kind}`, `CLI 起動: ${b.cli_binary} -p --model ${b.cli_model} --effort ${b.cli_effort}（タイムアウト: ${b.cli_timeout_secs}s）`);
+        log("info", `overseer/cli:${b.cli_kind}`, "CLI 完了: exit 0（0.1s）", 0.1);
+      }
       const session = ensureSession(projectId, sessionId);
       const pending = [...data.plans].reverse().find((p) => p.project_id === projectId && p.status === "planning");
       let intent = "chat";
@@ -1054,6 +1076,12 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async getContextGraph(filter = null) {
       return applyGraphFilter(buildMockGraph(data), filter);
+    },
+    async getRuntimeLogs() {
+      return clone(runtimeLogs);
+    },
+    async clearRuntimeLogs() {
+      runtimeLogs.length = 0;
     },
     async getSettings() {
       return view(data.settings);

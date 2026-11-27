@@ -3,7 +3,7 @@
 //! child would leave the pipes open and hang the readers).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -70,7 +70,7 @@ impl CommandSpec {
     }
 }
 
-fn display_arg(a: &str) -> String {
+pub(crate) fn display_arg(a: &str) -> String {
     let short: String = if a.chars().count() > 80 {
         format!("{}…", a.chars().take(77).collect::<String>())
     } else {
@@ -107,9 +107,31 @@ pub enum ProcessError {
     },
 }
 
+/// Live notification while a process started by [`run_with_progress`] runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProgress {
+    /// Still running; emitted every `heartbeat` interval.
+    Heartbeat { elapsed: Duration },
+    /// One line written to stderr (without the trailing newline).
+    Stderr { line: String, elapsed: Duration },
+}
+
 /// Run `spec`, killing the whole process group after `timeout`.
 /// A timeout is reported in [`ProcessOutput::timed_out`], not as an error.
 pub fn run(spec: &CommandSpec, timeout: Duration) -> Result<ProcessOutput, ProcessError> {
+    run_with_progress(spec, timeout, None, &mut |_| {})
+}
+
+/// Like [`run`], but reports a [`ProcessProgress::Heartbeat`] every
+/// `heartbeat` (if given) and each stderr line as soon as it is written.
+/// `on_progress` is called on the calling thread; the returned output is
+/// identical to [`run`] (stderr is still collected in full).
+pub fn run_with_progress(
+    spec: &CommandSpec,
+    timeout: Duration,
+    heartbeat: Option<Duration>,
+    on_progress: &mut dyn FnMut(ProcessProgress),
+) -> Result<ProcessOutput, ProcessError> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(if spec.stdin.is_some() {
@@ -141,20 +163,53 @@ pub fn run(spec: &CommandSpec, timeout: Duration) -> Result<ProcessOutput, Proce
         });
     }
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stderr = child.stderr.take().expect("piped stderr");
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     });
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
     let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let mut reader = BufReader::new(stderr);
+        let mut all = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    all.extend_from_slice(&line);
+                    let text = String::from_utf8_lossy(&line);
+                    let text = text.trim_end_matches(['\n', '\r']);
+                    if !text.trim().is_empty() {
+                        let _ = line_tx.send(text.to_string());
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
     });
 
+    let mut next_beat = heartbeat.map(|h| h.max(Duration::from_millis(10)));
+    let drain = |on_progress: &mut dyn FnMut(ProcessProgress)| {
+        while let Ok(line) = line_rx.try_recv() {
+            on_progress(ProcessProgress::Stderr {
+                line,
+                elapsed: started.elapsed(),
+            });
+        }
+    };
     let mut timed_out = false;
     let status = loop {
+        drain(on_progress);
+        if let (Some(due), Some(every)) = (next_beat, heartbeat) {
+            let elapsed = started.elapsed();
+            if elapsed >= due {
+                on_progress(ProcessProgress::Heartbeat { elapsed });
+                next_beat = Some(due + every.max(Duration::from_millis(10)));
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= timeout => {
@@ -171,10 +226,13 @@ pub fn run(spec: &CommandSpec, timeout: Duration) -> Result<ProcessOutput, Proce
         // Grandchildren may still hold the pipes; make sure they are gone.
         kill_group(child.id());
     }
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    drain(on_progress);
     Ok(ProcessOutput {
         exit_code: if timed_out { None } else { status.and_then(|s| s.code()) },
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
+        stdout,
+        stderr,
         timed_out,
         duration_ms: started.elapsed().as_millis() as u64,
     })
@@ -237,6 +295,52 @@ mod tests {
     #[test]
     fn missing_binary_is_spawn_error() {
         assert!(run(&CommandSpec::new("/nonexistent/kantoku-bin"), Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn run_with_progress_reports_heartbeats_and_stderr_lines() {
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("echo first >&2; sleep 0.35; echo second >&2; echo out");
+        let mut events = Vec::new();
+        let out = run_with_progress(&spec, Duration::from_secs(5), Some(Duration::from_millis(100)), &mut |p| {
+            events.push(p)
+        })
+        .unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout.trim(), "out");
+        assert_eq!(out.stderr, "first\nsecond\n");
+        let lines: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProcessProgress::Stderr { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["first", "second"]);
+        let beats: Vec<Duration> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProcessProgress::Heartbeat { elapsed } => Some(*elapsed),
+                _ => None,
+            })
+            .collect();
+        assert!(beats.len() >= 2, "expected heartbeats, got {events:?}");
+        assert!(beats.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn run_with_progress_without_heartbeat_matches_run_on_timeout() {
+        let spec = CommandSpec::new("sh").arg("-c").arg("sleep 30");
+        let mut beats = 0;
+        let out = run_with_progress(&spec, Duration::from_millis(150), None, &mut |p| {
+            if matches!(p, ProcessProgress::Heartbeat { .. }) {
+                beats += 1;
+            }
+        })
+        .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(beats, 0);
     }
 
     #[test]

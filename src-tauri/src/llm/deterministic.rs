@@ -205,6 +205,7 @@ impl OverseerBrain for DeterministicBrain {
             steps,
             verification_commands: Vec::new(),
             usage_commands: Vec::new(),
+            command_purposes: Default::default(),
             deliverable: None,
             memory_references,
         })

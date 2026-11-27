@@ -9,6 +9,7 @@
 //! * [`workers`] — claude / codex / agy routing and runners.
 //! * [`orchestrator`] — planning → autonomous execution → Daihon course
 //!   correction → verified completion report, and cross-project Q&A.
+//! * [`runtime_log`] — ring buffer of live process activity for the UI.
 //! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
 
 pub mod commands;
@@ -19,6 +20,7 @@ pub mod llm;
 pub mod memory;
 pub mod orchestrator;
 pub mod process;
+pub mod runtime_log;
 pub mod settings;
 pub mod workers;
 
@@ -73,6 +75,9 @@ pub fn run() {
             commands::get_daihon_snapshot,
             commands::run_daihon_watch,
             commands::get_context_graph,
+            // behind-the-scenes runtime log
+            commands::get_runtime_logs,
+            commands::clear_runtime_logs,
             // settings
             commands::get_settings,
             commands::update_settings,

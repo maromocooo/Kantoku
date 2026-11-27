@@ -3,7 +3,7 @@ id: kantoku-overseer-e2e-dev
 title: Kantoku の俯瞰エージェントに要望を伝え自律開発から完成報告まで完走できる
 priority: P0
 status: ready_for_manual
-last_checked_at: 2026-11-27T01:41:40.938712+09:00
+last_checked_at: 2026-11-27T14:30:18.187834+09:00
 last_checked_by: codex
 notified_pass_at: 2026-11-27T01:41:40.938712+09:00
 tags:

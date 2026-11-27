@@ -5,7 +5,7 @@ kind: togaki
 parent: kantoku-overseer-e2e-dev
 priority: P1
 status: ready_for_manual
-last_checked_at: 2026-11-27T01:43:44.344364+09:00
+last_checked_at: 2026-11-27T14:34:11.796881+09:00
 last_checked_by: codex
 notified_pass_at: 2026-11-27T01:43:44.344364+09:00
 tags:

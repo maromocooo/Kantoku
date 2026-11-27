@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUp, Loader2 } from "lucide-react";
 
 interface Props {
@@ -8,6 +8,8 @@ interface Props {
   disabled?: boolean;
   busy?: boolean;
   placeholder?: string;
+  /** Small controls shown next to the hint (e.g. the runtime-log toggle). */
+  accessory?: ReactNode;
 }
 
 /**
@@ -15,7 +17,7 @@ interface Props {
  * sent while a Japanese IME composition is in progress (`isComposing` /
  * keyCode 229 — Safari/WebKit fires keydown for the confirming Enter).
  */
-export default function Composer({ value, onChange, onSubmit, disabled, busy, placeholder }: Props) {
+export default function Composer({ value, onChange, onSubmit, disabled, busy, placeholder, accessory }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -53,7 +55,10 @@ export default function Composer({ value, onChange, onSubmit, disabled, busy, pl
         disabled={disabled}
       />
       <div className="composer-foot">
-        <span className="composer-hint">Enter で送信 / Shift + Enter で改行</span>
+        <div className="composer-left">
+          {accessory}
+          <span className="composer-hint">Enter で送信 / Shift + Enter で改行</span>
+        </div>
         <button type="submit" className="send-btn" aria-label="送信" disabled={disabled || busy || !value.trim()}>
           {busy ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <ArrowUp size={16} aria-hidden="true" />}
         </button>

@@ -107,6 +107,8 @@ export interface FinalReport {
 export interface PlanDetails {
   verification_commands?: string[];
   usage_commands?: string[];
+  /** Command → what it is meant to check (one sentence). Missing in older plans. */
+  command_purposes?: Record<string, string>;
   deliverable?: string | null;
   memory_references?: string[];
   brain?: string;
@@ -439,6 +441,25 @@ export type SettingsPatch = {
     : KantokuSettings[K];
 };
 
+// -- Behind-the-scenes runtime log -------------------------------------------
+
+export type RuntimeLogLevel = "info" | "warn" | "error";
+
+/** One line of what the overseer brain / workers / `daihon` are doing right now. */
+export interface RuntimeLogEntry {
+  id: number;
+  /** RFC 3339. */
+  timestamp: string;
+  level: RuntimeLogLevel;
+  /** `overseer/cli:claude`, `worker:codex`, `daihon`, `verify`, `orchestrator`, ... */
+  source: string;
+  message: string;
+  elapsed_secs?: number | null;
+}
+
+/** The app keeps at most this many runtime log entries. */
+export const RUNTIME_LOG_CAPACITY = 200;
+
 // -- Real-time events ---------------------------------------------------------
 
 export interface CourseCorrection {
@@ -487,12 +508,13 @@ export type OrchestratorEvent =
   | { type: "course_correction_issued"; correction: CourseCorrection }
   | { type: "verification_finished"; plan_id: string; results: VerificationResult[] }
   | { type: "plan_completed"; plan_id: string; report: FinalReport }
-  | { type: "plan_failed"; plan_id: string; reason: string };
+  | { type: "plan_failed"; plan_id: string; reason: string }
+  | { type: "runtime_log"; entry: RuntimeLogEntry };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
 // ---------------------------------------------------------------------------
-// API surface: one method per IPC command (23) plus the event subscription.
+// API surface: one method per IPC command (25) plus the event subscription.
 // ---------------------------------------------------------------------------
 
 export interface KantokuApi {
@@ -524,6 +546,9 @@ export interface KantokuApi {
   getDaihonSnapshot(projectRoot: string): Promise<DaihonSnapshot>;
   runDaihonWatch(projectRoot: string, scenario?: string | null): Promise<WatchOutcome>;
   getContextGraph(filter?: GraphFilter | null): Promise<ContextGraph>;
+  // behind-the-scenes runtime log
+  getRuntimeLogs(): Promise<RuntimeLogEntry[]>;
+  clearRuntimeLogs(): Promise<void>;
   // settings
   getSettings(): Promise<SettingsView>;
   updateSettings(patch: SettingsPatch): Promise<SettingsView>;
@@ -557,6 +582,8 @@ export const tauriApi: KantokuApi = {
   getDaihonSnapshot: (projectRoot) => invoke("get_daihon_snapshot", { projectRoot }),
   runDaihonWatch: (projectRoot, scenario = null) => invoke("run_daihon_watch", { projectRoot, scenario }),
   getContextGraph: (filter = null) => invoke("get_context_graph", { filter }),
+  getRuntimeLogs: () => invoke("get_runtime_logs"),
+  clearRuntimeLogs: () => invoke("clear_runtime_logs"),
   getSettings: () => invoke("get_settings"),
   updateSettings: (patch) => invoke("update_settings", { patch }),
   onOrchestratorEvent: (handler) =>

@@ -31,6 +31,7 @@ pub use types::*;
 
 use std::sync::{Arc, Mutex};
 
+use crate::runtime_log::RuntimeLogger;
 use crate::settings::{
     resolve_api_key, KantokuSettings, ProviderKind, ANTHROPIC_KEY_ENV, OPENAI_KEY_ENV,
 };
@@ -79,6 +80,7 @@ pub struct FallbackBrain {
     primary: Arc<dyn OverseerBrain>,
     fallback: DeterministicBrain,
     notices: Mutex<Vec<String>>,
+    logger: RuntimeLogger,
 }
 
 impl FallbackBrain {
@@ -87,7 +89,13 @@ impl FallbackBrain {
             primary,
             fallback: DeterministicBrain::new(),
             notices: Mutex::new(Vec::new()),
+            logger: RuntimeLogger::disabled(),
         }
+    }
+
+    pub fn with_logger(mut self, logger: RuntimeLogger) -> Self {
+        self.logger = logger;
+        self
     }
 
     fn attempt<T>(
@@ -99,6 +107,10 @@ impl FallbackBrain {
         match p(self.primary.as_ref()) {
             Ok(v) => Ok(v),
             Err(e) => {
+                self.logger.warn(
+                    "overseer",
+                    format!("{}の{what}に失敗 → 決定論的ロジックで代替: {e}", self.primary.name()),
+                );
                 if let Ok(mut n) = self.notices.lock() {
                     n.push(format!(
                         "俯瞰エージェント（{}）の{what}に失敗したため、オフラインの決定論的ロジックで代替しました: {e}",
@@ -154,16 +166,28 @@ pub fn build_brain(
     settings: &KantokuSettings,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> BrainResult<Arc<dyn OverseerBrain>> {
+    build_brain_with_logger(settings, env, RuntimeLogger::disabled())
+}
+
+/// [`build_brain`] whose transports report launches, heartbeats, stderr and
+/// exits to `logger` (the app's behind-the-scenes runtime log).
+pub fn build_brain_with_logger(
+    settings: &KantokuSettings,
+    env: &dyn Fn(&str) -> Option<String>,
+    logger: RuntimeLogger,
+) -> BrainResult<Arc<dyn OverseerBrain>> {
     let b = &settings.brain;
     let primary: Arc<dyn OverseerBrain> = match b.provider {
         ProviderKind::Deterministic => return Ok(Arc::new(DeterministicBrain::new())),
-        ProviderKind::Cli => Arc::new(CliOverseerBrain::new(CliCompleter::from_settings(b))),
+        ProviderKind::Cli => Arc::new(CliOverseerBrain::new(
+            CliCompleter::from_settings(b).with_logger(logger.clone()),
+        )),
         ProviderKind::AnthropicApi => {
             let key = resolve_api_key(&b.anthropic_api_key, ANTHROPIC_KEY_ENV, env).ok_or_else(|| {
                 BrainError::NotConfigured(format!("Anthropic API キーが未設定です（設定画面または {ANTHROPIC_KEY_ENV}）"))
             });
             match key {
-                Ok(key) => Arc::new(ApiOverseerBrain::new(ApiCompleter::anthropic(b, key))),
+                Ok(key) => Arc::new(ApiOverseerBrain::new(ApiCompleter::anthropic(b, key).with_logger(logger.clone()))),
                 Err(e) if b.fallback_to_deterministic => return Ok(Arc::new(NoticeBrain::new(e.to_string()))),
                 Err(e) => return Err(e),
             }
@@ -173,14 +197,14 @@ pub fn build_brain(
                 BrainError::NotConfigured(format!("OpenAI API キーが未設定です（設定画面または {OPENAI_KEY_ENV}）"))
             });
             match key {
-                Ok(key) => Arc::new(ApiOverseerBrain::new(ApiCompleter::openai(b, key))),
+                Ok(key) => Arc::new(ApiOverseerBrain::new(ApiCompleter::openai(b, key).with_logger(logger.clone()))),
                 Err(e) if b.fallback_to_deterministic => return Ok(Arc::new(NoticeBrain::new(e.to_string()))),
                 Err(e) => return Err(e),
             }
         }
     };
     Ok(if b.fallback_to_deterministic {
-        Arc::new(FallbackBrain::new(primary))
+        Arc::new(FallbackBrain::new(primary).with_logger(logger))
     } else {
         primary
     })
@@ -270,6 +294,25 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("failing"));
         assert!(b.take_notices().is_empty());
+    }
+
+    #[test]
+    fn fallback_brain_writes_a_warning_to_the_runtime_log() {
+        use crate::runtime_log::{LogLevel, RuntimeLogBuffer};
+        let buffer = Arc::new(RuntimeLogBuffer::default());
+        let b = FallbackBrain::new(Arc::new(Failing)).with_logger(RuntimeLogger::new(buffer.clone()));
+        let _ = b.chat(&ChatRequest {
+            project_name: "p".into(),
+            message: "hi".into(),
+            conversation: vec![],
+            memories: vec![],
+            daihon: None,
+            active_plan: None,
+        });
+        let l = buffer.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].level, LogLevel::Warn);
+        assert!(l[0].message.contains("failingの応答に失敗"));
     }
 
     #[test]

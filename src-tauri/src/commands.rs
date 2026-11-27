@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
 use crate::graph::{self, ContextGraph, GraphFilter};
-use crate::llm::{build_brain, OverseerBrain};
+use crate::llm::{build_brain_with_logger, OverseerBrain};
 use crate::memory::{
     Decision, GlossaryTerm, MemoryStore, Message, NewDecision, NewTerm, Plan, Project, SearchHit, Session,
     WorkerRun,
@@ -19,6 +19,7 @@ use crate::orchestrator::{
     ChatResponse, Intent, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext,
     ProgressSink, RunOutcome,
 };
+use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
 use crate::settings::{system_env, KantokuSettings, SettingsView};
 use crate::workers::WorkerSet;
 
@@ -30,6 +31,8 @@ pub struct AppState {
     /// Directory for context dumps and other orchestrator state.
     pub state_dir: PathBuf,
     running: Arc<Mutex<HashSet<String>>>,
+    /// Latest behind-the-scenes process activity (see [`crate::runtime_log`]).
+    pub runtime_logs: Arc<RuntimeLogBuffer>,
     brain_override: Option<Arc<dyn OverseerBrain>>,
     workers_override: Option<WorkerSet>,
 }
@@ -51,6 +54,7 @@ impl AppState {
             memory: Arc::new(Mutex::new(memory)),
             state_dir: state_dir.into(),
             running: Arc::new(Mutex::new(HashSet::new())),
+            runtime_logs: Arc::new(RuntimeLogBuffer::default()),
             brain_override: None,
             workers_override: None,
         }
@@ -72,11 +76,31 @@ impl AppState {
         self.with_store(|s| KantokuSettings::load(s).map_err(err))
     }
 
+    /// Logger that stores entries in [`Self::runtime_logs`] and forwards each
+    /// one to `sink` as [`OrchestratorEvent::RuntimeLog`].
+    pub fn runtime_logger(&self, sink: Arc<dyn ProgressSink>) -> RuntimeLogger {
+        RuntimeLogger::new(self.runtime_logs.clone()).with_listener(Arc::new(move |entry: &RuntimeLogEntry| {
+            sink.emit(&OrchestratorEvent::RuntimeLog { entry: entry.clone() })
+        }))
+    }
+
+    pub fn get_runtime_logs(&self) -> Vec<RuntimeLogEntry> {
+        self.runtime_logs.list()
+    }
+
+    pub fn clear_runtime_logs(&self) {
+        self.runtime_logs.clear();
+    }
+
     pub fn orchestrator(&self, sink: Arc<dyn ProgressSink>) -> Result<Orchestrator, String> {
         let settings = self.settings()?;
+        let logger = self.runtime_logger(sink.clone());
         let brain = match &self.brain_override {
             Some(b) => b.clone(),
-            None => build_brain(&settings, &system_env).map_err(err)?,
+            None => build_brain_with_logger(&settings, &system_env, logger.clone()).map_err(|e| {
+                logger.error("overseer", format!("俯瞰エージェントを準備できません: {e}"));
+                err(e)
+            })?,
         };
         let workers = self
             .workers_override
@@ -88,7 +112,8 @@ impl AppState {
             workers,
             OrchestratorConfig::from_settings(&settings, &self.state_dir),
         )
-        .with_sink(sink))
+        .with_sink(sink)
+        .with_runtime_logger(logger))
     }
 
     // -- projects -------------------------------------------------------
@@ -129,7 +154,11 @@ impl AppState {
         sink: Arc<dyn ProgressSink>,
     ) -> Result<ChatResponse, String> {
         let orch = self.orchestrator(sink.clone())?;
-        let resp = orch.handle_message(project_id, session_id, content).map_err(err)?;
+        let resp = orch.handle_message(project_id, session_id, content).map_err(|e| {
+            self.runtime_logger(sink.clone())
+                .error("orchestrator", format!("メッセージの処理に失敗しました: {e}"));
+            err(e)
+        })?;
         if resp.intent == Intent::ApprovePlan {
             if let Some(plan) = &resp.plan {
                 self.spawn_run(&plan.id, sink)?;
@@ -171,9 +200,11 @@ impl AppState {
             }
         };
         let running = self.running.clone();
+        let logger = self.runtime_logger(sink.clone());
         let id = plan_id.to_string();
         std::thread::spawn(move || {
             if let Err(e) = orch.run_plan(&id) {
+                logger.error("orchestrator", format!("自律実行が停止しました: {e}"));
                 sink.emit(&OrchestratorEvent::PlanFailed {
                     plan_id: id.clone(),
                     reason: e.to_string(),
@@ -422,6 +453,21 @@ pub fn get_context_graph(state: State<'_, AppState>, filter: Option<GraphFilter>
             None => g,
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// Behind-the-scenes runtime log
+// ---------------------------------------------------------------------------
+
+/// Latest runtime log entries (oldest first, at most 200).
+#[tauri::command]
+pub fn get_runtime_logs(state: State<'_, AppState>) -> Vec<RuntimeLogEntry> {
+    state.get_runtime_logs()
+}
+
+#[tauri::command]
+pub fn clear_runtime_logs(state: State<'_, AppState>) {
+    state.clear_runtime_logs()
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,10 @@
-import { CheckCircle2, Circle, Loader2, Play, XCircle, Terminal, ShieldCheck, Workflow } from "lucide-react";
-import { planDetails, type Plan } from "../api";
+import { useId, useState, type ReactNode } from "react";
+import { Check, Info, Loader2, Play, ShieldCheck, Workflow, X } from "lucide-react";
+import { planDetails, type Plan, type PlanStep } from "../api";
 import AgentBadge from "./AgentBadge";
+import CopyButton from "./CopyButton";
+import Markdown from "./Markdown";
+import { describeCommand, formatApproachMarkdown, type CommandKind } from "./planFormat";
 
 export const PLAN_STATUS_LABEL: Record<string, string> = {
   planning: "承認待ち",
@@ -13,18 +17,112 @@ export const PLAN_STATUS_LABEL: Record<string, string> = {
   superseded: "差し替え済み",
 };
 
-function StepIcon({ status }: { status: string }) {
-  switch (status) {
-    case "completed":
-      return <CheckCircle2 size={15} className="step-icon done" aria-hidden="true" />;
+const STEP_STATE_LABEL: Record<string, string> = {
+  pending: "待機中",
+  running: "実行中",
+  in_progress: "実行中",
+  completed: "完了",
+  failed: "失敗",
+  skipped: "スキップ",
+};
+
+const AGENT_ORDER = ["claude", "codex", "agy"];
+
+/**
+ * Pipeline marker of one step: a filled number badge while waiting, a
+ * spinner while running, ✓ when done and ✕ on failure. Deliberately not a
+ * hollow circle, so the list never reads as a radio-button choice.
+ */
+function StepMarker({ step }: { step: PlanStep }) {
+  const state = STEP_STATE_LABEL[step.status] ?? step.status;
+  const label = `ステップ ${step.position}（${state}）`;
+  let body: ReactNode = <span className="step-marker-no">{step.position}</span>;
+  let cls = "pending";
+  switch (step.status) {
     case "running":
     case "in_progress":
-      return <Loader2 size={15} className="step-icon running spin" aria-hidden="true" />;
+      body = <Loader2 size={13} className="spin" aria-hidden="true" />;
+      cls = "running";
+      break;
+    case "completed":
+      body = <Check size={13} strokeWidth={3} aria-hidden="true" />;
+      cls = "done";
+      break;
     case "failed":
-      return <XCircle size={15} className="step-icon failed" aria-hidden="true" />;
+      body = <X size={13} strokeWidth={3} aria-hidden="true" />;
+      cls = "failed";
+      break;
     default:
-      return <Circle size={15} className="step-icon" aria-hidden="true" />;
+      break;
   }
+  return (
+    <span className={`step-marker ${cls}`} role="img" aria-label={label} data-testid="step-marker">
+      {body}
+    </span>
+  );
+}
+
+function agentCounts(steps: PlanStep[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const s of steps) {
+    const a = s.assigned_agent ?? "未割当";
+    counts.set(a, (counts.get(a) ?? 0) + 1);
+  }
+  const rank = (a: string) => (AGENT_ORDER.includes(a) ? AGENT_ORDER.indexOf(a) : AGENT_ORDER.length);
+  return [...counts.entries()].sort((x, y) => rank(x[0]) - rank(y[0]));
+}
+
+interface PlannedCommand {
+  command: string;
+  kind: CommandKind;
+}
+
+/**
+ * Verification / usage commands as an ordered, top-to-bottom list. Hovering
+ * or focusing a row shows what the command is meant to check.
+ */
+function CommandList({ commands, purposes }: { commands: PlannedCommand[]; purposes?: Record<string, string> }) {
+  const [active, setActive] = useState<number | null>(null);
+  const baseId = useId();
+  return (
+    <ol className="command-list" aria-label="検証コマンド（実行順）">
+      {commands.map((c, i) => {
+        const purpose = describeCommand(c.command, purposes, c.kind);
+        const tipId = `${baseId}-tip-${i}`;
+        const open = active === i;
+        return (
+          <li
+            key={`${c.kind}-${i}-${c.command}`}
+            className={`command-row${open ? " tip-open" : ""}`}
+            title={purpose}
+            tabIndex={0}
+            aria-describedby={tipId}
+            data-testid="command-row"
+            onMouseEnter={() => setActive(i)}
+            onMouseLeave={() => setActive((v) => (v === i ? null : v))}
+            onFocus={() => setActive(i)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setActive((v) => (v === i ? null : v));
+            }}
+          >
+            <span className="command-no" aria-hidden="true">
+              {i + 1}
+            </span>
+            <span className={`command-kind kind-${c.kind}`}>{c.kind === "verify" ? "自動検証" : "利用例"}</span>
+            <code className="command-text">{c.command}</code>
+            <span className="command-info" aria-hidden="true">
+              <Info size={13} />
+            </span>
+            <CopyButton text={c.command} label={`コマンド ${i + 1} をコピー`} />
+            <span id={tipId} role="tooltip" className={`command-tip${open ? " open" : ""}`} hidden={!open}>
+              <span className="command-tip-head">このコマンドがすること</span>
+              {purpose}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 interface Props {
@@ -36,14 +134,18 @@ interface Props {
 }
 
 /**
- * Plan approval card: approach, steps with the routed worker and the reason,
- * and the verification commands that will run after completion.
+ * Plan approval card: approach, the ordered step pipeline with the agent in
+ * charge of each step, and the commands that run after completion.
  */
 export default function PlanCard({ plan, onApprove, approving = false, daihonAutoSync = false }: Props) {
   const details = planDetails(plan);
   const linked = details.daihon_scenario_id ?? null;
-  const commands = [...(details.verification_commands ?? []), ...(details.usage_commands ?? [])];
+  const commands: PlannedCommand[] = [
+    ...(details.verification_commands ?? []).map((command) => ({ command, kind: "verify" as const })),
+    ...(details.usage_commands ?? []).map((command) => ({ command, kind: "usage" as const })),
+  ];
   const waiting = plan.status === "planning";
+  const counts = agentCounts(plan.steps);
   return (
     <section className={`plan-card status-${plan.status}`} aria-label="プラン承認カード" data-plan-status={plan.status}>
       <header className="plan-card-head">
@@ -61,40 +163,51 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
       )}
       {plan.summary && <p className="plan-summary">{plan.summary}</p>}
       {plan.approach && (
-        <div className="plan-approach">
+        <div className="plan-approach" data-testid="plan-approach">
           <span className="label">方針</span>
-          <p>{plan.approach}</p>
+          <Markdown text={formatApproachMarkdown(plan.approach)} className="approach-md" />
         </div>
       )}
-      <ol className="plan-steps" aria-label="ステップ一覧">
-        {plan.steps.map((s) => (
-          <li key={s.id} className={`plan-step step-${s.status}`} data-step-status={s.status}>
-            <StepIcon status={s.status} />
-            <div className="plan-step-body">
-              <div className="plan-step-title">
-                <span className="step-no">{s.position}</span>
-                <span>{s.title}</span>
-                <AgentBadge agent={s.assigned_agent} />
-              </div>
-              {s.routing_reason && <p className="routing-reason">選定理由: {s.routing_reason}</p>}
-              {s.result_summary && s.status === "completed" && <p className="step-result">{s.result_summary}</p>}
-            </div>
-          </li>
-        ))}
-      </ol>
-      {commands.length > 0 && (
-        <div className="plan-commands">
-          <span className="label">
-            <ShieldCheck size={13} aria-hidden="true" /> 完成後に自動実行する検証コマンド
-          </span>
-          <ul>
-            {commands.map((c) => (
-              <li key={c}>
-                <Terminal size={12} aria-hidden="true" />
-                <code>{c}</code>
+      <div className="plan-steps-section">
+        <div className="plan-steps-head">
+          <div className="plan-steps-title">
+            <h4>実行ステップと役割分担</h4>
+            <span className="hint">上から順にすべて自動実行します</span>
+          </div>
+          <ul className="agent-summary" aria-label="エージェント別の担当件数">
+            {counts.map(([agent, n]) => (
+              <li key={agent} className={`agent-count agent-${AGENT_ORDER.includes(agent) ? agent : "none"}`}>
+                <span className="agent-dot" aria-hidden="true" />
+                {agent} {n}
               </li>
             ))}
           </ul>
+        </div>
+        <ol className="plan-steps pipeline" aria-label="ステップ一覧">
+          {plan.steps.map((s) => (
+            <li key={s.id} className={`plan-step step-${s.status}`} data-step-status={s.status}>
+              <StepMarker step={s} />
+              <div className="plan-step-body">
+                <div className="plan-step-title">
+                  <span className="plan-step-name">{s.title}</span>
+                  <AgentBadge agent={s.assigned_agent} role="担当" />
+                </div>
+                {s.routing_reason && <p className="routing-reason">選定理由: {s.routing_reason}</p>}
+                {s.result_summary && s.status === "completed" && <p className="step-result">{s.result_summary}</p>}
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+      {commands.length > 0 && (
+        <div className="plan-commands">
+          <div className="plan-commands-head">
+            <span className="label">
+              <ShieldCheck size={13} aria-hidden="true" /> 完成後に自動実行する検証コマンド
+            </span>
+            <span className="hint">上から順に実行・行にカーソルを合わせると意図を表示</span>
+          </div>
+          <CommandList commands={commands} purposes={details.command_purposes} />
         </div>
       )}
       {waiting && onApprove && (

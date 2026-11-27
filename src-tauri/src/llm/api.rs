@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::llm_brain::{LlmBrain, TextCompleter};
 use super::{BrainError, BrainResult};
+use crate::runtime_log::{secs, LogLevel, RuntimeLogger};
 use crate::settings::BrainSettings;
 
 pub type ApiOverseerBrain = LlmBrain<ApiCompleter>;
@@ -29,6 +30,8 @@ pub struct ApiCompleter {
     pub effort: String,
     pub max_tokens: u32,
     pub timeout: Duration,
+    pub logger: RuntimeLogger,
+    pub heartbeat: Duration,
 }
 
 impl ApiCompleter {
@@ -41,6 +44,8 @@ impl ApiCompleter {
             effort: b.api_effort.clone(),
             max_tokens: 16_000,
             timeout: Duration::from_secs(b.api_timeout_secs.max(1)),
+            logger: RuntimeLogger::disabled(),
+            heartbeat: super::cli::CLI_HEARTBEAT,
         }
     }
 
@@ -53,7 +58,14 @@ impl ApiCompleter {
             effort: b.api_effort.clone(),
             max_tokens: 16_000,
             timeout: Duration::from_secs(b.api_timeout_secs.max(1)),
+            logger: RuntimeLogger::disabled(),
+            heartbeat: super::cli::CLI_HEARTBEAT,
         }
+    }
+
+    pub fn with_logger(mut self, logger: RuntimeLogger) -> Self {
+        self.logger = logger;
+        self
     }
 
     fn supports_server_fallback(&self) -> bool {
@@ -151,25 +163,74 @@ impl TextCompleter for ApiCompleter {
     }
 
     fn complete(&self, system: &str, user: &str) -> BrainResult<String> {
+        let source = format!("overseer/{}", self.label());
+        let log = &self.logger;
         let (url, headers, body) = self.request(system, user);
-        let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
-        let mut req = agent.post(&url);
-        for (k, v) in &headers {
-            req = req.set(k, v);
-        }
-        let resp = match req.send_json(body) {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                let detail = r.into_string().unwrap_or_default();
-                return Err(BrainError::Transport(format!("HTTP {code}: {}", detail.chars().take(500).collect::<String>())));
+        log.info(
+            &source,
+            format!(
+                "API 呼び出し: POST {url}（モデル: {} / タイムアウト: {}s）",
+                self.model,
+                self.timeout.as_secs()
+            ),
+        );
+        let started = std::time::Instant::now();
+        let timeout = self.timeout;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(send_request(&url, &headers, body, timeout));
+        });
+        let result = loop {
+            match rx.recv_timeout(self.heartbeat.max(Duration::from_millis(10))) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let elapsed = started.elapsed();
+                    log.log(
+                        LogLevel::Info,
+                        &source,
+                        format!("API 応答待ち… ({}s 経過)", elapsed.as_secs()),
+                        Some(elapsed),
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(BrainError::Transport("request thread ended unexpectedly".into()))
+                }
             }
-            Err(e) => return Err(BrainError::Transport(e.to_string())),
         };
-        let v: Value = resp
-            .into_json()
-            .map_err(|e| BrainError::BadResponse(format!("invalid JSON body: {e}")))?;
-        self.parse_response(&v)
+        let took = started.elapsed();
+        let text = result.and_then(|v| self.parse_response(&v));
+        match &text {
+            Ok(t) => log.log(
+                LogLevel::Info,
+                &source,
+                format!("API 完了（{}・出力 {} 文字）", secs(took), t.chars().count()),
+                Some(took),
+            ),
+            Err(e) => log.log(LogLevel::Error, &source, format!("API エラー（{}）: {e}", secs(took)), Some(took)),
+        };
+        text
     }
+}
+
+fn send_request(url: &str, headers: &[(String, String)], body: Value, timeout: Duration) -> BrainResult<Value> {
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut req = agent.post(url);
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let resp = match req.send_json(body) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let detail = r.into_string().unwrap_or_default();
+            return Err(BrainError::Transport(format!(
+                "HTTP {code}: {}",
+                detail.chars().take(500).collect::<String>()
+            )));
+        }
+        Err(e) => return Err(BrainError::Transport(e.to_string())),
+    };
+    resp.into_json()
+        .map_err(|e| BrainError::BadResponse(format!("invalid JSON body: {e}")))
 }
 
 #[cfg(test)]
@@ -207,5 +268,23 @@ mod tests {
         assert!(url.ends_with("/v1/chat/completions"));
         assert!(headers.contains(&("authorization".into(), "Bearer sk".into())));
         assert_eq!(body["messages"][0]["role"], "system");
+    }
+
+    #[test]
+    fn unreachable_api_logs_start_and_error() {
+        use crate::runtime_log::RuntimeLogBuffer;
+        use std::sync::Arc;
+        let buffer = Arc::new(RuntimeLogBuffer::default());
+        let b = BrainSettings {
+            anthropic_base_url: "http://127.0.0.1:9".into(),
+            api_timeout_secs: 2,
+            ..Default::default()
+        };
+        let c = ApiCompleter::anthropic(&b, "sk".into()).with_logger(RuntimeLogger::new(buffer.clone()));
+        assert!(c.complete("s", "u").is_err());
+        let l = buffer.list();
+        assert!(l[0].message.starts_with("API 呼び出し: POST http://127.0.0.1:9/v1/messages"));
+        assert_eq!(l.last().unwrap().level, LogLevel::Error);
+        assert!(l.last().unwrap().message.starts_with("API エラー"));
     }
 }

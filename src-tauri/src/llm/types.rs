@@ -2,6 +2,8 @@
 //! Every brain (CLI, API, deterministic) consumes and produces exactly these
 //! types, so tests with the deterministic brain exercise the production flow.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::memory::{HitKind, SearchHit};
@@ -230,6 +232,10 @@ pub struct PlanDraft {
     pub verification_commands: Vec<String>,
     #[serde(default)]
     pub usage_commands: Vec<String>,
+    /// What each verification / usage command is meant to check (command →
+    /// one Japanese sentence). Optional; the UI infers a purpose otherwise.
+    #[serde(default)]
+    pub command_purposes: BTreeMap<String, String>,
     #[serde(default)]
     pub deliverable: Option<String>,
     /// How past decisions / terms shaped this plan, with provenance.

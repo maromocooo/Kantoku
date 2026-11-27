@@ -1,6 +1,8 @@
 //! Prompt construction and structured-response parsing shared by every
 //! LLM-backed brain. Transports implement [`TextCompleter`].
 
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -147,10 +149,45 @@ struct PlanWire {
     summary: String,
     approach: String,
     steps: Vec<StepWire>,
-    verification_commands: Vec<String>,
-    usage_commands: Vec<String>,
+    verification_commands: Vec<CommandWire>,
+    usage_commands: Vec<CommandWire>,
+    command_purposes: BTreeMap<String, String>,
     deliverable: Option<String>,
     memory_references: Vec<String>,
+}
+
+/// A command given either as a plain string (the original format) or as
+/// `{"command": "...", "purpose": "..."}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CommandWire {
+    Plain(String),
+    Described {
+        command: String,
+        #[serde(default)]
+        purpose: Option<String>,
+    },
+}
+
+/// Flatten [`CommandWire`]s into commands, collecting inline purposes into
+/// `purposes` (an explicit `command_purposes` entry wins).
+fn split_commands(list: Vec<CommandWire>, purposes: &mut BTreeMap<String, String>) -> Vec<String> {
+    list.into_iter()
+        .filter_map(|c| {
+            let (cmd, purpose) = match c {
+                CommandWire::Plain(c) => (c, None),
+                CommandWire::Described { command, purpose } => (command, purpose),
+            };
+            let cmd = cmd.trim().to_string();
+            if cmd.is_empty() {
+                return None;
+            }
+            if let Some(p) = purpose.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+                purposes.entry(cmd.clone()).or_insert(p);
+            }
+            Some(cmd)
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -175,11 +212,13 @@ struct ReportWire {
     usage_steps: Vec<String>,
 }
 
-const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約", "approach": "実装方針（参照した記憶があれば出典付きで言及）",
+pub(crate) const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約",
+ "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### 構成` `### 進め方` `### 守ること`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。改行なしの一続きの文章や【】見出しの羅列は禁止。参照した記憶があれば出典付きで言及",
  "steps": [{"title": "...", "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
             "instructions": "作業エージェントへの具体的な指示", "expected_paths": ["変更してよいパスの glob"],
             "recommended_worker": "claude|codex|agy"}],
- "verification_commands": ["完成後に実行する検証コマンド"], "usage_commands": ["成果物の起動・利用コマンド"],
+ "verification_commands": ["完成後に上から順に実行する検証コマンド（1 要素 1 コマンド）"], "usage_commands": ["成果物の起動・利用コマンド"],
+ "command_purposes": {"<verification_commands / usage_commands のコマンド文字列そのもの>": "そのコマンドで何を確かめる・何をするのか（日本語 1 文）"},
  "deliverable": "成果物の説明", "memory_references": ["プランに反映した記憶（出典付き）"]}"#;
 
 impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
@@ -224,6 +263,14 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
         if steps.is_empty() {
             return Err(BrainError::BadResponse("プランにステップがありません".into()));
         }
+        let mut command_purposes: BTreeMap<String, String> = w
+            .command_purposes
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .collect();
+        let verification_commands = split_commands(w.verification_commands, &mut command_purposes);
+        let usage_commands = split_commands(w.usage_commands, &mut command_purposes);
         Ok(PlanDraft {
             goal: if w.goal.trim().is_empty() {
                 super::deterministic::goal_from_request(&req.request)
@@ -233,8 +280,9 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             summary: w.summary,
             approach: w.approach,
             steps,
-            verification_commands: w.verification_commands,
-            usage_commands: w.usage_commands,
+            verification_commands,
+            usage_commands,
+            command_purposes,
             deliverable: w.deliverable,
             memory_references: w.memory_references,
         })
@@ -425,5 +473,51 @@ mod tests {
         assert_eq!(p.steps[0].kind, Some(TaskKind::Implement));
         assert_eq!(p.steps[0].recommended_worker, Some(WorkerKind::Claude));
         assert!(brain.plan(&req).is_err());
+    }
+
+    fn plan_req() -> PlanRequest {
+        PlanRequest {
+            project_name: "p".into(),
+            project_root: None,
+            request: "r".into(),
+            conversation: vec![],
+            memories: vec![],
+            daihon: None,
+        }
+    }
+
+    #[test]
+    fn plan_schema_demands_structured_markdown_approach_and_command_purposes() {
+        assert!(PLAN_SCHEMA.contains("Markdown の見出し"));
+        assert!(PLAN_SCHEMA.contains("箇条書き（`- `）"));
+        assert!(PLAN_SCHEMA.contains("番号リスト（`1. `）"));
+        assert!(PLAN_SCHEMA.contains("\"command_purposes\""));
+        // The schema example itself must stay valid JSON for the model.
+        let v: serde_json::Value = serde_json::from_str(PLAN_SCHEMA).unwrap();
+        assert!(v["command_purposes"].is_object());
+    }
+
+    #[test]
+    fn plan_parses_command_purposes_in_both_formats_and_stays_backward_compatible() {
+        let brain = LlmBrain::new(Canned(Mutex::new(vec![
+            // Original format: plain strings, no purposes.
+            r#"{"goal":"g","steps":[{"title":"t"}],"verification_commands":["cargo test"],"usage_commands":["./run.sh"]}"#.into(),
+            // Map + inline objects (map wins on conflict).
+            r#"{"goal":"g","steps":[{"title":"t"}],
+                "verification_commands":["uv sync", {"command":"pytest -q","purpose":"単体テストが全て通ることを確かめる"}, {"command":"uv sync","purpose":"inline"}],
+                "usage_commands":[{"command":"uv run app live --engine dsp"}],
+                "command_purposes":{"uv sync":"依存関係をインストールする", " ":"x"}}"#.into(),
+        ])));
+        let p = brain.plan(&plan_req()).unwrap();
+        assert_eq!(p.verification_commands, ["cargo test"]);
+        assert_eq!(p.usage_commands, ["./run.sh"]);
+        assert!(p.command_purposes.is_empty());
+
+        let p = brain.plan(&plan_req()).unwrap();
+        assert_eq!(p.verification_commands, ["uv sync", "pytest -q", "uv sync"]);
+        assert_eq!(p.usage_commands, ["uv run app live --engine dsp"]);
+        assert_eq!(p.command_purposes.get("uv sync").unwrap(), "依存関係をインストールする");
+        assert_eq!(p.command_purposes.get("pytest -q").unwrap(), "単体テストが全て通ることを確かめる");
+        assert_eq!(p.command_purposes.len(), 2);
     }
 }

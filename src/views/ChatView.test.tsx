@@ -7,7 +7,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import ChatView from "./ChatView";
 import { fakeApi } from "../test/fakes";
-import type { FinalReport, Plan } from "../api";
+import type { ChatResponse, FinalReport, Plan } from "../api";
 
 function setup(options: Parameters<typeof fakeApi>[0] = {}, daihonAutoSync = true) {
   const { api, emit } = fakeApi(options);
@@ -379,5 +379,157 @@ describe("chat — plan failure", () => {
     await act(async () => {});
     await emit({ type: "plan_failed", plan_id: plan.id, reason: "軌道修正の上限に達しました" });
     expect(screen.getByRole("status")).toHaveTextContent("自律実行が停止しました: 軌道修正の上限に達しました");
+  });
+});
+
+describe("chat — optimistic send, live thinking status and the runtime log", () => {
+  const typeAndEnter = (text: string) => {
+    fireEvent.change(input(), { target: { value: text } });
+    fireEvent.keyDown(input(), { key: "Enter" });
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows the user's bubble at once (even the first message), a ticking timer and the latest log line", async () => {
+    vi.useFakeTimers();
+    const { api, emit } = setup();
+    await act(async () => {});
+    let resolve!: (v: ChatResponse) => void;
+    const spy = vi.spyOn(api, "sendMessage").mockImplementation(
+      () => new Promise<ChatResponse>((r) => {
+        resolve = r;
+      }),
+    );
+    expect(screen.getByRole("heading", { name: "何を作りましょう？" })).toBeInTheDocument();
+
+    await act(async () => typeAndEnter("挨拶 CLI が欲しい"));
+    expect(spy).toHaveBeenCalledTimes(1);
+    // Empty hero → timeline with the optimistic bubble, input cleared at once.
+    expect(screen.queryByRole("heading", { name: "何を作りましょう？" })).toBeNull();
+    const timeline = screen.getByRole("list", { name: "会話" });
+    expect(within(timeline).getByText("挨拶 CLI が欲しい").closest(".from-user")).not.toBeNull();
+    expect(input()).toHaveValue("");
+
+    const status = screen.getByTestId("thinking-status");
+    expect(status).toHaveTextContent("俯瞰エージェントが考えています…");
+    expect(screen.getByTestId("thinking-elapsed")).toHaveTextContent("0s 経過");
+    expect(status).toHaveTextContent("リクエストを送信しました。応答を待っています");
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByTestId("thinking-elapsed")).toHaveTextContent("3s 経過");
+    await act(async () => {
+      vi.advanceTimersByTime(15000);
+    });
+    expect(screen.getByTestId("thinking-elapsed")).toHaveTextContent("18s 経過");
+
+    await emit({
+      type: "runtime_log",
+      entry: {
+        id: 9001,
+        timestamp: "2026-11-27T09:00:05Z",
+        level: "info",
+        source: "overseer/cli:claude",
+        message: "CLI 起動: claude -p --model opus --effort high",
+      },
+    });
+    await emit({
+      type: "runtime_log",
+      entry: {
+        id: 9002,
+        timestamp: "2026-11-27T09:00:20Z",
+        level: "info",
+        source: "overseer/cli:claude",
+        message: "プロセス稼働中… (15s 経過)",
+        elapsed_secs: 15,
+      },
+    });
+    expect(status).toHaveTextContent("プロセス稼働中… (15s 経過)");
+
+    // The drawer is closed until asked for.
+    expect(screen.queryByRole("region", { name: "実行ログ" })).toBeNull();
+    fireEvent.click(within(status).getByRole("button", { name: "裏の実行ログを見る" }));
+    const drawer = screen.getByRole("region", { name: "実行ログ" });
+    const lines = within(within(drawer).getByRole("list", { name: "実行ログの行" })).getAllByRole("listitem");
+    expect(lines.map((l) => l.querySelector(".log-message")?.textContent)).toEqual([
+      "CLI 起動: claude -p --model opus --effort high",
+      "プロセス稼働中… (15s 経過)",
+    ]);
+    expect(lines[1]).toHaveTextContent("INFO");
+    expect(lines[1]).toHaveTextContent("overseer/cli:claude");
+    expect(lines[1]).toHaveTextContent("+15s");
+
+    // The reply replaces the thinking card; the user's message stays once.
+    await act(async () => {
+      resolve({
+        session_id: "s1",
+        intent: "chat",
+        user_message: { id: "u1", session_id: "s1", role: "user", kind: "chat", content: "挨拶 CLI が欲しい", created_at: "" },
+        reply: { id: "r1", session_id: "s1", role: "assistant", kind: "chat", content: "了解です", created_at: "" },
+        plan: null,
+      });
+    });
+    expect(screen.queryByTestId("thinking-status")).toBeNull();
+    expect(within(screen.getByRole("list", { name: "会話" })).getAllByText("挨拶 CLI が欲しい")).toHaveLength(1);
+    expect(screen.getByText("了解です")).toBeInTheDocument();
+  });
+
+  it("opens the runtime log from the composer toggle, flags errors, copies and clears it", async () => {
+    const { api, emit, user } = setup();
+    const clear = vi.spyOn(api, "clearRuntimeLogs");
+    const toggle = () => screen.getByRole("button", { name: /^実行ログ(（エラー \d+ 件）)?$/ });
+    expect(toggle()).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("log-error-badge")).toBeNull();
+
+    await send(user, "こんにちは");
+    await screen.findByText(/俯瞰エージェントです/);
+    await user.click(toggle());
+    const drawer = screen.getByRole("region", { name: "実行ログ" });
+    expect(toggle()).toHaveAttribute("aria-pressed", "true");
+    expect(within(drawer).getByText(/^CLI 起動: claude -p --model opus --effort high/)).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "実行ログをコピー" })).toBeInTheDocument();
+
+    await emit({
+      type: "runtime_log",
+      entry: {
+        id: 9999,
+        timestamp: "2026-11-27T09:01:00Z",
+        level: "error",
+        source: "overseer/cli:claude",
+        message: "CLI タイムアウト: 600s で打ち切りました",
+      },
+    });
+    expect(screen.getByTestId("log-error-badge")).toHaveTextContent("1");
+    expect(toggle()).toHaveAccessibleName("実行ログ（エラー 1 件）");
+    const errorLine = within(drawer).getByText("CLI タイムアウト: 600s で打ち切りました").closest("li")!;
+    expect(errorLine).toHaveAttribute("data-level", "error");
+    expect(errorLine).toHaveTextContent("ERROR");
+
+    await user.click(within(drawer).getByRole("button", { name: "実行ログをクリア" }));
+    expect(clear).toHaveBeenCalled();
+    expect(within(drawer).getByText(/まだ記録はありません/)).toBeInTheDocument();
+    expect(screen.queryByTestId("log-error-badge")).toBeNull();
+
+    await user.click(within(drawer).getByRole("button", { name: "実行ログを閉じる" }));
+    expect(screen.queryByRole("region", { name: "実行ログ" })).toBeNull();
+  });
+
+  it("takes the optimistic bubble back on failure and offers a resend", async () => {
+    const { api, user } = setup();
+    const spy = vi.spyOn(api, "sendMessage").mockRejectedValueOnce(new Error("brain offline"));
+    await send(user, "TODO CLI が欲しい");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("brain offline");
+    expect(screen.queryByRole("list", { name: "会話" })).toBeNull();
+    expect(input()).toHaveValue("TODO CLI が欲しい");
+    await user.click(within(alert).getByRole("button", { name: "再送する" }));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy).toHaveBeenLastCalledWith(expect.any(String), null, "TODO CLI が欲しい");
+    expect(await screen.findByRole("region", { name: "プラン承認カード" })).toBeInTheDocument();
+    expect(input()).toHaveValue("");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

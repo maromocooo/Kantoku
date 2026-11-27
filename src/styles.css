@@ -1220,6 +1220,260 @@ input[type="radio"] {
   cursor: default;
 }
 
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Runtime log toggle (next to the composer hint) */
+
+.runtime-log-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  line-height: 1.7;
+}
+
+.runtime-log-toggle:hover,
+.runtime-log-toggle.open {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--bg-sunken);
+}
+
+.log-error-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* Runtime log drawer (closed by default) */
+
+.runtime-log-drawer {
+  margin-bottom: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.runtime-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.runtime-log-head h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.runtime-log-count {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.runtime-log-errors {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.runtime-log-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.runtime-log-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0;
+  max-height: min(38vh, 320px);
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  background: var(--bg-sunken);
+}
+
+.runtime-log-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 12px;
+  align-items: baseline;
+}
+
+.runtime-log-line time {
+  flex: none;
+  color: var(--text-3);
+}
+
+.runtime-log-line .log-level {
+  flex: none;
+  width: 3.6em;
+  font-weight: 700;
+  color: var(--text-3);
+}
+
+.runtime-log-line.level-warn .log-level {
+  color: var(--warn);
+}
+
+.runtime-log-line.level-error {
+  background: color-mix(in srgb, var(--danger) 9%, transparent);
+}
+
+.runtime-log-line.level-error .log-level,
+.runtime-log-line.level-error .log-message {
+  color: var(--danger);
+}
+
+.runtime-log-line .log-source {
+  flex: none;
+  color: var(--accent-text);
+}
+
+.runtime-log-line .log-message {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.runtime-log-line .log-elapsed {
+  flex: none;
+  color: var(--text-3);
+}
+
+.runtime-log-empty {
+  margin: 0;
+  padding: 12px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* Live thinking card at the end of the timeline */
+
+.thinking-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 560px;
+  padding: 10px 14px 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-sm);
+}
+
+.thinking-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.thinking-spinner {
+  color: var(--accent);
+  flex: none;
+}
+
+.thinking-elapsed {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.thinking-log {
+  margin: 0;
+  padding-left: 23px;
+  min-width: 0;
+}
+
+.thinking-log code {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.thinking-log.warn code {
+  color: var(--warn);
+}
+
+.thinking-log.error code {
+  color: var(--danger);
+}
+
+.thinking-logs-btn {
+  align-self: flex-start;
+  margin-left: 17px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.thinking-logs-btn:hover {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--bg-sunken);
+}
+
+.banner-action {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 10px;
+  border-radius: 7px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* Run status strip */
 
 .run-status {
@@ -1350,52 +1604,187 @@ input[type="radio"] {
 
 .plan-approach {
   margin-top: 10px;
-  padding: 9px 12px;
+  padding: 10px 14px 12px;
   border-radius: 10px;
   background: var(--bg-sunken);
 }
 
-.plan-approach p {
-  margin: 2px 0 0;
+.plan-approach .approach-md {
+  margin-top: 4px;
   font-size: 13px;
+  line-height: 1.75;
+  color: var(--text);
+}
+
+.plan-approach .approach-md > :first-child {
+  margin-top: 0;
+}
+
+.plan-approach .approach-md .md-heading {
+  margin: 14px 0 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  padding-left: 8px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  line-height: 1.5;
+}
+
+.plan-approach .approach-md p {
+  margin: 4px 0 8px;
+}
+
+.plan-approach .approach-md ul,
+.plan-approach .approach-md ol {
+  margin: 4px 0 10px;
+  padding-left: 1.5em;
+}
+
+.plan-approach .approach-md li {
+  margin: 3px 0;
+  padding-left: 2px;
+}
+
+.plan-approach .approach-md li::marker {
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.plan-approach .approach-md code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+/* Steps: ordered pipeline + division of labour */
+
+.plan-steps-section {
+  margin-top: 14px;
+}
+
+.plan-steps-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.plan-steps-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.plan-steps-title h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.plan-steps-title .hint,
+.plan-commands-head .hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.agent-summary {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.7;
 }
 
 .plan-steps {
   list-style: none;
-  margin: 14px 0 0;
+  margin: 8px 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
 }
 
 .plan-step {
+  position: relative;
   display: flex;
-  gap: 10px;
-  padding: 8px 6px;
+  gap: 12px;
+  padding: 7px 8px 9px 6px;
   border-radius: 8px;
+}
+
+/* connector line between the number badges */
+.plan-steps.pipeline .plan-step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 17px;
+  top: 30px;
+  bottom: -8px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.plan-steps.pipeline .plan-step.step-completed:not(:last-child)::before {
+  background: color-mix(in srgb, var(--ok) 55%, var(--border));
 }
 
 .plan-step.step-running {
   background: var(--accent-soft);
 }
 
-.step-icon {
+.step-marker {
+  position: relative;
+  z-index: 1;
   flex: none;
-  margin-top: 3px;
-  color: var(--text-3);
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: 7px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-2);
+  background: var(--bg-sunken);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
-.step-icon.done {
-  color: var(--ok);
+.step-marker.running {
+  color: #fff;
+  background: var(--accent);
+  box-shadow: none;
 }
 
-.step-icon.running {
-  color: var(--accent);
+.step-marker.done {
+  color: #fff;
+  background: var(--ok);
+  box-shadow: none;
 }
 
-.step-icon.failed {
-  color: var(--danger);
+.step-marker.failed {
+  color: #fff;
+  background: var(--danger);
+  box-shadow: none;
 }
 
 .plan-step-body {
@@ -1409,12 +1798,15 @@ input[type="radio"] {
   gap: 8px;
   flex-wrap: wrap;
   font-weight: 500;
+  line-height: 1.5;
 }
 
-.step-no {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text-3);
+.plan-step-name {
+  min-width: 0;
+}
+
+.agent-badge.with-role {
+  margin-left: auto;
 }
 
 .routing-reason,
@@ -1428,29 +1820,152 @@ input[type="radio"] {
   color: var(--ok);
 }
 
+/* Verification commands: ordered vertical list with purpose tooltips */
+
 .plan-commands {
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px dashed var(--border);
 }
 
-.plan-commands ul {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 0;
+.plan-commands-head {
   display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 6px;
+  margin-bottom: 6px;
 }
 
-.plan-commands li {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 7px;
+.plan-commands .command-list {
+  counter-reset: none;
+}
+
+.plan-commands .command-row {
+  position: relative;
+  gap: 8px;
+  padding: 4px 6px 4px 6px;
   background: var(--bg-sunken);
-  color: var(--text-2);
+  cursor: default;
+  outline: none;
+}
+
+.plan-commands .command-row:hover,
+.plan-commands .command-row:focus-within,
+.plan-commands .command-row.tip-open {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--bg-elev);
+}
+
+.plan-commands .command-row:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.command-no {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--text-3);
+}
+
+.command-kind {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  line-height: 1.7;
+}
+
+.command-kind.kind-verify {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.command-kind.kind-usage {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.plan-commands .command-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.command-info {
+  flex: none;
+  display: inline-grid;
+  color: var(--text-3);
+}
+
+.plan-commands .command-row:hover .command-info,
+.plan-commands .command-row.tip-open .command-info {
+  color: var(--accent);
+}
+
+.command-tip {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 34px;
+  right: 6px;
+  max-width: 460px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--text);
+  color: var(--bg-elev);
+  font-size: 12px;
+  line-height: 1.6;
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+}
+
+.command-tip[hidden] {
+  display: none;
+}
+
+.command-tip::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: 14px;
+  width: 10px;
+  height: 10px;
+  background: inherit;
+  transform: rotate(45deg);
+  border-radius: 2px;
+}
+
+.command-tip-head {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  opacity: 0.7;
+}
+
+/* the last rows open their tooltip upwards so it stays inside the card */
+.plan-commands .command-row:nth-last-child(-n + 2):not(:nth-child(-n + 2)) .command-tip {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.plan-commands .command-row:nth-last-child(-n + 2):not(:nth-child(-n + 2)) .command-tip::before {
+  top: auto;
+  bottom: -5px;
 }
 
 .plan-card-foot {

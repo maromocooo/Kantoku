@@ -2,6 +2,8 @@
 //! summaries, related memories, Daihon focus, corrections), plus the text
 //! renderings handed to workers and shown to the user.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::drift::CourseCorrection;
@@ -15,6 +17,10 @@ use crate::workers::{TaskKind, WorkerKind};
 pub struct PlanDetails {
     pub verification_commands: Vec<String>,
     pub usage_commands: Vec<String>,
+    /// Command → what it is meant to check (one sentence, shown on hover).
+    /// Absent in plans saved before this field existed.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_purposes: BTreeMap<String, String>,
     pub deliverable: Option<String>,
     pub memory_references: Vec<String>,
     pub related_memories: Vec<MemorySnippet>,
@@ -245,8 +251,11 @@ pub fn render_plan_message(plan: &Plan, details: &PlanDetails) -> String {
     }
     if !details.verification_commands.is_empty() || !details.usage_commands.is_empty() {
         out.push_str("\n### 完成後に自動実行する検証コマンド（承認の対象）\n");
-        for c in details.verification_commands.iter().chain(&details.usage_commands) {
-            out.push_str(&format!("- `{c}`\n"));
+        for (i, c) in details.verification_commands.iter().chain(&details.usage_commands).enumerate() {
+            match details.command_purposes.get(c).filter(|p| !p.trim().is_empty()) {
+                Some(p) => out.push_str(&format!("{}. `{c}` — {p}\n", i + 1)),
+                None => out.push_str(&format!("{}. `{c}`\n", i + 1)),
+            }
         }
     }
     out.push_str("\n※ 作業エージェントが報告した検証コマンドは、シェルを介さず、作業ディレクトリ内のスクリプトか許可済みのビルド／テストツールの場合だけ自動実行します。\n");
@@ -342,5 +351,42 @@ impl FinalReport {
             out.push_str(&format!("\n### Daihon 見張り\n{w}\n"));
         }
         self.markdown = out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_with(details_json: Option<&str>) -> Plan {
+        serde_json::from_value(serde_json::json!({
+            "id": "p1", "project_id": "x", "session_id": null, "goal": "g", "status": "planning",
+            "created_at": "", "updated_at": "", "approach": "a", "details_json": details_json, "steps": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn plan_details_without_command_purposes_still_parse() {
+        let old = r#"{"verification_commands":["npm test"],"usage_commands":["npm start"],"brain":"cli:claude"}"#;
+        let d = PlanDetails::from_plan(&plan_with(Some(old)));
+        assert_eq!(d.verification_commands, ["npm test"]);
+        assert!(d.command_purposes.is_empty());
+        // Empty purposes are not written, so old readers see the same JSON shape.
+        assert!(!d.to_json().contains("command_purposes"));
+    }
+
+    #[test]
+    fn command_purposes_round_trip_and_appear_in_the_plan_message() {
+        let mut d = PlanDetails {
+            verification_commands: vec!["cargo test".into(), "cargo build".into()],
+            ..Default::default()
+        };
+        d.command_purposes.insert("cargo test".into(), "全テストが通ることを確かめる".into());
+        let back: PlanDetails = serde_json::from_str(&d.to_json()).unwrap();
+        assert_eq!(back, d);
+        let msg = render_plan_message(&plan_with(None), &d);
+        assert!(msg.contains("1. `cargo test` — 全テストが通ることを確かめる"));
+        assert!(msg.contains("2. `cargo build`\n"));
     }
 }
