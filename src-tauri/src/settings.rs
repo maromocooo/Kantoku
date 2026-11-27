@@ -97,8 +97,10 @@ pub struct WorkerSettings {
     pub claude_effort: String,
     pub codex_binary: String,
     pub codex_model: Option<String>,
+    pub codex_effort: Option<String>,
     pub agy_binary: String,
     pub agy_model: Option<String>,
+    pub agy_effort: Option<String>,
     pub enabled: Vec<WorkerKind>,
     pub timeout_secs: u64,
 }
@@ -111,8 +113,10 @@ impl Default for WorkerSettings {
             claude_effort: "high".into(),
             codex_binary: "codex".into(),
             codex_model: None,
+            codex_effort: None,
             agy_binary: "agy".into(),
             agy_model: None,
+            agy_effort: None,
             enabled: vec![WorkerKind::Claude, WorkerKind::Codex, WorkerKind::Agy],
             timeout_secs: 1800,
         }
@@ -353,5 +357,44 @@ mod tests {
         assert!(KantokuSettings::default()
             .apply_patch(&json!({"brain": {"provider": "nope"}}))
             .is_err());
+    }
+
+    #[test]
+    fn worker_model_and_effort_patch_and_legacy_defaults() {
+        let legacy: WorkerSettings = serde_json::from_str(
+            r#"{"claude_binary":"claude","claude_model":"sonnet","claude_effort":"medium","codex_binary":"codex","codex_model":"gpt-5.4","agy_binary":"agy"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.codex_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(legacy.codex_effort, None);
+        assert_eq!(legacy.agy_effort, None);
+
+        let patched = KantokuSettings::default()
+            .apply_patch(&json!({
+                "workers": {
+                    "claude_model": "sonnet",
+                    "claude_effort": "medium",
+                    "codex_model": "gpt-5.4",
+                    "codex_effort": "high",
+                    "agy_model": "gemini-3-pro",
+                    "agy_effort": "xhigh",
+                    "timeout_secs": 900
+                }
+            }))
+            .unwrap();
+        assert_eq!(patched.workers.claude_model, "sonnet");
+        assert_eq!(patched.workers.claude_effort, "medium");
+        assert_eq!(patched.workers.codex_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(patched.workers.codex_effort.as_deref(), Some("high"));
+        assert_eq!(patched.workers.agy_model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(patched.workers.agy_effort.as_deref(), Some("xhigh"));
+        assert_eq!(patched.workers.timeout_secs, 900);
+
+        let cleared = patched
+            .apply_patch(&json!({"workers": {"codex_effort": null, "agy_model": null}}))
+            .unwrap();
+        assert_eq!(cleared.workers.codex_effort, None);
+        assert_eq!(cleared.workers.agy_model, None);
+        assert_eq!(cleared.workers.agy_effort.as_deref(), Some("xhigh"));
     }
 }

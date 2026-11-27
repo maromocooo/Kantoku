@@ -54,11 +54,46 @@ describe("settings view", () => {
     await waitFor(() => expect(api.data.settings.brain.anthropic_api_key).toBe("sk-ant-test"));
   });
 
-  it("toggles worker agents", async () => {
+  it("toggles worker agents and configures model, effort and timeout", async () => {
     const { api, user } = setup();
-    await user.click(await screen.findByRole("checkbox", { name: "agy を有効にする" }));
+    expect(await screen.findByTestId("worker-preview-claude")).toHaveTextContent(
+      "claude -p --permission-mode acceptEdits --model opus --effort high",
+    );
+    expect(screen.getByTestId("worker-preview-codex")).toHaveTextContent("codex exec -s workspace-write");
+    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent("agy --disable-slash-commands --mode accept-edits");
+
+    await user.clear(screen.getByLabelText("claude のモデル"));
+    await user.type(screen.getByLabelText("claude のモデル"), "sonnet");
+    await user.selectOptions(screen.getByLabelText("claude の effort"), "medium");
+    expect(screen.getByTestId("worker-preview-claude")).toHaveTextContent("--model sonnet --effort medium");
+
+    await user.type(screen.getByLabelText("codex のモデル"), "gpt-5.4");
+    await user.selectOptions(screen.getByLabelText("codex の effort"), "high");
+    expect(screen.getByTestId("worker-preview-codex")).toHaveTextContent(
+      "codex exec -s workspace-write -m gpt-5.4 -c model_reasoning_effort=high",
+    );
+
+    await user.type(screen.getByLabelText("agy のモデル"), "gemini-3-pro");
+    await user.selectOptions(screen.getByLabelText("agy の effort"), "xhigh");
+    expect(screen.getByTestId("worker-preview-agy")).toHaveTextContent(
+      "agy --disable-slash-commands --mode accept-edits --model gemini-3-pro --effort xhigh",
+    );
+
+    await user.clear(screen.getByLabelText("作業エージェントのタイムアウト（秒）"));
+    await user.type(screen.getByLabelText("作業エージェントのタイムアウト（秒）"), "900");
+
+    await user.click(screen.getByRole("checkbox", { name: "agy を有効にする" }));
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(api.data.settings.workers.enabled).toEqual(["claude", "codex"]));
+    expect(api.data.settings.workers).toMatchObject({
+      claude_model: "sonnet",
+      claude_effort: "medium",
+      codex_model: "gpt-5.4",
+      codex_effort: "high",
+      agy_model: "gemini-3-pro",
+      agy_effort: "xhigh",
+      timeout_secs: 900,
+    });
   });
 
   it("shows the Daihon auto-registration toggle (on by default) and saves it", async () => {

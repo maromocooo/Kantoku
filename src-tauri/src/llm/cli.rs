@@ -97,6 +97,9 @@ impl CliCompleter {
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["-m".to_string(), m]);
                 }
+                if let Some(e) = non_empty(&self.effort) {
+                    spec = spec.args(["-c".to_string(), format!("model_reasoning_effort={e}")]);
+                }
                 spec.args(self.extra_args.clone()).arg(prompt)
             }
             CliKind::Agy => {
@@ -229,6 +232,7 @@ mod tests {
         let spec = CliCompleter::from_settings(&b).command("p");
         assert_eq!(spec.args[0], "exec");
         assert!(spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
+        assert!(spec.args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]));
         assert_eq!(spec.args.last().unwrap(), "p");
 
         b.cli_kind = CliKind::Agy;

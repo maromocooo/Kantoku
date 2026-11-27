@@ -1,6 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Bot, Cloud, Cpu, KeyRound, Loader2, Save, Terminal, Workflow, WifiOff } from "lucide-react";
-import { errorText, type KantokuApi, type KantokuSettings, type ProviderKind, type SettingsPatch, type SettingsView, type WorkerKind } from "../api";
+import {
+  errorText,
+  type KantokuApi,
+  type KantokuSettings,
+  type ProviderKind,
+  type SettingsPatch,
+  type SettingsView,
+  type WorkerKind,
+  type WorkerSettings,
+} from "../api";
 
 interface Props {
   api: KantokuApi;
@@ -8,7 +17,33 @@ interface Props {
 }
 
 const MASK = "********";
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+
+const WORKER_META: Record<WorkerKind, { role: string; modelPlaceholder: string; efforts: readonly string[] }> = {
+  claude: { role: "設計・複数ファイル実装", modelPlaceholder: "opus（空欄で CLI 既定）", efforts: EFFORTS },
+  codex: { role: "テスト・検証・差分修正", modelPlaceholder: "CLI 既定（例: gpt-5.4）", efforts: CODEX_EFFORTS },
+  agy: { role: "定型生成・調査・文書", modelPlaceholder: "CLI 既定", efforts: EFFORTS },
+};
+
+function workerCommandPreview(w: WorkerKind, workers: WorkerSettings): string {
+  if (w === "claude") {
+    const parts = [workers.claude_binary.trim() || "claude", "-p", "--permission-mode", "acceptEdits"];
+    if (workers.claude_model.trim()) parts.push("--model", workers.claude_model.trim());
+    if (workers.claude_effort.trim()) parts.push("--effort", workers.claude_effort.trim());
+    return parts.join(" ");
+  }
+  if (w === "codex") {
+    const parts = [workers.codex_binary.trim() || "codex", "exec", "-s", "workspace-write"];
+    if (workers.codex_model?.trim()) parts.push("-m", workers.codex_model.trim());
+    if (workers.codex_effort?.trim()) parts.push("-c", `model_reasoning_effort=${workers.codex_effort.trim()}`);
+    return parts.join(" ");
+  }
+  const parts = [workers.agy_binary.trim() || "agy", "--disable-slash-commands", "--mode", "accept-edits"];
+  if (workers.agy_model?.trim()) parts.push("--model", workers.agy_model.trim());
+  if (workers.agy_effort?.trim()) parts.push("--effort", workers.agy_effort.trim());
+  return parts.join(" ");
+}
 
 const PROVIDERS: { id: ProviderKind; title: string; sub: string; icon: typeof Terminal }[] = [
   { id: "cli", title: "ローカル CLI", sub: "claude --model opus --effort high（既定）", icon: Terminal },
@@ -90,9 +125,25 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       const ok = keyPatch(openaiKey, view.openai_key_source);
       if (ak !== undefined) brain.anthropic_api_key = ak;
       if (ok !== undefined) brain.openai_api_key = ok;
+      const opt = (v: string | null | undefined) => {
+        const trimmed = (v ?? "").trim();
+        return trimmed ? trimmed : null;
+      };
+      const workers: WorkerSettings = {
+        ...draft.workers,
+        claude_binary: draft.workers.claude_binary.trim() || "claude",
+        claude_model: draft.workers.claude_model.trim(),
+        claude_effort: draft.workers.claude_effort.trim(),
+        codex_binary: draft.workers.codex_binary.trim() || "codex",
+        codex_model: opt(draft.workers.codex_model),
+        codex_effort: opt(draft.workers.codex_effort),
+        agy_binary: draft.workers.agy_binary.trim() || "agy",
+        agy_model: opt(draft.workers.agy_model),
+        agy_effort: opt(draft.workers.agy_effort),
+      };
       const patch: SettingsPatch = {
         brain,
-        workers: draft.workers,
+        workers,
         daihon_binary: draft.daihon_binary,
         daihon_watch_after_plan: draft.daihon_watch_after_plan,
         daihon_auto_sync: draft.daihon_auto_sync,
@@ -253,41 +304,107 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           <Bot size={16} aria-hidden="true" />
           <div>
             <h3>作業エージェント</h3>
-            <p className="muted">俯瞰エージェントがタスクを振り分ける CLI です。</p>
+            <p className="muted">俯瞰エージェントがタスクを振り分ける CLI とモデル・effort を設定します。</p>
           </div>
         </header>
         <div className="worker-toggles">
           {(["claude", "codex", "agy"] as WorkerKind[]).map((w) => {
             const on = draft.workers.enabled.includes(w);
+            const meta = WORKER_META[w];
             const binKey = `${w}_binary` as const;
+            const modelValue =
+              w === "claude"
+                ? draft.workers.claude_model
+                : w === "codex"
+                  ? (draft.workers.codex_model ?? "")
+                  : (draft.workers.agy_model ?? "");
+            const effortValue =
+              w === "claude"
+                ? draft.workers.claude_effort
+                : w === "codex"
+                  ? (draft.workers.codex_effort ?? "")
+                  : (draft.workers.agy_effort ?? "");
+            const effortOptions =
+              effortValue && !meta.efforts.includes(effortValue) ? [effortValue, ...meta.efforts] : meta.efforts;
+            const setModel = (value: string) => {
+              if (w === "claude") setWorkers({ claude_model: value });
+              else if (w === "codex") setWorkers({ codex_model: value || null });
+              else setWorkers({ agy_model: value || null });
+            };
+            const setEffort = (value: string) => {
+              if (w === "claude") setWorkers({ claude_effort: value });
+              else if (w === "codex") setWorkers({ codex_effort: value || null });
+              else setWorkers({ agy_effort: value || null });
+            };
             return (
               <div key={w} className={on ? "worker-toggle on" : "worker-toggle"}>
-                <label className="check-row">
+                <div className="worker-head">
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      aria-label={`${w} を有効にする`}
+                      checked={on}
+                      onChange={(e) =>
+                        setWorkers({
+                          enabled: e.target.checked
+                            ? [...draft.workers.enabled, w]
+                            : draft.workers.enabled.filter((x) => x !== w),
+                        })
+                      }
+                    />
+                    <span className={`agent-badge agent-${w}`}>
+                      <span className="agent-dot" aria-hidden="true" />
+                      {w}
+                    </span>
+                  </label>
+                  <span className="worker-role">{meta.role}</span>
+                </div>
+                <label className="worker-field">
+                  <span>コマンド</span>
                   <input
-                    type="checkbox"
-                    aria-label={`${w} を有効にする`}
-                    checked={on}
-                    onChange={(e) =>
-                      setWorkers({
-                        enabled: e.target.checked
-                          ? [...draft.workers.enabled, w]
-                          : draft.workers.enabled.filter((x) => x !== w),
-                      })
-                    }
+                    aria-label={`${w} のコマンド`}
+                    value={draft.workers[binKey]}
+                    onChange={(e) => setWorkers({ [binKey]: e.target.value } as Partial<KantokuSettings["workers"]>)}
                   />
-                  <span className={`agent-badge agent-${w}`}>
-                    <span className="agent-dot" aria-hidden="true" />
-                    {w}
-                  </span>
                 </label>
-                <input
-                  aria-label={`${w} のコマンド`}
-                  value={draft.workers[binKey]}
-                  onChange={(e) => setWorkers({ [binKey]: e.target.value } as Partial<KantokuSettings["workers"]>)}
-                />
+                <label className="worker-field">
+                  <span>モデル</span>
+                  <input
+                    aria-label={`${w} のモデル`}
+                    placeholder={meta.modelPlaceholder}
+                    value={modelValue}
+                    onChange={(e) => setModel(e.target.value)}
+                  />
+                </label>
+                <label className="worker-field">
+                  <span>effort</span>
+                  <select aria-label={`${w} の effort`} value={effortValue} onChange={(e) => setEffort(e.target.value)}>
+                    <option value="">CLI 既定</option>
+                    {effortOptions.map((x) => (
+                      <option key={x} value={x}>
+                        {x}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="worker-preview">
+                  <code data-testid={`worker-preview-${w}`}>{workerCommandPreview(w, draft.workers)}</code>
+                </p>
               </div>
             );
           })}
+        </div>
+        <div className="form-grid worker-extra-grid">
+          <label>
+            <span>作業エージェントのタイムアウト（秒）</span>
+            <input
+              type="number"
+              min={30}
+              aria-label="作業エージェントのタイムアウト（秒）"
+              value={draft.workers.timeout_secs}
+              onChange={(e) => setWorkers({ timeout_secs: Number(e.target.value) || 0 })}
+            />
+          </label>
         </div>
       </section>
 

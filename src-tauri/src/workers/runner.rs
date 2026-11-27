@@ -193,11 +193,12 @@ impl WorkerRunner for ClaudeWorkerRunner {
     }
 }
 
-/// `codex exec -C <dir> -s workspace-write --skip-git-repo-check [-m <m>] <prompt>`
+/// `codex exec -C <dir> -s workspace-write --skip-git-repo-check [-m <m>] [-c model_reasoning_effort=<e>] <prompt>`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexWorkerRunner {
     pub binary: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub extra_args: Vec<String>,
 }
 
@@ -206,6 +207,7 @@ impl CodexWorkerRunner {
         Self {
             binary: binary.into(),
             model: None,
+            effort: None,
             extra_args: Vec::new(),
         }
     }
@@ -217,8 +219,11 @@ impl CodexWorkerRunner {
             .arg(task.workdir.to_string_lossy())
             .args(["-s", "workspace-write", "--skip-git-repo-check"])
             .cwd(&task.workdir);
-        if let Some(m) = &self.model {
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["-m", m]);
+        }
+        if let Some(e) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            spec = spec.args(["-c".to_string(), format!("model_reasoning_effort={e}")]);
         }
         spec.args(self.extra_args.clone()).arg(&task.prompt)
     }
@@ -233,11 +238,12 @@ impl WorkerRunner for CodexWorkerRunner {
     }
 }
 
-/// `agy --disable-slash-commands --mode accept-edits [--model <m>] --print=<prompt>`
+/// `agy --disable-slash-commands --mode accept-edits [--model <m>] [--effort <e>] --print=<prompt>`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyWorkerRunner {
     pub binary: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub extra_args: Vec<String>,
 }
 
@@ -246,6 +252,7 @@ impl AgyWorkerRunner {
         Self {
             binary: binary.into(),
             model: None,
+            effort: None,
             extra_args: Vec::new(),
         }
     }
@@ -254,8 +261,11 @@ impl AgyWorkerRunner {
         let mut spec = CommandSpec::new(&self.binary)
             .args(["--disable-slash-commands", "--mode", "accept-edits"])
             .cwd(&task.workdir);
-        if let Some(m) = &self.model {
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["--model", m]);
+        }
+        if let Some(e) = self.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            spec = spec.args(["--effort", e]);
         }
         spec.args(self.extra_args.clone())
             .arg(format!("--print={}", task.prompt))
@@ -287,13 +297,21 @@ impl WorkerSet {
 
     /// Real CLI runners configured from settings.
     pub fn from_settings(s: &WorkerSettings) -> Self {
+        let clean = |v: &str| {
+            let trimmed = v.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let clean_opt = |v: &Option<String>| v.as_deref().and_then(clean);
+
         let mut claude = ClaudeWorkerRunner::new(&s.claude_binary);
-        claude.model = Some(s.claude_model.clone()).filter(|m| !m.is_empty());
-        claude.effort = Some(s.claude_effort.clone()).filter(|e| !e.is_empty());
+        claude.model = clean(&s.claude_model);
+        claude.effort = clean(&s.claude_effort);
         let mut codex = CodexWorkerRunner::new(&s.codex_binary);
-        codex.model = s.codex_model.clone();
+        codex.model = clean_opt(&s.codex_model);
+        codex.effort = clean_opt(&s.codex_effort);
         let mut agy = AgyWorkerRunner::new(&s.agy_binary);
-        agy.model = s.agy_model.clone();
+        agy.model = clean_opt(&s.agy_model);
+        agy.effort = clean_opt(&s.agy_effort);
         Self::new().with(claude).with(codex).with(agy)
     }
 
@@ -436,6 +454,30 @@ mod tests {
         assert_eq!(
             c.args,
             ["--disable-slash-commands", "--mode", "accept-edits", "--print=do it"]
+        );
+        let mut codex = CodexWorkerRunner::new("codex");
+        codex.model = Some("gpt-5.4".into());
+        codex.effort = Some("high".into());
+        let c = codex.command(&t);
+        assert!(c.args.windows(2).any(|w| w == ["-m", "gpt-5.4"]));
+        assert!(c.args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=high"]));
+
+        let mut agy = AgyWorkerRunner::new("agy");
+        agy.model = Some("gemini-3-pro".into());
+        agy.effort = Some("xhigh".into());
+        let c = agy.command(&t);
+        assert_eq!(
+            c.args,
+            [
+                "--disable-slash-commands",
+                "--mode",
+                "accept-edits",
+                "--model",
+                "gemini-3-pro",
+                "--effort",
+                "xhigh",
+                "--print=do it",
+            ]
         );
         assert_eq!(c.cwd.as_deref(), Some(dir.path()));
     }

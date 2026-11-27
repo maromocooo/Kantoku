@@ -410,8 +410,10 @@ export interface WorkerSettings {
   claude_effort: string;
   codex_binary: string;
   codex_model: string | null;
+  codex_effort: string | null;
   agy_binary: string;
   agy_model: string | null;
+  agy_effort: string | null;
   enabled: WorkerKind[];
   timeout_secs: number;
 }
