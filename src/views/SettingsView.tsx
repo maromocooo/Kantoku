@@ -95,6 +95,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         workers: draft.workers,
         daihon_binary: draft.daihon_binary,
         daihon_watch_after_plan: draft.daihon_watch_after_plan,
+        daihon_auto_sync: draft.daihon_auto_sync,
         max_course_corrections: draft.max_course_corrections,
         verify_timeout_secs: draft.verify_timeout_secs,
       };
@@ -323,6 +324,17 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             />
           </label>
         </div>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={draft.daihon_auto_sync ?? true}
+            onChange={(e) => setTop({ daihon_auto_sync: e.target.checked })}
+          />
+          プラン承認時に Daihon を自動初期化・台本（シナリオ／ト書き）へ自動登録する
+        </label>
+        <p className="muted check-hint">
+          既存の .daihon.toml やシナリオファイルは変更しません。オンのときは daihon register を別途実行する必要はありません。
+        </p>
         <label className="check-row">
           <input
             type="checkbox"

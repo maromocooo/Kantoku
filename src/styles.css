@@ -1469,6 +1469,40 @@ input[type="radio"] {
   color: var(--text-3);
 }
 
+.plan-card-hints {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.daihon-hint,
+.daihon-linked {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.daihon-hint code,
+.daihon-linked code {
+  font-size: 11px;
+}
+
+.daihon-linked {
+  margin: 6px 0 0;
+  padding: 2px 8px;
+  width: fit-content;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.check-hint {
+  margin: -4px 0 8px 26px;
+  font-size: 12px;
+}
+
 .plan-raw {
   margin-top: 8px;
   font-size: 12.5px;

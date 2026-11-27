@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Eye, FileDiff, Loader2, RefreshCw, Target, Timer } from "lucide-react";
 import {
+  changesDaihonScenarios,
   errorText,
   type CheckItem,
   type DaihonSnapshot,
@@ -81,6 +82,27 @@ export default function DaihonView({ api, project }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Newly auto-registered scenarios / togaki show up right away.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    api
+      .onOrchestratorEvent((event) => {
+        if (changesDaihonScenarios(event)) void load();
+      })
+      .then((u) => {
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch(() => {
+        /* events unavailable (not inside Tauri) */
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [api, load]);
 
   async function runWatch() {
     if (!root) return;

@@ -111,6 +111,10 @@ export interface PlanDetails {
   memory_references?: string[];
   brain?: string;
   final_report?: FinalReport | null;
+  /** Existing unpassed Daihon scenario this plan continues (set at planning time). */
+  target_scenario_id?: string | null;
+  /** Daihon scenario / togaki this plan was registered as on approval. */
+  daihon_scenario_id?: string | null;
 }
 
 export type HitKind = "term" | "decision" | "project" | "message";
@@ -415,6 +419,8 @@ export interface KantokuSettings {
   workers: WorkerSettings;
   daihon_binary: string;
   daihon_watch_after_plan: boolean;
+  /** Initialise Daihon and register approved plans as scenarios / togaki automatically. */
+  daihon_auto_sync: boolean;
   max_course_corrections: number;
   verify_timeout_secs: number;
   current_project_id: string | null;
@@ -468,6 +474,16 @@ export type OrchestratorEvent =
     }
   | { type: "step_finished"; plan_id: string; step_id: string; position: number; summary: string }
   | { type: "daihon_checked"; plan_id: string; headline: string; drift_warnings: number }
+  | {
+      type: "daihon_synced";
+      plan_id: string;
+      scenario_id: string;
+      scenario_path: string;
+      is_togaki: boolean;
+      initialized: boolean;
+      created: boolean;
+    }
+  | { type: "daihon_sync_failed"; plan_id: string; reason: string }
   | { type: "course_correction_issued"; correction: CourseCorrection }
   | { type: "verification_finished"; plan_id: string; results: VerificationResult[] }
   | { type: "plan_completed"; plan_id: string; report: FinalReport }
@@ -555,6 +571,11 @@ export function isTauri(): boolean {
 // ---------------------------------------------------------------------------
 // Small helpers shared by views
 // ---------------------------------------------------------------------------
+
+/** Events after which Daihon scenarios (and the graph built from them) changed. */
+export function changesDaihonScenarios(event: OrchestratorEvent): boolean {
+  return event.type === "daihon_synced";
+}
 
 export function planDetails(plan: Plan | null | undefined): PlanDetails {
   if (!plan?.details_json) return {};

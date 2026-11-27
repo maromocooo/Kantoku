@@ -22,6 +22,7 @@ import type {
   Message,
   OrchestratorEvent,
   Plan,
+  PlanDetails,
   PlanStep,
   Project,
   ScenarioState,
@@ -98,6 +99,7 @@ export function defaultSettings(): KantokuSettings {
     },
     daihon_binary: "daihon",
     daihon_watch_after_plan: false,
+    daihon_auto_sync: true,
     max_course_corrections: 2,
     verify_timeout_secs: 600,
     current_project_id: null,
@@ -613,6 +615,52 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     return m;
   };
 
+  /** Mirror of the backend's approval hook: register the plan in Daihon. */
+  const syncToDaihon = (plan: Plan) => {
+    const proj = project(plan.project_id);
+    if (!data.settings.daihon_auto_sync || !proj.root_path) return;
+    const details = JSON.parse(plan.details_json ?? "{}") as PlanDetails;
+    if (details.daihon_scenario_id) return;
+    const list = (data.scenarios[proj.id] ??= []);
+    const initialized = list.length === 0;
+    const parent = list.find((s) => s.kind !== "togaki") ?? null;
+    const n = list.length + 1;
+    const id = `kantoku-plan-${plan.id.replace(/[^a-z0-9]/gi, "").toLowerCase().slice(-8) || n}`;
+    const path = `scenarios/${String(n).padStart(2, "0")}-${id}.md`;
+    list.push({
+      id,
+      title: plan.goal,
+      kind: parent ? "togaki" : "scenario",
+      parent: parent?.id ?? null,
+      blocked_by_parent: parent && parent.status !== "passed" ? parent.id : null,
+      priority: parent ? "P1" : "P0",
+      status: "pending",
+      summary: plan.request ?? plan.goal,
+      tags: ["kantoku-auto"],
+      path,
+      passed_steps: 0,
+      total_steps: plan.steps.length,
+      stopped_step: null,
+      failed_check: null,
+      drift: null,
+      last_checked_at: null,
+      last_checked_by: null,
+      steps: plan.steps.map((s, i) => ({
+        number: i + 1,
+        title: s.title,
+        status: "pending",
+        failed_check: null,
+        checks: [{ id: `s${i + 1}-c1`, mode: "auto", state: "pending", description: `『${s.title}』が完了している`, reason: null }],
+      })),
+    });
+    plan.details_json = JSON.stringify({ ...details, daihon_scenario_id: id });
+    const session = ensureSession(plan.project_id, plan.session_id ?? null);
+    const what = parent ? `ト書き（親: \`${parent.id}\`）` : "本筋シナリオ";
+    const m = post(session, "assistant", "progress", `Daihon 台本へ自動登録しました: \`${path}\`（${what}）`);
+    emit({ type: "message_added", message: clone(m) });
+    emit({ type: "daihon_synced", plan_id: plan.id, scenario_id: id, scenario_path: path, is_togaki: !!parent, initialized, created: true });
+  };
+
   const touchPlan = (plan: Plan) => {
     plan.updated_at = iso();
     emit({ type: "plan_updated", plan: clone(plan) });
@@ -859,6 +907,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       } else if (pending && isApproval(content)) {
         intent = "approve_plan";
         pending.status = "approved";
+        syncToDaihon(pending);
         plan = pending;
         body = "プランを承認しました。作業エージェントへ順に振り分けて自律実行します。";
         void runPlan(pending);
@@ -897,6 +946,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       const plan = data.plans.find((p) => p.id === planId);
       if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
       plan.status = "approved";
+      syncToDaihon(plan);
       touchPlan(plan);
       if (autoRun) void runPlan(plan);
       return clone(plan);

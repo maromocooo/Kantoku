@@ -61,6 +61,21 @@ describe("settings view", () => {
     await waitFor(() => expect(api.data.settings.workers.enabled).toEqual(["claude", "codex"]));
   });
 
+  it("shows the Daihon auto-registration toggle (on by default) and saves it", async () => {
+    const { api, user, onSaved } = setup();
+    const toggle = await screen.findByRole("checkbox", {
+      name: "プラン承認時に Daihon を自動初期化・台本（シナリオ／ト書き）へ自動登録する",
+    });
+    expect(toggle).toBeChecked();
+    const spy = vi.spyOn(api, "updateSettings");
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => expect(api.data.settings.daihon_auto_sync).toBe(false));
+    expect(spy.mock.calls[0][0].daihon_auto_sync).toBe(false);
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ settings: expect.objectContaining({ daihon_auto_sync: false }) }));
+  });
+
   it("shows save errors", async () => {
     const { api, user } = setup();
     vi.spyOn(api, "updateSettings").mockRejectedValue(new Error("invalid settings"));

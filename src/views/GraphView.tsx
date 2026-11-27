@@ -12,7 +12,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { errorText, type ContextGraph, type GraphNode, type KantokuApi, type NodeKind, type Project } from "../api";
+import { changesDaihonScenarios, errorText, type ContextGraph, type GraphNode, type KantokuApi, type NodeKind, type Project } from "../api";
 import {
   EDGE_JA,
   EDGE_LABEL,
@@ -117,6 +117,27 @@ export default function GraphView({ api, projects, currentProjectId }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Newly auto-registered scenarios / togaki show up right away.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    api
+      .onOrchestratorEvent((event) => {
+        if (changesDaihonScenarios(event)) void load();
+      })
+      .then((u) => {
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch(() => {
+        /* events unavailable (not inside Tauri) */
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [api, load]);
 
   // Track the canvas size (jsdom has no layout → keep the fallback).
   useLayoutEffect(() => {

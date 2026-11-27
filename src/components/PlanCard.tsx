@@ -1,4 +1,4 @@
-import { CheckCircle2, Circle, Loader2, Play, XCircle, Terminal, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Circle, Loader2, Play, XCircle, Terminal, ShieldCheck, Workflow } from "lucide-react";
 import { planDetails, type Plan } from "../api";
 import AgentBadge from "./AgentBadge";
 
@@ -31,14 +31,17 @@ interface Props {
   plan: Plan;
   onApprove?: () => void;
   approving?: boolean;
+  /** Approval will register the plan in Daihon (setting on + project root set). */
+  daihonAutoSync?: boolean;
 }
 
 /**
  * Plan approval card: approach, steps with the routed worker and the reason,
  * and the verification commands that will run after completion.
  */
-export default function PlanCard({ plan, onApprove, approving = false }: Props) {
+export default function PlanCard({ plan, onApprove, approving = false, daihonAutoSync = false }: Props) {
   const details = planDetails(plan);
+  const linked = details.daihon_scenario_id ?? null;
   const commands = [...(details.verification_commands ?? []), ...(details.usage_commands ?? [])];
   const waiting = plan.status === "planning";
   return (
@@ -50,6 +53,12 @@ export default function PlanCard({ plan, onApprove, approving = false }: Props) 
         </div>
         <span className={`status-pill pill-${plan.status}`}>{PLAN_STATUS_LABEL[plan.status] ?? plan.status}</span>
       </header>
+      {linked && (
+        <p className="daihon-linked" data-testid="daihon-linked">
+          <Workflow size={12} aria-hidden="true" />
+          Daihon 連携済み: <code>{linked}</code>
+        </p>
+      )}
       {plan.summary && <p className="plan-summary">{plan.summary}</p>}
       {plan.approach && (
         <div className="plan-approach">
@@ -90,7 +99,15 @@ export default function PlanCard({ plan, onApprove, approving = false }: Props) 
       )}
       {waiting && onApprove && (
         <footer className="plan-card-foot">
-          <p className="hint">承認するまで作業エージェントは起動しません。修正点はそのままチャットで伝えてください。</p>
+          <div className="plan-card-hints">
+            <p className="hint">承認するまで作業エージェントは起動しません。修正点はそのままチャットで伝えてください。</p>
+            {daihonAutoSync && !linked && (
+              <p className="hint daihon-hint" data-testid="daihon-auto-sync-hint">
+                <Workflow size={12} aria-hidden="true" />
+                承認すると Daihon 台本へ自動登録されます（<code>daihon register</code> 不要）
+              </p>
+            )}
+          </div>
           <button type="button" className="btn primary" onClick={onApprove} disabled={approving}>
             {approving ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
             承認して自律開発を開始

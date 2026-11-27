@@ -23,6 +23,8 @@ interface Props {
   projects?: Project[];
   sessionId: string | null;
   onSessionUsed?: (sessionId: string) => void;
+  /** The "auto-register approved plans in Daihon" setting. */
+  daihonAutoSync?: boolean;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -54,7 +56,8 @@ function buildItems(messages: Message[]): Item[] {
  * plan approval card, a low-noise run status strip, cross-project citations
  * and the final deliverable report.
  */
-export default function ChatView({ api, project, projects = [], sessionId, onSessionUsed }: Props) {
+export default function ChatView({ api, project, projects = [], sessionId, onSessionUsed, daihonAutoSync = true }: Props) {
+  const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [report, setReport] = useState<FinalReport | null>(null);
@@ -143,6 +146,17 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             return;
           case "daihon_checked":
             if (planRef.current?.id === event.plan_id) setDaihonHeadline(event.headline);
+            return;
+          case "daihon_synced": {
+            const current = planRef.current;
+            if (current?.id !== event.plan_id) return;
+            if (planDetails(current).daihon_scenario_id === event.scenario_id) return;
+            const details = { ...planDetails(current), daihon_scenario_id: event.scenario_id };
+            adoptPlan({ ...current, details_json: JSON.stringify(details) });
+            return;
+          }
+          case "daihon_sync_failed":
+            if (planRef.current?.id === event.plan_id) setNotice(`Daihon への自動登録に失敗しました（承認は有効です）: ${event.reason}`);
             return;
           case "course_correction_issued": {
             const c = event.correction;
@@ -241,7 +255,7 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
     if (!isUser && m.kind === "plan" && index === lastPlanIdx && plan) {
       body = (
         <>
-          <PlanCard plan={plan} onApprove={approve} approving={approving} />
+          <PlanCard plan={plan} onApprove={approve} approving={approving} daihonAutoSync={autoSync} />
           <details className="plan-raw">
             <summary>プランの全文</summary>
             <Markdown text={m.content} />
@@ -313,7 +327,7 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
                   監
                 </div>
                 <div className="msg-content">
-                  <PlanCard plan={plan} onApprove={approve} approving={approving} />
+                  <PlanCard plan={plan} onApprove={approve} approving={approving} daihonAutoSync={autoSync} />
                   {report && lastReportIdx < 0 && <ReportCard report={report} />}
                 </div>
               </li>

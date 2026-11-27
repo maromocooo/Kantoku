@@ -9,13 +9,20 @@ import ChatView from "./ChatView";
 import { fakeApi } from "../test/fakes";
 import type { FinalReport, Plan } from "../api";
 
-function setup(options: Parameters<typeof fakeApi>[0] = {}) {
+function setup(options: Parameters<typeof fakeApi>[0] = {}, daihonAutoSync = true) {
   const { api, emit } = fakeApi(options);
   const project = api.data.projects[0];
   const onSessionUsed = vi.fn();
   const user = userEvent.setup();
   const utils = render(
-    <ChatView api={api} project={project} projects={api.data.projects} sessionId={null} onSessionUsed={onSessionUsed} />,
+    <ChatView
+      api={api}
+      project={project}
+      projects={api.data.projects}
+      sessionId={null}
+      onSessionUsed={onSessionUsed}
+      daihonAutoSync={daihonAutoSync}
+    />,
   );
   return { api, emit, project, user, onSessionUsed, ...utils };
 }
@@ -277,6 +284,58 @@ describe("chat — plan approval and autonomous run", () => {
     render(<ChatView api={api} project={project} sessionId={session.id} />);
     const card = await screen.findByRole("region", { name: "完了レポート" });
     expect(within(card).getByText("npm test")).toBeInTheDocument();
+  });
+});
+
+describe("chat — Daihon auto-registration on approval", () => {
+  it("tells the user that approval registers the plan in Daihon (no daihon register)", async () => {
+    const { user } = setup();
+    await send(user, "挨拶 CLI が欲しい");
+    const card = await screen.findByRole("region", { name: "プラン承認カード" });
+    expect(within(card).getByTestId("daihon-auto-sync-hint")).toHaveTextContent(
+      "承認すると Daihon 台本へ自動登録されます（daihon register 不要）",
+    );
+    expect(within(card).queryByTestId("daihon-linked")).toBeNull();
+  });
+
+  it("hides the hint when auto-registration is turned off", async () => {
+    const { user } = setup({}, false);
+    await send(user, "挨拶 CLI が欲しい");
+    const card = await screen.findByRole("region", { name: "プラン承認カード" });
+    expect(within(card).queryByTestId("daihon-auto-sync-hint")).toBeNull();
+  });
+
+  it("shows the linked scenario badge after approval and logs the registration", async () => {
+    const { api, user } = setup();
+    vi.spyOn(api, "runPlanAutonomous").mockResolvedValue({ plan_id: "x", started: false, message: "" });
+    await send(user, "挨拶 CLI が欲しい");
+    await user.click(await screen.findByRole("button", { name: "承認して自律開発を開始" }));
+    const card = screen.getByRole("region", { name: "プラン承認カード" });
+    const badge = await within(card).findByTestId("daihon-linked");
+    const scenarioId = JSON.parse(api.data.plans[0].details_json ?? "{}").daihon_scenario_id as string;
+    expect(scenarioId).toMatch(/^kantoku-plan-/);
+    expect(badge).toHaveTextContent(`Daihon 連携済み: ${scenarioId}`);
+    expect(within(card).queryByTestId("daihon-auto-sync-hint")).toBeNull();
+    expect(screen.getByText(/Daihon 台本へ自動登録しました/)).toBeInTheDocument();
+    const scenario = api.data.scenarios[api.data.projects[0].id].find((s) => s.id === scenarioId)!;
+    expect(scenario).toMatchObject({ kind: "togaki", priority: "P1", status: "pending" });
+  });
+
+  it("adopts the scenario id from a daihon_synced event", async () => {
+    const { api, emit, user } = setup();
+    await send(user, "挨拶 CLI が欲しい");
+    const plan = api.data.plans[0];
+    await emit({ type: "plan_updated", plan: { ...plan, status: "approved" } });
+    await emit({
+      type: "daihon_synced",
+      plan_id: plan.id,
+      scenario_id: "kantoku-greet-cli-1a2b3c",
+      scenario_path: "/repo/scenarios/01-kantoku-greet-cli-1a2b3c.md",
+      is_togaki: false,
+      initialized: true,
+      created: true,
+    });
+    expect(screen.getByTestId("daihon-linked")).toHaveTextContent("Daihon 連携済み: kantoku-greet-cli-1a2b3c");
   });
 });
 

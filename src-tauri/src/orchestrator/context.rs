@@ -21,6 +21,11 @@ pub struct PlanDetails {
     pub daihon_focus: Option<DaihonBrief>,
     pub brain: String,
     pub final_report: Option<FinalReport>,
+    /// Existing unpassed Daihon scenario this plan continues / fixes (set at
+    /// planning time); approval then reuses it instead of registering a new one.
+    pub target_scenario_id: Option<String>,
+    /// Daihon scenario / togaki this plan was registered as on approval.
+    pub daihon_scenario_id: Option<String>,
 }
 
 impl PlanDetails {
@@ -86,6 +91,9 @@ pub struct OverseerContext {
     pub related_memories: Vec<MemorySnippet>,
     pub memory_references: Vec<String>,
     pub daihon_focus: Option<DaihonBrief>,
+    /// Daihon scenario / togaki this plan was registered as on approval.
+    #[serde(default)]
+    pub daihon_scenario_id: Option<String>,
     pub course_corrections: Vec<CorrectionBrief>,
 }
 
@@ -143,6 +151,9 @@ impl OverseerContext {
                 out.push('\n');
             }
             None => out.push_str("（Daihon 情報なし）\n"),
+        }
+        if let Some(id) = &self.daihon_scenario_id {
+            out.push_str(&format!("このプランの Daihon 台本: `{id}`\n"));
         }
         if !self.course_corrections.is_empty() {
             out.push_str("\n## これまでの軌道修正\n");

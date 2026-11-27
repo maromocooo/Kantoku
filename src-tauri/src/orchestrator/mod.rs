@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::daihon::{DaihonClient, DaihonSnapshot, SnapshotMode, WatchOptions};
+use crate::daihon::{infer_target_scenario, DaihonClient, DaihonSnapshot, DaihonSyncResult, SnapshotMode, WatchOptions};
 use crate::llm::{
     BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, MemorySnippet,
     OverseerBrain, PlanRequest, QaProjectGroup, QaRequest, ReportRequest, ReviewRequest, ReviewVerdict,
@@ -104,6 +104,10 @@ pub struct OrchestratorConfig {
     pub daihon_binary: String,
     pub daihon_mode: SnapshotMode,
     pub daihon_watch_after_plan: bool,
+    /// On approval, initialise Daihon if needed and register the plan as a
+    /// scenario / togaki. Off by default here (tests build configs directly);
+    /// the app turns it on through [`Self::from_settings`].
+    pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub max_fix_rounds: u32,
     pub worker_timeout: Duration,
@@ -119,6 +123,7 @@ impl OrchestratorConfig {
             daihon_binary: "daihon".into(),
             daihon_mode: SnapshotMode::Auto,
             daihon_watch_after_plan: false,
+            daihon_auto_sync: false,
             max_course_corrections: 2,
             max_fix_rounds: 1,
             worker_timeout: Duration::from_secs(1800),
@@ -132,6 +137,7 @@ impl OrchestratorConfig {
         Self {
             daihon_binary: s.daihon_binary.clone(),
             daihon_watch_after_plan: s.daihon_watch_after_plan,
+            daihon_auto_sync: s.daihon_auto_sync,
             max_course_corrections: s.max_course_corrections,
             worker_timeout: Duration::from_secs(s.workers.timeout_secs.max(1)),
             verify_timeout: Duration::from_secs(s.verify_timeout_secs.max(1)),
@@ -167,6 +173,17 @@ pub enum OrchestratorEvent {
         headline: String,
         drift_warnings: usize,
     },
+    /// The approved plan was registered in (or linked to) the Daihon scenarios.
+    DaihonSynced {
+        plan_id: String,
+        scenario_id: String,
+        scenario_path: String,
+        is_togaki: bool,
+        initialized: bool,
+        created: bool,
+    },
+    /// Automatic Daihon registration failed; the approval itself stands.
+    DaihonSyncFailed { plan_id: String, reason: String },
     CourseCorrectionIssued { correction: CourseCorrection },
     VerificationFinished {
         plan_id: String,
@@ -262,6 +279,14 @@ enum StepExit {
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
+
+/// Daihon brief for prompts (None when the project has no scenarios yet).
+fn brief_of(snap: &DaihonSnapshot) -> Option<DaihonBrief> {
+    if snap.scenarios.is_empty() && snap.drift_warnings.is_empty() {
+        return None;
+    }
+    Some(brief_from_snapshot(snap))
+}
 
 pub struct Orchestrator {
     store: Arc<Mutex<MemoryStore>>,
@@ -399,11 +424,95 @@ impl Orchestrator {
     }
 
     fn daihon_brief_for(&self, root: Option<&str>) -> Option<DaihonBrief> {
-        let snap = self.daihon_snapshot(Path::new(root?))?;
-        if snap.scenarios.is_empty() && snap.drift_warnings.is_empty() {
-            return None;
+        brief_of(&self.daihon_snapshot(Path::new(root?))?)
+    }
+
+    /// Register an approved plan in Daihon (see [`DaihonClient::sync_approved_plan`])
+    /// and remember the scenario id in the plan details.
+    fn sync_plan_to_daihon(&self, plan: &Plan, root: &Path) -> std::result::Result<(Plan, DaihonSyncResult), String> {
+        let mut details = PlanDetails::from_plan(plan);
+        let result = self
+            .daihon_client(root)
+            .sync_approved_plan(plan, &details)
+            .map_err(|e| e.to_string())?;
+        details.daihon_scenario_id = Some(result.scenario_id.clone());
+        let plan = self
+            .db(|s| {
+                s.set_plan_details(&plan.id, &details.to_json())?;
+                s.get_plan(&plan.id)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((plan, result))
+    }
+
+    /// Approval hook: auto-register in Daihon when enabled. Failures are
+    /// logged and reported in the chat but never block the approval.
+    fn auto_sync_daihon(&self, plan: Plan) -> Result<Plan> {
+        if !self.config.daihon_auto_sync {
+            return Ok(plan);
         }
-        Some(brief_from_snapshot(&snap))
+        let project = self.db(|s| s.get_project(&plan.project_id))?;
+        let Some(root) = project.root_path.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) else {
+            return Ok(plan);
+        };
+        let session_id = match &plan.session_id {
+            Some(s) => s.clone(),
+            None => self.ensure_session(&project.id, None)?.id,
+        };
+        match self.sync_plan_to_daihon(&plan, &root) {
+            Ok((plan, r)) => {
+                let what = if r.is_togaki {
+                    format!("ト書き（親: `{}`）", r.parent_id.as_deref().unwrap_or("?"))
+                } else {
+                    "本筋シナリオ".to_string()
+                };
+                let line = match r.outcome {
+                    crate::daihon::SyncOutcome::Created => format!(
+                        "Daihon 台本へ自動登録しました: `{}`（{what}, {}, `{}`）{}",
+                        r.relative_path,
+                        r.priority,
+                        r.scenario_id,
+                        if r.initialized { " — Daihon を自動初期化しました" } else { "" }
+                    ),
+                    crate::daihon::SyncOutcome::AlreadySynced => {
+                        format!("Daihon 台本には登録済みです: `{}`（`{}`）", r.relative_path, r.scenario_id)
+                    }
+                    crate::daihon::SyncOutcome::ReusedExisting => format!(
+                        "既存の未通過シナリオ `{}` の続きとして Daihon 台本に紐づけました（新規登録なし）",
+                        r.scenario_id
+                    ),
+                };
+                self.log_event(
+                    &plan.project_id,
+                    Some(&plan.id),
+                    None,
+                    "daihon_synced",
+                    &line,
+                    serde_json::to_value(&r).ok(),
+                )?;
+                self.post(&session_id, "progress", &line)?;
+                self.emit(OrchestratorEvent::DaihonSynced {
+                    plan_id: plan.id.clone(),
+                    scenario_id: r.scenario_id.clone(),
+                    scenario_path: r.scenario_path.clone(),
+                    is_togaki: r.is_togaki,
+                    initialized: r.initialized,
+                    created: r.created(),
+                });
+                Ok(plan)
+            }
+            Err(reason) => {
+                eprintln!("[kantoku] daihon auto-sync failed for plan {}: {reason}", plan.id);
+                let line = format!("⚠️ Daihon 台本への自動登録に失敗しました（プランの承認はそのまま有効です）: {reason}");
+                self.log_event(&plan.project_id, Some(&plan.id), None, "daihon_sync_failed", &line, None)?;
+                self.post(&session_id, "progress", &line)?;
+                self.emit(OrchestratorEvent::DaihonSyncFailed {
+                    plan_id: plan.id.clone(),
+                    reason,
+                });
+                Ok(plan)
+            }
+        }
     }
 
     // -- chat ---------------------------------------------------------------
@@ -622,7 +731,14 @@ impl Orchestrator {
         let project = self.db(|s| s.get_project(project_id))?;
         let bundle = self.db(|s| s.recall_for_project(project_id, request, RECALL_LIMIT))?;
         let memories = snippets_from_bundle(&bundle, project_id);
-        let daihon = self.daihon_brief_for(project.root_path.as_deref());
+        let snapshot = project
+            .root_path
+            .as_deref()
+            .and_then(|r| self.daihon_snapshot(Path::new(r)));
+        let daihon = snapshot.as_ref().and_then(brief_of);
+        let target_scenario_id = snapshot
+            .as_ref()
+            .and_then(|s| infer_target_scenario(request, &s.scenarios));
         let conversation = match session_id {
             Some(sid) => self.recent_conversation(sid, 10)?,
             None => vec![],
@@ -676,6 +792,8 @@ impl Orchestrator {
             daihon_focus: daihon,
             brain: self.brain.name(),
             final_report: None,
+            target_scenario_id,
+            daihon_scenario_id: None,
         };
         let plan = self.db(|s| {
             for old in s.list_plans(project_id)? {
@@ -719,6 +837,7 @@ impl Orchestrator {
         }
         let plan = self.db(|s| s.set_plan_status(plan_id, PlanStatus::Approved.as_str()))?;
         self.log_event(&plan.project_id, Some(plan_id), None, "plan_approved", "ユーザーがプランを承認", None)?;
+        let plan = self.auto_sync_daihon(plan)?;
         self.persist_context(plan_id)?;
         self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
         Ok(plan)
@@ -803,6 +922,7 @@ impl Orchestrator {
             related_memories: details.related_memories,
             memory_references: details.memory_references,
             daihon_focus: details.daihon_focus,
+            daihon_scenario_id: details.daihon_scenario_id,
             course_corrections,
         })
     }

@@ -176,7 +176,15 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
             project && <DaihonView api={api} project={project} />
           ) : (
             project && (
-              <ChatView key={project.id} api={api} project={project} projects={projects} sessionId={sessionId} onSessionUsed={onSessionUsed} />
+              <ChatView
+                key={project.id}
+                api={api}
+                project={project}
+                projects={projects}
+                sessionId={sessionId}
+                onSessionUsed={onSessionUsed}
+                daihonAutoSync={settings?.settings.daihon_auto_sync ?? true}
+              />
             )
           )}
         </div>

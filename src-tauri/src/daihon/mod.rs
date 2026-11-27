@@ -7,8 +7,13 @@
 //! (`scenarios/*.md`, `.daihon/NEXT_TASK.md`, `.daihon/runs/*.json`).
 
 mod parse;
+mod sync;
 
 pub use parse::{parse_next_task, parse_scenario, split_frontmatter, FmValue};
+pub use sync::{
+    ensure_gitignore_entry, infer_target_scenario, is_valid_scenario_id, render_scenario_markdown, unique_scenario_id,
+    DaihonSyncResult, SyncOutcome, AUTO_TAG, PLAN_ID_KEY,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;

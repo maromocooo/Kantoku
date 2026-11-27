@@ -4,11 +4,11 @@ import DaihonView from "./DaihonView";
 import { fakeApi } from "../test/fakes";
 
 function setup(projectIndex = 0) {
-  const { api } = fakeApi();
+  const { api, emit } = fakeApi();
   const user = userEvent.setup();
   const project = api.data.projects[projectIndex];
   render(<DaihonView api={api} project={project} />);
-  return { api, user, project };
+  return { api, emit, user, project };
 }
 
 describe("Daihon & workers view", () => {
@@ -78,5 +78,38 @@ describe("Daihon & workers view", () => {
     render(<DaihonView api={api} project={project} />);
     await waitFor(() => expect(screen.getByText("プラン履歴")).toBeInTheDocument());
     expect(screen.getByText("挨拶 CLI が欲しい")).toBeInTheDocument();
+  });
+  it("reloads right away when a plan is auto-registered (daihon_synced)", async () => {
+    const { api, emit, project } = setup();
+    const tree = await screen.findByRole("region", { name: "シナリオとト書き" });
+    await within(tree).findAllByTestId("scenario-node");
+    const parent = api.data.scenarios[project.id][0];
+    api.data.scenarios[project.id].push({
+      ...parent,
+      id: "kantoku-csv-export-1a2b3c",
+      title: "CSV エクスポート",
+      kind: "togaki",
+      parent: parent.id,
+      priority: "P1",
+      status: "pending",
+      drift: null,
+      path: "scenarios/05-kantoku-csv-export-1a2b3c.md",
+    });
+    await emit({
+      type: "daihon_synced",
+      plan_id: "plan-x",
+      scenario_id: "kantoku-csv-export-1a2b3c",
+      scenario_path: "scenarios/05-kantoku-csv-export-1a2b3c.md",
+      is_togaki: true,
+      initialized: false,
+      created: true,
+    });
+    await waitFor(() =>
+      expect(
+        within(tree)
+          .getAllByTestId("scenario-node")
+          .map((n) => n.getAttribute("data-scenario-id")),
+      ).toContain("kantoku-csv-export-1a2b3c"),
+    );
   });
 });

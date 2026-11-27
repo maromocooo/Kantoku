@@ -127,6 +127,9 @@ pub struct KantokuSettings {
     pub daihon_binary: String,
     /// Run `daihon watch` (separate watcher agent) after all steps finish.
     pub daihon_watch_after_plan: bool,
+    /// On plan approval, initialise Daihon if needed and register the plan as
+    /// a scenario / togaki automatically (no separate `daihon register`).
+    pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub verify_timeout_secs: u64,
     pub current_project_id: Option<String>,
@@ -139,6 +142,7 @@ impl Default for KantokuSettings {
             workers: WorkerSettings::default(),
             daihon_binary: "daihon".into(),
             daihon_watch_after_plan: false,
+            daihon_auto_sync: true,
             max_course_corrections: 2,
             verify_timeout_secs: 600,
             current_project_id: None,
@@ -275,6 +279,23 @@ mod tests {
         );
         assert_eq!(s.brain.cli_permission_mode, "plan");
         assert_eq!(s.daihon_binary, "daihon");
+        assert!(s.daihon_auto_sync, "auto-sync to Daihon is on by default");
+    }
+
+    #[test]
+    fn daihon_auto_sync_patch_and_legacy_documents() {
+        let off = KantokuSettings::default()
+            .apply_patch(&json!({"daihon_auto_sync": false}))
+            .unwrap();
+        assert!(!off.daihon_auto_sync);
+        // Settings saved before the field existed default to on.
+        let legacy: KantokuSettings = serde_json::from_str(r#"{"daihon_binary":"daihon"}"#).unwrap();
+        assert!(legacy.daihon_auto_sync);
+        let cfg = crate::orchestrator::OrchestratorConfig::from_settings(&off, "/tmp/k");
+        assert!(!cfg.daihon_auto_sync);
+        let cfg = crate::orchestrator::OrchestratorConfig::from_settings(&KantokuSettings::default(), "/tmp/k");
+        assert!(cfg.daihon_auto_sync);
+        assert!(!crate::orchestrator::OrchestratorConfig::new("/tmp/k").daihon_auto_sync);
     }
 
     #[test]
