@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Compass, Lightbulb, ListChecks, MessageCircleQuestion, Sparkles } from "lucide-react";
+import { Compass, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, ScrollText, Sparkles } from "lucide-react";
 import {
   errorText,
   planDetails,
@@ -13,6 +13,7 @@ import {
   type RuntimeLogEntry,
   RUNTIME_LOG_CAPACITY,
 } from "../api";
+import ActivityLogModal, { activityPreviewLine } from "../components/ActivityLogModal";
 import Markdown from "../components/Markdown";
 import PlanCard from "../components/PlanCard";
 import CitationCards from "../components/CitationCards";
@@ -531,33 +532,33 @@ function QuickPrompt({
   );
 }
 
-/** Progress / course-correction messages folded into one quiet row. */
+/** Progress / course-correction messages folded into one quiet row that opens a readable modal. */
 function ActivityLog({ messages }: { messages: Message[] }) {
   const [open, setOpen] = useState(false);
   const last = messages[messages.length - 1];
   const corrections = messages.filter((m) => m.kind === "course_correction").length;
-  const firstLine = (s: string) => s.split("\n")[0];
   return (
     <li className="activity-log" data-testid="activity-log">
-      <button type="button" className="activity-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+      <button
+        type="button"
+        className="activity-toggle"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+      >
+        <ScrollText size={13} className="activity-toggle-icon" aria-hidden="true" />
         <span className="activity-count">作業ログ {messages.length} 件</span>
         {corrections > 0 && (
           <span className="note-badge correction">
             <Compass size={11} aria-hidden="true" /> 軌道修正 {corrections}
           </span>
         )}
-        {!open && <span className="activity-last truncate">{firstLine(last.content)}</span>}
+        <span className="activity-last truncate">{activityPreviewLine(last)}</span>
+        <span className="activity-open-hint">
+          開く <Maximize2 size={11} aria-hidden="true" />
+        </span>
       </button>
-      {open && (
-        <ul className="activity-items">
-          {messages.map((m) => (
-            <li key={m.id} className={`activity-item kind-${m.kind}`}>
-              <Markdown text={m.content} />
-            </li>
-          ))}
-        </ul>
-      )}
+      <ActivityLogModal open={open} messages={messages} onClose={() => setOpen(false)} />
     </li>
   );
 }

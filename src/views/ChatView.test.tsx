@@ -221,9 +221,14 @@ describe("chat — plan approval and autonomous run", () => {
     const log = screen.getByTestId("activity-log");
     expect(log).toHaveTextContent("作業ログ 2 件");
     expect(log).toHaveTextContent("軌道修正 1");
-    expect(within(log).queryByRole("list")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "作業ログ" })).toBeNull();
     await user.click(within(log).getByRole("button", { name: /作業ログ/ }));
-    expect(within(log).getByText("✔️ Step 1/4 完了（claude）")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "作業ログ" });
+    expect(within(dialog).getByText("Step 1/4")).toBeInTheDocument();
+    expect(within(dialog).getByText("claude")).toBeInTheDocument();
+    expect(within(dialog).getByText("本筋へ戻します")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "作業ログを閉じる" }));
+    expect(screen.queryByRole("dialog", { name: "作業ログ" })).toBeNull();
 
     // Messages of other sessions are ignored.
     await emit({
