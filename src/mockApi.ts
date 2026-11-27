@@ -7,6 +7,7 @@
  * Daihon snapshots, the context graph and settings.
  */
 import type {
+  ActiveAgent,
   ChatResponse,
   Citation,
   ContextGraph,
@@ -1134,6 +1135,9 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async clearRuntimeLogs() {
       runtimeLogs.length = 0;
+    },
+    async getActiveAgents(): Promise<ActiveAgent[]> {
+      return [];
     },
     async getSettings() {
       return view(data.settings);

@@ -20,7 +20,7 @@ pub mod verify;
 
 pub use context::{build_worker_prompt, render_plan_message, FinalReport, OverseerContext, PlanDetails};
 pub use drift::{brief_from_snapshot, detect_drift_or_deviation, CourseCorrection, DriftInput};
-pub use intent::{classify_intent, Intent};
+pub use intent::{classify_intent, requested_worker_hint, Intent};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::active_agents::{ActiveAgent, ActiveAgentRegistry, ActiveAgentSpec, AgentRole};
 use crate::daihon::{infer_target_scenario, DaihonClient, DaihonSnapshot, DaihonSyncResult, SnapshotMode, WatchOptions};
 use crate::llm::{
     BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, MemorySnippet,
@@ -208,6 +209,8 @@ pub enum OrchestratorEvent {
     /// One line of the behind-the-scenes runtime log (process launches,
     /// heartbeats, stderr, exits) — shown in the chat's runtime-log drawer.
     RuntimeLog { entry: RuntimeLogEntry },
+    /// Ground-truth list of currently active agents across app & daemon.
+    ActiveAgentsChanged { agents: Vec<ActiveAgent> },
 }
 
 pub trait ProgressSink: Send + Sync {
@@ -266,6 +269,15 @@ pub struct QaAnswer {
     pub unknown_project: Option<String>,
 }
 
+/// Background read-only investigation job spawned directly from chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvestigationRequest {
+    pub project_id: String,
+    pub session_id: String,
+    pub topic: String,
+    pub worker: WorkerKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatResponse {
     pub session_id: String,
@@ -277,6 +289,10 @@ pub struct ChatResponse {
     pub extracted_decisions: Vec<Decision>,
     pub extracted_terms: Vec<GlossaryTerm>,
     pub notices: Vec<String>,
+    /// Populated when `intent == Intent::Investigate` and a background
+    /// investigation subagent should be launched in a separate process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<InvestigationRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +328,8 @@ pub struct Orchestrator {
     config: OrchestratorConfig,
     sink: Arc<dyn ProgressSink>,
     logger: RuntimeLogger,
+    active_agents: Arc<ActiveAgentRegistry>,
+    extra_active_agents: Vec<ActiveAgent>,
 }
 
 const RECALL_LIMIT: usize = 6;
@@ -331,6 +349,8 @@ impl Orchestrator {
             config,
             sink: Arc::new(NullSink),
             logger: RuntimeLogger::disabled(),
+            active_agents: Arc::new(ActiveAgentRegistry::new("in_app")),
+            extra_active_agents: Vec::new(),
         }
     }
 
@@ -342,6 +362,20 @@ impl Orchestrator {
     /// Report worker / `daihon` / verification activity to the runtime log.
     pub fn with_runtime_logger(mut self, logger: RuntimeLogger) -> Self {
         self.logger = logger;
+        self
+    }
+
+    /// Attach the shared live active-agent registry so running steps,
+    /// verification, Daihon watch and overseer turns appear in real time.
+    pub fn with_active_agents(mut self, registry: Arc<ActiveAgentRegistry>) -> Self {
+        self.active_agents = registry;
+        self
+    }
+
+    /// Additional active agents running in another process (e.g. `kantoku --daemon`),
+    /// passed so overseer chat replies always reflect ground truth.
+    pub fn with_extra_active_agents(mut self, agents: Vec<ActiveAgent>) -> Self {
+        self.extra_active_agents = agents;
         self
     }
 
@@ -608,9 +642,18 @@ impl Orchestrator {
             return Err(OrchestratorError::InvalidState("メッセージが空です".into()));
         }
         let session = self.ensure_session(project_id, session_id)?;
+        let project_name = self.db(|s| s.get_project(project_id)).ok().map(|p| p.name);
         let pending = self.pending_plan(project_id)?;
         let intent = classify_intent(text, pending.is_some());
         let received = std::time::Instant::now();
+        let _overseer_guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Overseer,
+            agent: overseer_agent_label(&self.brain.name()),
+            log_source: "overseer".into(),
+            project_id: Some(project_id.to_string()),
+            project_name: project_name.clone(),
+            task: format!("{}を処理中", intent_label(&intent)),
+        });
         self.logger.info(
             "orchestrator",
             format!("メッセージ受信: {} として処理を開始（俯瞰エージェント: {}）", intent_label(&intent), self.brain.name()),
@@ -620,6 +663,7 @@ impl Orchestrator {
         let mut extracted_terms = Vec::new();
         let mut plan = None;
         let mut qa = None;
+        let mut investigation: Option<InvestigationRequest> = None;
 
         let (user_message, reply_kind, mut reply_text) = match intent {
             Intent::MemoryQuestion => {
@@ -657,6 +701,49 @@ impl Orchestrator {
                 plan = Some(p);
                 (out.message, "plan", body)
             }
+            Intent::Investigate => {
+                let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
+                extracted_decisions = out.decisions;
+                extracted_terms = out.terms;
+                let project = self.db(|s| s.get_project(project_id))?;
+                let root = self.resolve_project_root(&project);
+                if root.is_none() {
+                    (
+                        out.message,
+                        "chat",
+                        format!(
+                            "プロジェクト「{}」の作業ディレクトリ（`root_path`）が未設定か存在しないため、裏調査サブエージェントを起動できませんでした。ディレクトリを設定してから再度お知らせください。",
+                            project.name
+                        ),
+                    )
+                } else {
+                    let worker = self.pick_investigation_worker(text);
+                    if let Some(w) = worker {
+                        let short = clip_one_line(text, 80);
+                        investigation = Some(InvestigationRequest {
+                            project_id: project.id.clone(),
+                            session_id: session.id.clone(),
+                            topic: text.to_string(),
+                            worker: w,
+                        });
+                        (
+                            out.message,
+                            "chat",
+                            format!(
+                                "🔎 裏調査サブエージェント（**{w}**）を別プロセスで起動します。\n\n\
+                                 - 調査内容: {short}\n\
+                                 - 完了したらこのチャットに結果を報告します（画面右上の「稼働中」から進捗と実行ログを確認できます）。"
+                            ),
+                        )
+                    } else {
+                        (
+                            out.message,
+                            "chat",
+                            "有効な作業エージェントが設定されていないため、裏調査サブエージェントを起動できませんでした。設定画面で claude / codex / agy のいずれかを有効にしてください。".to_string(),
+                        )
+                    }
+                }
+            }
             Intent::Chat => {
                 let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
                 extracted_decisions = out.decisions;
@@ -667,6 +754,14 @@ impl Orchestrator {
                 let active = self.active_plan(project_id)?.map(|p| {
                     format!("{}（状態: {}）", p.goal, p.status)
                 });
+                let active_agents: Vec<String> = self
+                    .active_agents
+                    .list()
+                    .into_iter()
+                    .chain(self.extra_active_agents.iter().cloned())
+                    .filter(|a| a.id != _overseer_guard.id())
+                    .map(|a| a.prompt_line())
+                    .collect();
                 let req = ChatRequest {
                     project_name: project.name.clone(),
                     message: text.to_string(),
@@ -674,6 +769,7 @@ impl Orchestrator {
                     memories,
                     active_plan: active,
                     daihon: self.daihon_brief_for(project.root_path.as_deref()),
+                    active_agents,
                 };
                 let reply = self.brain.chat(&req).or_else(|_| DeterministicBrain::new().chat(&req))?;
                 (out.message, "chat", reply)
@@ -702,7 +798,173 @@ impl Orchestrator {
             extracted_decisions,
             extracted_terms,
             notices,
+            investigation,
         })
+    }
+
+    fn pick_investigation_worker(&self, text: &str) -> Option<WorkerKind> {
+        if let Some(hint) = requested_worker_hint(text) {
+            if self.config.enabled_workers.contains(&hint) && self.workers.get(hint).is_some() {
+                return Some(hint);
+            }
+        }
+        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let decision = router.route(&RoutingInput {
+            title: "裏調査",
+            instructions: text,
+            kind: Some(TaskKind::Research),
+            expected_paths: &[],
+            previous: None,
+        });
+        if self.workers.get(decision.worker).is_some() {
+            return Some(decision.worker);
+        }
+        WorkerKind::ALL
+            .into_iter()
+            .find(|w| self.workers.get(*w).is_some())
+    }
+
+    /// Execute a single-shot read-only background investigation subagent in a
+    /// separate CLI process, track it in `active_agents`, persist a `WorkerRun`
+    /// record and post the formatted report back into the originating chat.
+    pub fn run_investigation(&self, req: &InvestigationRequest) -> Result<Message> {
+        let project = self.db(|s| s.get_project(&req.project_id))?;
+        let root = self.resolve_project_root(&project).ok_or_else(|| {
+            OrchestratorError::Config(format!(
+                "プロジェクト「{}」の作業ディレクトリ（root_path）が未設定か存在しません",
+                project.name
+            ))
+        })?;
+        let worker = req.worker;
+        let runner = self
+            .workers
+            .get(worker)
+            .ok_or_else(|| OrchestratorError::Config(format!("サブエージェント {worker} のランナーが設定されていません")))?;
+        let short_topic = clip_one_line(&req.topic, 60);
+        let source = format!("subagent:{worker}");
+        let active_plan_line = self
+            .active_plan(&project.id)?
+            .map(|p| format!("{}（状態: {}）", p.goal, p.status))
+            .unwrap_or_else(|| "なし".into());
+        let daihon_line = self
+            .daihon_brief_for(project.root_path.as_deref())
+            .map(|d| d.headline())
+            .unwrap_or_else(|| "情報なし".into());
+
+        let prompt = format!(
+            "# Kantoku 裏調査サブエージェントへの依頼\n\
+             あなたは独立した別プロセスで動く調査サブエージェント（{worker}）です。\n\n\
+             ## プロジェクト\n{} ({})\n\
+             ## 現在のプラン（参考）\n{active_plan_line}\n\
+             ## Daihon の現在地（参考）\n{daihon_line}\n\n\
+             ## ユーザーからの調査依頼\n{}\n\n\
+             ## 守るルール\n\
+             - 原則としてリポジトリのファイルを編集・作成・削除しないこと（読み取り・検索・検証コマンド実行のみ）。\n\
+             - 実際に確認した事実（ファイルパス・コマンド出力・終了コード）と推測を明確に分けること。\n\
+             - 簡潔で読みやすい日本語 Markdown（結論 → 確認した根拠 → 必要なら次の提案）で報告すること。\n\
+             - 最後に 1 行で `KANTOKU_SUMMARY: <調査の要点>` を出力すること。\n",
+            project.name,
+            root.display(),
+            req.topic.trim(),
+        );
+
+        let run = self.db(|s| {
+            s.start_worker_run_detailed(NewWorkerRun {
+                project_id: project.id.clone(),
+                plan_step_id: None,
+                agent: worker.as_str().to_string(),
+                prompt: prompt.clone(),
+                workdir: Some(root.to_string_lossy().into_owned()),
+                routing_reason: Some(format!("チャットからの裏調査サブエージェント: {short_topic}")),
+                attempt: 1,
+            })
+        })?;
+
+        let _guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Subagent,
+            agent: worker.as_str().to_string(),
+            log_source: source.clone(),
+            project_id: Some(project.id.clone()),
+            project_name: Some(project.name.clone()),
+            task: format!("裏調査: {short_topic}"),
+        });
+        self.logger.info(
+            &source,
+            format!(
+                "裏調査サブエージェント {worker} 起動: {short_topic}（タイムアウト {}s）",
+                self.config.worker_timeout.as_secs()
+            ),
+        );
+
+        let result = run_worker(
+            runner.as_ref(),
+            &WorkerTask {
+                worker,
+                prompt,
+                workdir: root,
+                timeout: self.config.worker_timeout,
+            },
+        );
+        drop(_guard);
+
+        let took = Duration::from_millis(result.duration_ms);
+        if result.success {
+            self.logger.log(
+                LogLevel::Info,
+                &source,
+                format!("裏調査サブエージェント {worker} 完了: exit {:?}（{}）", result.exit_code, secs(took)),
+                Some(took),
+            );
+        } else {
+            let tail = result
+                .spawn_error
+                .clone()
+                .unwrap_or_else(|| tail_lines(&result.stderr, 3));
+            self.logger.log(
+                LogLevel::Error,
+                &source,
+                format!(
+                    "裏調査サブエージェント {worker} {}: exit {:?}（{}）{}",
+                    if result.timed_out { "タイムアウト" } else { "失敗" },
+                    result.exit_code,
+                    secs(took),
+                    if tail.is_empty() { String::new() } else { format!(" — {tail}") }
+                ),
+                Some(took),
+            );
+        }
+
+        let summary = result
+            .markers
+            .summary
+            .clone()
+            .unwrap_or_else(|| tail_lines(&result.stdout, 3));
+        self.db(|s| {
+            s.complete_worker_run(
+                &run.id,
+                WorkerRunCompletion {
+                    status: if result.success { "succeeded" } else { "failed" }.into(),
+                    exit_code: result.exit_code.map(i64::from),
+                    output_summary: Some(summary.clone()),
+                    command: Some(result.command.clone()),
+                    stdout: Some(result.stdout.clone()),
+                    stderr: Some(result.stderr.clone()),
+                    changed_files: result.changed_files.clone(),
+                    duration_ms: Some(result.duration_ms as i64),
+                },
+            )
+        })?;
+
+        let report_body = format_investigation_report(worker, &short_topic, took, &result);
+        self.log_event(
+            &project.id,
+            None,
+            None,
+            "subagent_investigation",
+            &format!("裏調査（{worker}）: {short_topic} → {}", if result.success { "完了" } else { "失敗" }),
+            Some(json!({"worker": worker, "run_id": run.id, "success": result.success, "duration_ms": result.duration_ms})),
+        )?;
+        self.post(&req.session_id, "chat", &report_body)
     }
 
     fn recent_conversation(&self, session_id: &str, n: usize) -> Result<Vec<(String, String)>> {
@@ -1353,6 +1615,20 @@ impl Orchestrator {
             });
 
             let worker_source = format!("worker:{worker}");
+            let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+            let _worker_guard = self.active_agents.register(ActiveAgentSpec {
+                role: AgentRole::Worker,
+                agent: worker.as_str().to_string(),
+                log_source: worker_source.clone(),
+                project_id: Some(plan.project_id.clone()),
+                project_name,
+                task: format!(
+                    "Step {}/{total}「{}」（試行 {}）",
+                    step.position,
+                    step.title,
+                    attempt + 1
+                ),
+            });
             self.logger.info(
                 &worker_source,
                 format!(
@@ -1373,6 +1649,7 @@ impl Orchestrator {
                     timeout: self.config.worker_timeout,
                 },
             );
+            drop(_worker_guard);
             let took = Duration::from_millis(result.duration_ms);
             if result.success {
                 self.logger.log(
@@ -1629,9 +1906,18 @@ impl Orchestrator {
         for m in &collected.manual_usage {
             self.logger.info("verify", format!("手動確認用（自動実行対象外）: `{}` — {}", m.command, m.reason));
         }
+        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
         let mut results = Vec::with_capacity(total);
         for (idx, cmd) in collected.commands.iter().enumerate() {
             let index = idx + 1;
+            let _verify_guard = self.active_agents.register(ActiveAgentSpec {
+                role: AgentRole::Verify,
+                agent: "verify".into(),
+                log_source: "verify".into(),
+                project_id: Some(plan.project_id.clone()),
+                project_name: project_name.clone(),
+                task: format!("検証 ({index}/{total}): {}", cmd.command),
+            });
             self.logger.info(
                 "verify",
                 format!("検証中 ({index}/{total}): `{}`（{}）", cmd.command, cmd.purpose),
@@ -1644,6 +1930,7 @@ impl Orchestrator {
                 purpose: cmd.purpose.clone(),
             });
             let r = verify::run_command(cmd, root, self.config.verify_timeout, self.config.usage_timeout);
+            drop(_verify_guard);
             let took = Duration::from_millis(r.duration_ms);
             let err_hint = if r.success {
                 String::new()
@@ -1709,6 +1996,18 @@ impl Orchestrator {
 
     fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<String> {
         let started = std::time::Instant::now();
+        let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+        let _daihon_guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Daihon,
+            agent: "daihon".into(),
+            log_source: "daihon".into(),
+            project_id: Some(plan.project_id.clone()),
+            project_name,
+            task: format!(
+                "Daihon 見張り{}",
+                focus.map(|f| format!("（{f}）")).unwrap_or_default()
+            ),
+        });
         self.logger.info(
             "daihon",
             format!("daihon watch 実行中…{}", focus.map(|f| format!("（対象: {f}）")).unwrap_or_default()),
@@ -1847,12 +2146,99 @@ impl Orchestrator {
     }
 }
 
+fn overseer_agent_label(brain_name: &str) -> String {
+    let lower = brain_name.to_ascii_lowercase();
+    if lower.contains("claude") || lower.contains("anthropic") {
+        "claude".into()
+    } else if lower.contains("codex") || lower.contains("openai") {
+        "codex".into()
+    } else if lower.contains("agy") {
+        "agy".into()
+    } else {
+        "overseer".into()
+    }
+}
+
+fn clip_one_line(text: &str, max_chars: usize) -> String {
+    let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = single.chars().take(max_chars).collect();
+    if single.chars().count() > max_chars {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+fn format_investigation_report(
+    worker: WorkerKind,
+    short_topic: &str,
+    took: Duration,
+    result: &WorkerRunResult,
+) -> String {
+    if !result.success {
+        let reason = result
+            .spawn_error
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                result.timed_out.then(|| format!("タイムアウトしました（{}）", secs(took)))
+            })
+            .unwrap_or_else(|| {
+                let err = tail_lines(&result.stderr, 12);
+                if err.is_empty() {
+                    tail_lines(&result.stdout, 12)
+                } else {
+                    err
+                }
+            });
+        return format!(
+            "### ⚠️ 裏調査に失敗しました（`{worker}`・{}）\n\n**依頼**: {short_topic}\n\n- 終了コード: `{:?}`\n\n```\n{}\n```",
+            secs(took),
+            result.exit_code,
+            if reason.trim().is_empty() { "出力なし" } else { reason.trim() }
+        );
+    }
+
+    let cleaned: String = result
+        .stdout
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("KANTOKU_SUMMARY:")
+                && !t.starts_with("KANTOKU_VERIFY:")
+                && !t.starts_with("KANTOKU_USAGE:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    let body = if !cleaned.is_empty() {
+        cleaned
+    } else if let Some(s) = &result.markers.summary {
+        s.clone()
+    } else {
+        "（サブエージェントからの出力はありませんでした）".to_string()
+    };
+
+    let mut out = format!(
+        "### 🔎 裏調査の結果（`{worker}`・{}）\n\n**依頼**: {short_topic}\n\n{body}",
+        secs(took)
+    );
+    if !result.changed_files.is_empty() {
+        let paths: Vec<_> = result.changed_files.iter().map(|c| c.path.as_str()).collect();
+        out.push_str(&format!("\n\n> ℹ️ 調査中に変更されたファイル: `{}`", paths.join("`, `")));
+    }
+    out
+}
+
 fn intent_label(i: &Intent) -> &'static str {
     match i {
         Intent::MemoryQuestion => "記憶への質問",
         Intent::ApprovePlan => "プランの承認",
         Intent::DevRequest => "開発の要望（プラン作成）",
         Intent::RefinePlan => "プランの修正",
+        Intent::Investigate => "裏調査サブエージェントの起動",
         Intent::Chat => "会話",
     }
 }

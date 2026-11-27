@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Sparkles } from "lucide-react";
-import { brainLabel, errorText, isTauri, tauriApi, type KantokuApi, type Project, type Session, type SettingsView } from "./api";
+import {
+  brainLabel,
+  errorText,
+  isTauri,
+  tauriApi,
+  type ActiveAgent,
+  type KantokuApi,
+  type Project,
+  type Session,
+  type SettingsView,
+} from "./api";
 import { createMockApi } from "./mockApi";
+import ActiveAgentsPopover from "./components/ActiveAgentsPopover";
 import Sidebar, { NAV_ITEMS, type ViewId } from "./components/Sidebar";
 import ProjectForm from "./components/ProjectForm";
 import ChatView from "./views/ChatView";
@@ -31,8 +42,40 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [activeAgents, setActiveAgents] = useState<ActiveAgent[]>([]);
+  const [logFocus, setLogFocus] = useState<{ source: string; seq: number } | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .getActiveAgents()
+      .then((initial) => {
+        if (!cancelled) setActiveAgents(initial);
+      })
+      .catch(() => {
+        /* active agents unavailable */
+      });
+    api
+      .onOrchestratorEvent((event) => {
+        if (event.type === "active_agents_changed") {
+          setActiveAgents(event.agents);
+        }
+      })
+      .then((u) => {
+        if (cancelled) u();
+        else unlisten = u;
+      })
+      .catch(() => {
+        /* events unavailable */
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [api]);
 
   useEffect(() => {
     const onHash = () => setView(initialView());
@@ -147,11 +190,20 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
             <h2 id="view-title">{active.label}</h2>
             <p className="view-description">{active.description}</p>
           </div>
-          {project && (
-            <span className="project-pill" title={project.root_path ?? undefined}>
-              {project.name}
-            </span>
-          )}
+          <div className="main-head-right">
+            <ActiveAgentsPopover
+              agents={activeAgents}
+              onInspectLogs={(source) => {
+                setLogFocus({ source, seq: Date.now() });
+                setView("chat");
+              }}
+            />
+            {project && (
+              <span className="project-pill" title={project.root_path ?? undefined}>
+                {project.name}
+              </span>
+            )}
+          </div>
         </header>
         {api.mode === "mock" && (
           <p className="preview-banner" role="note">
@@ -184,6 +236,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 sessionId={sessionId}
                 onSessionUsed={onSessionUsed}
                 daihonAutoSync={settings?.settings.daihon_auto_sync ?? true}
+                logFocus={logFocus}
               />
             )
           )}

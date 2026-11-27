@@ -20,7 +20,12 @@ import CitationCards from "../components/CitationCards";
 import ReportCard from "../components/ReportCard";
 import RunStatusBar, { type RunActivity, type VerificationProgress } from "../components/RunStatusBar";
 import Composer from "../components/Composer";
-import RuntimeLogDrawer, { RuntimeLogToggle, ThinkingStatus } from "../components/RuntimeLogDrawer";
+import RuntimeLogDrawer, {
+  logFilterForSource,
+  RuntimeLogToggle,
+  ThinkingStatus,
+  type LogFilterKey,
+} from "../components/RuntimeLogDrawer";
 
 interface Props {
   api: KantokuApi;
@@ -30,6 +35,8 @@ interface Props {
   onSessionUsed?: (sessionId: string) => void;
   /** The "auto-register approved plans in Daihon" setting. */
   daihonAutoSync?: boolean;
+  /** Opens the runtime log drawer filtered to a specific agent source. */
+  logFocus?: { source: string; seq: number } | null;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -61,7 +68,15 @@ function buildItems(messages: Message[]): Item[] {
  * plan approval card, a low-noise run status strip, cross-project citations
  * and the final deliverable report.
  */
-export default function ChatView({ api, project, projects = [], sessionId, onSessionUsed, daihonAutoSync = true }: Props) {
+export default function ChatView({
+  api,
+  project,
+  projects = [],
+  sessionId,
+  onSessionUsed,
+  daihonAutoSync = true,
+  logFocus = null,
+}: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
   const [plan, setPlan] = useState<Plan | null>(null);
@@ -81,6 +96,13 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   // Behind-the-scenes runtime log (drawer closed by default).
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [logFilter, setLogFilter] = useState<LogFilterKey>("all");
+
+  useEffect(() => {
+    if (!logFocus) return;
+    setLogFilter(logFilterForSource(logFocus.source));
+    setLogsOpen(true);
+  }, [logFocus]);
   // The in-flight send: when it started and the last log id before it.
   const [pending, setPending] = useState<{ startedAt: number; logMark: number } | null>(null);
   const [failedDraft, setFailedDraft] = useState<string | null>(null);
@@ -545,7 +567,14 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             )}
           </div>
         )}
-        <RuntimeLogDrawer open={logsOpen} logs={logs} onClose={() => setLogsOpen(false)} onClear={() => void clearLogs()} />
+        <RuntimeLogDrawer
+          open={logsOpen}
+          logs={logs}
+          filter={logFilter}
+          onFilterChange={setLogFilter}
+          onClose={() => setLogsOpen(false)}
+          onClear={() => void clearLogs()}
+        />
         <Composer
           value={input}
           onChange={setInput}

@@ -1,9 +1,57 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, ScrollText, Trash2, X } from "lucide-react";
 import type { RuntimeLogEntry } from "../api";
 import CopyButton from "./CopyButton";
 
 const LEVEL_LABEL: Record<string, string> = { info: "INFO", warn: "WARN", error: "ERROR" };
+
+export type LogFilterKey = "all" | "overseer" | "claude" | "codex" | "agy" | "subagent" | "verify" | "daihon";
+
+const LOG_FILTER_TABS: { key: LogFilterKey; label: string }[] = [
+  { key: "all", label: "すべて" },
+  { key: "overseer", label: "俯瞰" },
+  { key: "claude", label: "claude" },
+  { key: "codex", label: "codex" },
+  { key: "agy", label: "agy" },
+  { key: "subagent", label: "裏調査" },
+  { key: "verify", label: "検証" },
+  { key: "daihon", label: "Daihon" },
+];
+
+/** Map a `RuntimeLogEntry.source` string to its primary per-agent filter tab. */
+export function logFilterForSource(source: string): LogFilterKey {
+  const s = source.toLowerCase();
+  if (s.startsWith("subagent:")) return "subagent";
+  if (s.startsWith("overseer") || s === "orchestrator") return "overseer";
+  if (s === "worker:claude" || s.endsWith(":claude")) return "claude";
+  if (s === "worker:codex" || s.endsWith(":codex")) return "codex";
+  if (s === "worker:agy" || s.endsWith(":agy")) return "agy";
+  if (s === "verify") return "verify";
+  if (s === "daihon") return "daihon";
+  return "all";
+}
+
+/** True when a runtime log entry belongs to the selected per-agent tab. */
+export function matchesLogFilter(source: string, filter: LogFilterKey): boolean {
+  if (filter === "all") return true;
+  const s = source.toLowerCase();
+  switch (filter) {
+    case "overseer":
+      return s.startsWith("overseer") || s === "orchestrator";
+    case "claude":
+      return s === "worker:claude" || s === "subagent:claude" || s.includes("cli:claude");
+    case "codex":
+      return s === "worker:codex" || s === "subagent:codex" || s.includes("cli:codex");
+    case "agy":
+      return s === "worker:agy" || s === "subagent:agy" || s.includes("cli:agy");
+    case "subagent":
+      return s.startsWith("subagent:");
+    case "verify":
+      return s === "verify";
+    case "daihon":
+      return s === "daihon";
+  }
+}
 
 /** `HH:MM:SS` in local time (falls back to the raw value). */
 export function formatLogTime(ts: string): string {
@@ -61,31 +109,66 @@ export function RuntimeLogToggle({
 interface DrawerProps {
   open: boolean;
   logs: RuntimeLogEntry[];
+  filter?: LogFilterKey;
+  onFilterChange?: (filter: LogFilterKey) => void;
   onClose: () => void;
   onClear: () => void;
 }
 
 /**
  * Behind-the-scenes runtime log: process launches, heartbeats, stderr lines
- * and exits of the overseer brain, workers and `daihon`. Closed by default.
+ * and exits of the overseer brain, workers, subagents and `daihon`. Supports
+ * per-agent filter tabs so the user can inspect one agent at a time.
  */
-export default function RuntimeLogDrawer({ open, logs, onClose, onClear }: DrawerProps) {
+export default function RuntimeLogDrawer({
+  open,
+  logs,
+  filter: controlledFilter,
+  onFilterChange,
+  onClose,
+  onClear,
+}: DrawerProps) {
+  const [localFilter, setLocalFilter] = useState<LogFilterKey>("all");
+  const activeFilter = controlledFilter ?? localFilter;
+  const setFilter = (next: LogFilterKey) => {
+    setLocalFilter(next);
+    onFilterChange?.(next);
+  };
+
+  const tabStats = useMemo(() => {
+    return LOG_FILTER_TABS.map((t) => {
+      const matched = t.key === "all" ? logs : logs.filter((l) => matchesLogFilter(l.source, t.key));
+      const errors = matched.filter((l) => l.level === "error").length;
+      return { ...t, count: matched.length, errors };
+    });
+  }, [logs]);
+
+  const visibleLogs = useMemo(
+    () => (activeFilter === "all" ? logs : logs.filter((l) => matchesLogFilter(l.source, activeFilter))),
+    [logs, activeFilter],
+  );
+
   const listRef = useRef<HTMLOListElement>(null);
   useEffect(() => {
     const el = listRef.current;
     if (open && el) el.scrollTop = el.scrollHeight;
-  }, [open, logs]);
+  }, [open, visibleLogs]);
+
   if (!open) return null;
-  const errors = logs.filter((l) => l.level === "error").length;
+  const errors = visibleLogs.filter((l) => l.level === "error").length;
+  const shownTabs = tabStats.filter((t) => t.key === "all" || t.count > 0 || t.key === activeFilter);
+
   return (
     <section className="runtime-log-drawer" role="region" aria-label="実行ログ">
       <header className="runtime-log-head">
         <ScrollText size={13} aria-hidden="true" />
         <h4>実行ログ</h4>
-        <span className="runtime-log-count">{logs.length} 件</span>
+        <span className="runtime-log-count">
+          {activeFilter === "all" ? `${logs.length} 件` : `${visibleLogs.length} / ${logs.length} 件`}
+        </span>
         {errors > 0 && <span className="runtime-log-errors">エラー {errors}</span>}
         <span className="runtime-log-actions">
-          <CopyButton text={logs.map(formatLogLine).join("\n")} label="実行ログをコピー" />
+          <CopyButton text={visibleLogs.map(formatLogLine).join("\n")} label="実行ログをコピー" />
           <button type="button" className="copy-btn" onClick={onClear} aria-label="実行ログをクリア" title="実行ログをクリア">
             <Trash2 size={12} aria-hidden="true" />
             <span>クリア</span>
@@ -95,11 +178,33 @@ export default function RuntimeLogDrawer({ open, logs, onClose, onClear }: Drawe
           </button>
         </span>
       </header>
-      {logs.length === 0 ? (
-        <p className="runtime-log-empty">まだ記録はありません。メッセージを送ると、裏で動くプロセスの様子がここに流れます。</p>
+      {shownTabs.length > 1 && (
+        <div className="runtime-log-tabs" role="tablist" aria-label="エージェント別の実行ログ絞り込み">
+          {shownTabs.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={activeFilter === t.key}
+              className={`runtime-log-tab${activeFilter === t.key ? " active" : ""}`}
+              onClick={() => setFilter(t.key)}
+            >
+              <span>{t.label}</span>
+              <span className="chip-count">{t.count}</span>
+              {t.errors > 0 && <span className="runtime-tab-err">{t.errors}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {visibleLogs.length === 0 ? (
+        <p className="runtime-log-empty">
+          {logs.length === 0
+            ? "まだ記録はありません。メッセージを送ると、裏で動くプロセスの様子がここに流れます。"
+            : "このエージェントの実行ログはまだありません。"}
+        </p>
       ) : (
         <ol className="runtime-log-list" aria-label="実行ログの行" ref={listRef}>
-          {logs.map((e) => (
+          {visibleLogs.map((e) => (
             <li key={e.id} className={`runtime-log-line level-${e.level}`} data-level={e.level}>
               <time dateTime={e.timestamp}>{formatLogTime(e.timestamp)}</time>
               <span className="log-level">{LEVEL_LABEL[e.level] ?? e.level}</span>

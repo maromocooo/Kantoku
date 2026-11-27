@@ -12,6 +12,7 @@
 //! * [`runtime_log`] — ring buffer of live process activity for the UI.
 //! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
 
+pub mod active_agents;
 pub mod commands;
 pub mod daemon;
 pub mod daihon;
@@ -88,8 +89,26 @@ pub fn run() {
             let store = memory::MemoryStore::open(&db)?;
             let state = commands::AppState::new(store, state_dir.clone()).with_db_path(&db);
             let logs = state.runtime_logs.clone();
+            let local_agents = state.active_agents.clone();
+            let daemon_agents = state.daemon_active_agents.clone();
+            {
+                let app_handle = app.handle().clone();
+                let da = daemon_agents.clone();
+                local_agents.add_listener(std::sync::Arc::new(move |local| {
+                    use tauri::Emitter;
+                    let mut merged = local.to_vec();
+                    if let Ok(d) = da.lock() {
+                        merged.extend(d.iter().cloned());
+                    }
+                    let event_name = commands::ORCHESTRATOR_EVENT;
+                    let _ = app_handle.emit(
+                        event_name,
+                        &orchestrator::OrchestratorEvent::ActiveAgentsChanged { agents: merged },
+                    );
+                }));
+            }
             app.manage(state);
-            commands::spawn_daemon_event_bridge(app.handle().clone(), state_dir, logs);
+            commands::spawn_daemon_event_bridge(app.handle().clone(), state_dir, logs, local_agents, daemon_agents);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -120,9 +139,10 @@ pub fn run() {
             commands::get_daihon_snapshot,
             commands::run_daihon_watch,
             commands::get_context_graph,
-            // behind-the-scenes runtime log
+            // behind-the-scenes runtime log & active agents
             commands::get_runtime_logs,
             commands::clear_runtime_logs,
+            commands::get_active_agents,
             // settings & daemon
             commands::get_settings,
             commands::update_settings,

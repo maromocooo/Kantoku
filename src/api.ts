@@ -183,6 +183,13 @@ export interface NewTerm {
   source_ref: string | null;
 }
 
+export interface InvestigationRequest {
+  project_id: string;
+  session_id: string;
+  topic: string;
+  worker: WorkerKind;
+}
+
 export interface ChatResponse {
   session_id: string;
   intent: string;
@@ -193,6 +200,7 @@ export interface ChatResponse {
   extracted_decisions?: Decision[];
   extracted_terms?: GlossaryTerm[];
   notices?: string[];
+  investigation?: InvestigationRequest | null;
 }
 
 export interface RunStarted {
@@ -495,10 +503,25 @@ export interface RuntimeLogEntry {
   /** RFC 3339. */
   timestamp: string;
   level: RuntimeLogLevel;
-  /** `overseer/cli:claude`, `worker:codex`, `daihon`, `verify`, `orchestrator`, ... */
+  /** `overseer/cli:claude`, `worker:codex`, `subagent:agy`, `daihon`, `verify`, `orchestrator`, ... */
   source: string;
   message: string;
   elapsed_secs?: number | null;
+}
+
+export type AgentRole = "overseer" | "worker" | "subagent" | "verify" | "daihon";
+
+/** One live agent or sub-process currently executing under Kantoku. */
+export interface ActiveAgent {
+  id: string;
+  role: AgentRole;
+  agent: string;
+  log_source: string;
+  project_id: string | null;
+  project_name: string | null;
+  task: string;
+  runner_mode: "in_app" | "daemon" | string;
+  started_at: string;
 }
 
 /** The app keeps at most this many runtime log entries. */
@@ -568,7 +591,8 @@ export type OrchestratorEvent =
   | { type: "verification_finished"; plan_id: string; results: VerificationResult[] }
   | { type: "plan_completed"; plan_id: string; report: FinalReport }
   | { type: "plan_failed"; plan_id: string; reason: string }
-  | { type: "runtime_log"; entry: RuntimeLogEntry };
+  | { type: "runtime_log"; entry: RuntimeLogEntry }
+  | { type: "active_agents_changed"; agents: ActiveAgent[] };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
@@ -606,9 +630,10 @@ export interface KantokuApi {
   getDaihonSnapshot(projectRoot: string): Promise<DaihonSnapshot>;
   runDaihonWatch(projectRoot: string, scenario?: string | null): Promise<WatchOutcome>;
   getContextGraph(filter?: GraphFilter | null): Promise<ContextGraph>;
-  // behind-the-scenes runtime log
+  // behind-the-scenes runtime log & active agents
   getRuntimeLogs(): Promise<RuntimeLogEntry[]>;
   clearRuntimeLogs(): Promise<void>;
+  getActiveAgents(): Promise<ActiveAgent[]>;
   // settings & daemon
   getSettings(): Promise<SettingsView>;
   updateSettings(patch: SettingsPatch): Promise<SettingsView>;
@@ -651,6 +676,7 @@ export const tauriApi: KantokuApi = {
   getContextGraph: (filter = null) => invoke("get_context_graph", { filter }),
   getRuntimeLogs: () => invoke("get_runtime_logs"),
   clearRuntimeLogs: () => invoke("clear_runtime_logs"),
+  getActiveAgents: () => invoke("get_active_agents"),
   getSettings: () => invoke("get_settings"),
   updateSettings: (patch) => invoke("update_settings", { patch }),
   listAvailableModels: () => invoke("list_available_models"),

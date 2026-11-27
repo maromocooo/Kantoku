@@ -783,6 +783,13 @@ input[type="radio"] {
   font-size: 12.5px;
 }
 
+.main-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
 .project-pill {
   padding: 3px 11px;
   border-radius: 999px;
@@ -791,6 +798,252 @@ input[type="radio"] {
   font-size: 12px;
   color: var(--text-2);
   white-space: nowrap;
+}
+
+/* Always-visible active agents header indicator & popover */
+
+.active-agents-wrap {
+  position: relative;
+}
+
+.active-agents-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.active-agents-pill:hover,
+.active-agents-pill.open {
+  border-color: var(--border-strong);
+  background: var(--bg-sunken);
+  color: var(--text);
+}
+
+.active-agents-pill.busy {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok-soft) 65%, var(--bg-elev));
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.active-agents-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.5;
+  flex: none;
+}
+
+.active-agents-pill.busy .active-agents-dot {
+  background: var(--ok);
+  opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+.active-agents-preview {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.active-agents-caret {
+  opacity: 0.7;
+  transition: transform 0.14s;
+}
+
+.active-agents-pill.open .active-agents-caret {
+  transform: rotate(180deg);
+}
+
+.active-agents-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: min(400px, calc(100vw - 48px));
+  max-height: min(68vh, 460px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  animation: fade-up 0.14s ease;
+}
+
+.active-agents-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sunken);
+}
+
+.active-agents-pop-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.active-agents-empty {
+  margin: 0;
+  padding: 16px 14px;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+.active-agents-list {
+  list-style: none;
+  margin: 0;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.active-agent-row {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.active-agent-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.active-role-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.active-role-badge.role-overseer {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.active-role-badge.role-worker {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.active-role-badge.role-subagent {
+  background: color-mix(in srgb, var(--k-term) 14%, transparent);
+  color: var(--k-term);
+}
+
+.active-role-badge.role-verify {
+  background: var(--info-soft);
+  color: var(--k-project);
+}
+
+.active-role-badge.role-daihon {
+  background: color-mix(in srgb, var(--k-scenario) 13%, transparent);
+  color: var(--k-scenario);
+}
+
+.active-agent-tool {
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.active-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.active-agent-elapsed {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.active-agent-task {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+}
+
+.active-agent-project {
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.active-agent-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.active-agent-log-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.active-agent-log-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 
 .preview-banner {
@@ -1317,6 +1570,57 @@ input[type="radio"] {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+.runtime-log-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.runtime-log-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+
+.runtime-log-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.runtime-log-tab.active {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 650;
+}
+
+.runtime-tab-err {
+  display: inline-grid;
+  place-items: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .runtime-log-list {

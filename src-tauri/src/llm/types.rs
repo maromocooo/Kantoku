@@ -332,4 +332,7 @@ pub struct ChatRequest {
     pub memories: Vec<MemorySnippet>,
     pub active_plan: Option<String>,
     pub daihon: Option<DaihonBrief>,
+    /// Ground-truth snapshot of currently running agents/sub-processes under Kantoku.
+    #[serde(default)]
+    pub active_agents: Vec<String>,
 }

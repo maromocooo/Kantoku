@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::active_agents::ActiveAgent;
 use crate::commands::{AppState, RunStarted};
 use crate::memory::MemoryStore;
-use crate::orchestrator::{OrchestratorEvent, ProgressSink};
+use crate::orchestrator::{InvestigationRequest, OrchestratorEvent, ProgressSink};
 use crate::process;
 use crate::settings::ExecutionMode;
 
@@ -61,7 +62,9 @@ pub enum DaemonRequest {
     Ping,
     Status,
     StartPlan { plan_id: String },
+    StartInvestigation { request: InvestigationRequest },
     PollEvents { after_id: u64 },
+    ListActiveAgents,
     Shutdown,
 }
 
@@ -84,6 +87,11 @@ pub enum DaemonResponse {
         pid: u32,
         events: Vec<SequencedEvent>,
         running_plans: Vec<String>,
+        #[serde(default)]
+        active_agents: Vec<ActiveAgent>,
+    },
+    ActiveAgents {
+        agents: Vec<ActiveAgent>,
     },
     Ack,
     Error {
@@ -258,7 +266,7 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
     }
 
     let store = MemoryStore::open(db_path).map_err(|e| format!("open db: {e}"))?;
-    let state = Arc::new(AppState::new(store, state_dir).with_db_path(db_path));
+    let state = Arc::new(AppState::new_with_mode(store, state_dir, "daemon").with_db_path(db_path));
     let hub = Arc::new(DaemonEventHub::default());
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
     let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
@@ -304,10 +312,20 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
                 Ok(started) => DaemonResponse::Started(started),
                 Err(message) => DaemonResponse::Error { message },
             },
+            Ok(DaemonRequest::StartInvestigation { request }) => {
+                match state.spawn_investigation_local(request, hub.clone()) {
+                    Ok(()) => DaemonResponse::Ack,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             Ok(DaemonRequest::PollEvents { after_id }) => DaemonResponse::Events {
                 pid: std::process::id(),
                 events: hub.since(after_id),
                 running_plans: state.running_plans(),
+                active_agents: state.active_agents.list(),
+            },
+            Ok(DaemonRequest::ListActiveAgents) => DaemonResponse::ActiveAgents {
+                agents: state.active_agents.list(),
             },
             Ok(DaemonRequest::Shutdown) => {
                 shutdown.store(true, Ordering::SeqCst);
@@ -349,6 +367,14 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
 #[cfg(not(unix))]
 pub fn serve(_db_path: &Path, _state_dir: &Path, _shutdown: Arc<AtomicBool>) -> Result<(), String> {
     Err("background daemon is only supported on Unix/macOS".into())
+}
+
+#[derive(Debug, Clone)]
+pub struct PolledEvents {
+    pub pid: u32,
+    pub events: Vec<SequencedEvent>,
+    pub running_plans: Vec<String>,
+    pub active_agents: Vec<ActiveAgent>,
 }
 
 #[derive(Debug, Clone)]
@@ -405,13 +431,40 @@ impl DaemonClient {
         }
     }
 
+    pub fn start_investigation(&self, request: InvestigationRequest) -> Result<(), String> {
+        match self.send(&DaemonRequest::StartInvestigation { request })? {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
     pub fn poll_events(&self, after_id: u64) -> Result<(u32, Vec<SequencedEvent>, Vec<String>), String> {
+        let p = self.poll_events_with_agents(after_id)?;
+        Ok((p.pid, p.events, p.running_plans))
+    }
+
+    pub fn poll_events_with_agents(&self, after_id: u64) -> Result<PolledEvents, String> {
         match self.send(&DaemonRequest::PollEvents { after_id })? {
             DaemonResponse::Events {
                 pid,
                 events,
                 running_plans,
-            } => Ok((pid, events, running_plans)),
+                active_agents,
+            } => Ok(PolledEvents {
+                pid,
+                events,
+                running_plans,
+                active_agents,
+            }),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn list_active_agents(&self) -> Result<Vec<ActiveAgent>, String> {
+        match self.send(&DaemonRequest::ListActiveAgents)? {
+            DaemonResponse::ActiveAgents { agents } => Ok(agents),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }

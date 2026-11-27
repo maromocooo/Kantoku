@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::workers::WorkerKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Intent {
@@ -14,6 +16,9 @@ pub enum Intent {
     RefinePlan,
     /// Approval of the plan that is waiting for approval.
     ApprovePlan,
+    /// 「追加で〇〇を調べて／確認して」 — spawn a background read-only
+    /// investigation subagent in a separate process and report back to chat.
+    Investigate,
     Chat,
 }
 
@@ -38,9 +43,30 @@ const APPROVAL_PREFIXES: &[&str] = &[
     "承認", "ok", "okay", "はい", "それで", "このプランで", "この内容で", "進めて", "お願いします",
     "lgtm", "approve", "いいです", "良いです", "問題ない", "go",
 ];
+const INVESTIGATE_MARKERS: &[&str] = &[
+    "調べて", "調査して", "調査お願い", "確認して", "検証して", "チェックして", "見てきて",
+    "見てみて", "原因を調べ", "原因を探", "コードを見て", "ログを見て", "試してみて",
+    "実行してみて", "動かしてみて", "investigate", "look into", "check why",
+];
 
 fn has_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| text.contains(w))
+}
+
+/// If the user explicitly asks for a specific agent (`claude で調べて`, `codex で確認`),
+/// honour that choice.
+pub fn requested_worker_hint(text: &str) -> Option<WorkerKind> {
+    let lower = text.to_ascii_lowercase();
+    for (kw, kind) in [
+        ("claude", WorkerKind::Claude),
+        ("codex", WorkerKind::Codex),
+        ("agy", WorkerKind::Agy),
+    ] {
+        if lower.contains(kw) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// Classify a user message. `plan_pending` is true when the current project
@@ -58,7 +84,20 @@ pub fn classify_intent(text: &str, plan_pending: bool) -> Intent {
     }
 
     let dev = has_any(&t, DEV_MARKERS);
+    let investigate = has_any(&t, INVESTIGATE_MARKERS);
     let question = has_any(&t, QUESTION_MARKERS);
+
+    // Explicit investigation / verification request while no unapproved plan
+    // is pending (and not a memory lookup like `〜ってどういう意味だっけ？`).
+    if !plan_pending
+        && investigate
+        && !dev
+        && !has_any(&t, STRONG_QUESTION_MARKERS)
+        && !has_any(&t, &["プロジェクト", "だっけ", "でしたっけ"])
+    {
+        return Intent::Investigate;
+    }
+
     if question && (!dev || (is_question_form && has_any(&t, STRONG_QUESTION_MARKERS))) {
         if !plan_pending || has_any(&t, MEMORY_LOOKUP_MARKERS) {
             return Intent::MemoryQuestion;
@@ -112,5 +151,16 @@ mod tests {
             classify_intent("ト書きを表示する機能が欲しいけど、ト書きってどういう意味だっけ？", false),
             Intent::MemoryQuestion
         );
+        assert_eq!(
+            classify_intent("追加で stream --dry-run が落ちた原因を調べておいて", false),
+            Intent::Investigate
+        );
+        assert_eq!(
+            classify_intent("今のコードで BlackHole 周りがどうなっているか agy で調査して", false),
+            Intent::Investigate
+        );
+        assert_eq!(requested_worker_hint("codex でテストを確認して"), Some(WorkerKind::Codex));
+        assert_eq!(classify_intent("ステップ 3 を確認して", true), Intent::RefinePlan);
+        assert_eq!(classify_intent("調査結果を表示する画面を作って", false), Intent::DevRequest);
     }
 }

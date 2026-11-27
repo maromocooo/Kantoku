@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use crate::daemon::{self, DaemonClient, DaemonStatus};
 use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
 use crate::graph::{self, ContextGraph, GraphFilter};
@@ -18,8 +19,8 @@ use crate::memory::{
 };
 use crate::models::{self, ModelCatalog};
 use crate::orchestrator::{
-    ChatResponse, Intent, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext,
-    ProgressSink, RunOutcome,
+    ChatResponse, Intent, InvestigationRequest, NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent,
+    OverseerContext, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
 use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
@@ -37,6 +38,10 @@ pub struct AppState {
     running: Arc<Mutex<HashSet<String>>>,
     /// Latest behind-the-scenes process activity (see [`crate::runtime_log`]).
     pub runtime_logs: Arc<RuntimeLogBuffer>,
+    /// Live registry of agents/sub-processes running inside this process.
+    pub active_agents: Arc<ActiveAgentRegistry>,
+    /// Latest live active agents reported by `kantoku --daemon`.
+    pub daemon_active_agents: Arc<Mutex<Vec<ActiveAgent>>>,
     brain_override: Option<Arc<dyn OverseerBrain>>,
     workers_override: Option<WorkerSet>,
 }
@@ -66,12 +71,22 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl AppState {
     pub fn new(memory: MemoryStore, state_dir: impl Into<PathBuf>) -> Self {
+        Self::new_with_mode(memory, state_dir, "in_app")
+    }
+
+    pub fn new_with_mode(
+        memory: MemoryStore,
+        state_dir: impl Into<PathBuf>,
+        runner_mode: impl Into<String>,
+    ) -> Self {
         Self {
             memory: Arc::new(Mutex::new(memory)),
             db_path: None,
             state_dir: state_dir.into(),
             running: Arc::new(Mutex::new(HashSet::new())),
             runtime_logs: Arc::new(RuntimeLogBuffer::default()),
+            active_agents: Arc::new(ActiveAgentRegistry::new(runner_mode)),
+            daemon_active_agents: Arc::new(Mutex::new(Vec::new())),
             brain_override: None,
             workers_override: None,
         }
@@ -114,6 +129,33 @@ impl AppState {
         self.runtime_logs.clear();
     }
 
+    /// Snapshot of all live agents running under Kantoku (in-app + background daemon).
+    pub fn all_active_agents(&self) -> Vec<ActiveAgent> {
+        let mut out = self.active_agents.list();
+        let daemon_list = if daemon::socket_path(&self.state_dir).exists() {
+            match DaemonClient::new(&self.state_dir).list_active_agents() {
+                Ok(list) => {
+                    if let Ok(mut g) = self.daemon_active_agents.lock() {
+                        *g = list.clone();
+                    }
+                    list
+                }
+                Err(_) => self
+                    .daemon_active_agents
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            }
+        } else {
+            if let Ok(mut g) = self.daemon_active_agents.lock() {
+                g.clear();
+            }
+            Vec::new()
+        };
+        out.extend(daemon_list);
+        out
+    }
+
     pub fn orchestrator(&self, sink: Arc<dyn ProgressSink>) -> Result<Orchestrator, String> {
         let settings = self.settings()?;
         let logger = self.runtime_logger(sink.clone());
@@ -128,6 +170,11 @@ impl AppState {
             .workers_override
             .clone()
             .unwrap_or_else(|| WorkerSet::from_settings(&settings.workers));
+        let extra_agents = self
+            .daemon_active_agents
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         Ok(Orchestrator::new(
             self.memory.clone(),
             brain,
@@ -135,7 +182,9 @@ impl AppState {
             OrchestratorConfig::from_settings(&settings, &self.state_dir),
         )
         .with_sink(sink)
-        .with_runtime_logger(logger))
+        .with_runtime_logger(logger)
+        .with_active_agents(self.active_agents.clone())
+        .with_extra_active_agents(extra_agents))
     }
 
     // -- projects -------------------------------------------------------
@@ -186,10 +235,56 @@ impl AppState {
         })?;
         if resp.intent == Intent::ApprovePlan {
             if let Some(plan) = &resp.plan {
-                self.spawn_run(&plan.id, sink)?;
+                self.spawn_run(&plan.id, sink.clone())?;
             }
         }
+        if let Some(inv) = resp.investigation.clone() {
+            self.spawn_investigation(inv, sink)?;
+        }
         Ok(resp)
+    }
+
+    /// Spawn a background single-shot investigation subagent inside this process.
+    pub fn spawn_investigation_local(
+        &self,
+        req: InvestigationRequest,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<(), String> {
+        let orch = self.orchestrator(sink.clone())?;
+        let logger = self.runtime_logger(sink.clone());
+        let store = self.memory.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = orch.run_investigation(&req) {
+                let msg = format!("⚠️ 裏調査サブエージェントの実行に失敗しました: {e}");
+                logger.error(&format!("subagent:{}", req.worker), &msg);
+                if let Ok(guard) = store.lock() {
+                    if let Ok(m) = guard.append_message_kind(&req.session_id, "assistant", "chat", &msg) {
+                        sink.emit(&OrchestratorEvent::MessageAdded { message: m });
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Launch a background investigation subagent in the daemon (when in daemon
+    /// mode and available) or in-app.
+    pub fn spawn_investigation(
+        &self,
+        req: InvestigationRequest,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<(), String> {
+        let mode = self.settings()?.execution_mode;
+        if mode == ExecutionMode::Daemon && self.workers_override.is_none() {
+            let client = DaemonClient::new(&self.state_dir);
+            if client.ping().is_err() {
+                let bin = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+                let db = self.db_path.clone().unwrap_or_else(daemon::default_db_path);
+                daemon::start_daemon(&bin, &db, &self.state_dir, mode)?;
+            }
+            return client.start_investigation(req);
+        }
+        self.spawn_investigation_local(req, sink)
     }
 
     pub fn approve_plan(&self, plan_id: &str, auto_run: bool, sink: Arc<dyn ProgressSink>) -> Result<Plan, String> {
@@ -480,25 +575,43 @@ pub fn approve_plan(
 }
 
 /// Background bridge that polls `kantokud.sock` (when present) and forwards
-/// live [`OrchestratorEvent`]s from the background daemon to the webview.
-pub fn spawn_daemon_event_bridge(app: AppHandle, state_dir: PathBuf, runtime_logs: Arc<RuntimeLogBuffer>) {
+/// live [`OrchestratorEvent`]s and active daemon agents to the webview.
+pub fn spawn_daemon_event_bridge(
+    app: AppHandle,
+    state_dir: PathBuf,
+    runtime_logs: Arc<RuntimeLogBuffer>,
+    local_agents: Arc<ActiveAgentRegistry>,
+    daemon_agents: Arc<Mutex<Vec<ActiveAgent>>>,
+) {
     std::thread::spawn(move || {
         let client = DaemonClient::new(&state_dir);
         let sock = daemon::socket_path(&state_dir);
         let mut last_pid: Option<u32> = None;
         let mut cursor: u64 = 0;
+        let mut last_daemon_agents: Vec<ActiveAgent> = Vec::new();
         loop {
             if sock.exists() {
-                match client.poll_events(cursor) {
-                    Ok((pid, events, _running)) => {
+                match client.poll_events_with_agents(cursor) {
+                    Ok(polled) => {
+                        let (pid, events, active) = (polled.pid, polled.events, polled.active_agents);
                         if last_pid != Some(pid) {
                             last_pid = Some(pid);
-                            // Reconnected to a new daemon instance: replay its
-                            // recent ring-buffered events from the beginning.
                             if cursor > 0 {
                                 cursor = 0;
                                 continue;
                             }
+                        }
+                        if active != last_daemon_agents {
+                            last_daemon_agents = active.clone();
+                            if let Ok(mut g) = daemon_agents.lock() {
+                                *g = active.clone();
+                            }
+                            let mut merged = local_agents.list();
+                            merged.extend(active);
+                            let _ = app.emit(
+                                ORCHESTRATOR_EVENT,
+                                &OrchestratorEvent::ActiveAgentsChanged { agents: merged },
+                            );
                         }
                         for ev in events {
                             cursor = cursor.max(ev.id);
@@ -515,11 +628,35 @@ pub fn spawn_daemon_event_bridge(app: AppHandle, state_dir: PathBuf, runtime_log
                     }
                     Err(_) => {
                         last_pid = None;
+                        if !last_daemon_agents.is_empty() {
+                            last_daemon_agents.clear();
+                            if let Ok(mut g) = daemon_agents.lock() {
+                                g.clear();
+                            }
+                            let _ = app.emit(
+                                ORCHESTRATOR_EVENT,
+                                &OrchestratorEvent::ActiveAgentsChanged {
+                                    agents: local_agents.list(),
+                                },
+                            );
+                        }
                     }
                 }
             } else {
                 last_pid = None;
                 cursor = 0;
+                if !last_daemon_agents.is_empty() {
+                    last_daemon_agents.clear();
+                    if let Ok(mut g) = daemon_agents.lock() {
+                        g.clear();
+                    }
+                    let _ = app.emit(
+                        ORCHESTRATOR_EVENT,
+                        &OrchestratorEvent::ActiveAgentsChanged {
+                            agents: local_agents.list(),
+                        },
+                    );
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(700));
         }
@@ -652,6 +789,11 @@ pub fn get_runtime_logs(state: State<'_, AppState>) -> Vec<RuntimeLogEntry> {
 #[tauri::command]
 pub fn clear_runtime_logs(state: State<'_, AppState>) {
     state.clear_runtime_logs()
+}
+
+#[tauri::command]
+pub fn get_active_agents(state: State<'_, AppState>) -> Vec<ActiveAgent> {
+    state.all_active_agents()
 }
 
 // ---------------------------------------------------------------------------

@@ -308,6 +308,7 @@ mod tests {
             memories: vec![],
             daihon: None,
             active_plan: None,
+            active_agents: vec![],
         });
         let l = buffer.list();
         assert_eq!(l.len(), 1);

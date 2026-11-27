@@ -412,12 +412,21 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
 
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         let system = format!(
-            "{SYSTEM_PREAMBLE}\n\n## タスク\nユーザーと自然に会話してください。開発の要望であれば、すぐ実装せずプランを提案できることを伝えます。プレーンテキストで答えます。"
+            "{SYSTEM_PREAMBLE}\n\n## タスク\nユーザーと自然に会話してください。\
+             開発の要望であれば、すぐ実装せずプランを提案できることを伝えます。\
+             「## 現在稼働中のエージェント」に記載された実プロセスだけを事実として扱い、稼働中が 0 台なら「今動いているエージェントはいない」と正直に答えること。\
+             起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキストで答えます。"
         );
+        let running_section = if req.active_agents.is_empty() {
+            "現在稼働中の作業エージェント・サブエージェントは 0 台です。".to_string()
+        } else {
+            req.active_agents.join("\n")
+        };
         let user = format!(
-            "## プロジェクト\n{}\n## 現在のプラン\n{}\n## Daihon\n{}\n## 関連する記憶\n{}\n## 直近の会話\n{}\n## ユーザーのメッセージ\n{}",
+            "## プロジェクト\n{}\n## 現在のプラン\n{}\n## 現在稼働中のエージェント（実プロセス基準）\n{}\n## Daihon\n{}\n## 関連する記憶\n{}\n## 直近の会話\n{}\n## ユーザーのメッセージ\n{}",
             req.project_name,
             req.active_plan.as_deref().unwrap_or("なし"),
+            running_section,
             daihon_section(&req.daihon),
             memories_section(&req.memories),
             conversation_section(&req.conversation),

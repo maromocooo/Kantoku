@@ -299,6 +299,14 @@ impl OverseerBrain for DeterministicBrain {
         if let Some(p) = &req.active_plan {
             out.push_str(&format!("\n現在のプラン: {p}"));
         }
+        if req.active_agents.is_empty() {
+            out.push_str("\n現在稼働中の作業エージェント: 0 台");
+        } else {
+            out.push_str(&format!("\n現在稼働中のエージェント（{} 台）:", req.active_agents.len()));
+            for a in &req.active_agents {
+                out.push_str(&format!("\n{a}"));
+            }
+        }
         if let Some(d) = req.daihon.as_ref().filter(|d| d.scenario_id.is_some()) {
             out.push_str(&format!("\nDaihon の現在地: {}", d.headline()));
         }

@@ -182,3 +182,99 @@ fn daemon_socket_executes_plan_and_streams_events_for_reconnecting_clients() {
     shutdown.store(true, Ordering::SeqCst);
     handle.join().unwrap();
 }
+
+#[test]
+fn chat_investigation_spawns_background_subagent_tracks_active_agent_and_reports_back() {
+    use kantoku_lib::active_agents::AgentRole;
+    use kantoku_lib::orchestrator::{CollectingSink, Intent};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let db_path = dir.path().join("kantoku.db");
+    let state_dir = dir.path().join("state");
+
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+    let agy = MockWorkerRunner::new(WorkerKind::Agy, move |_task, _| {
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        MockResponse {
+            exit_code: 0,
+            stdout: "## 結論\n`dummy_profile` は正常に読み込め、遅延は 79ms でした。\nKANTOKU_SUMMARY: 遅延 79ms で正常\n"
+                .into(),
+            ..Default::default()
+        }
+    });
+    let workers = WorkerSet::new().with(agy);
+    let state = AppState::new(MemoryStore::open(&db_path).unwrap(), &state_dir)
+        .with_db_path(&db_path)
+        .with_overrides(Some(Arc::new(DeterministicBrain::new())), Some(workers));
+    let project = state.create_project("veilvoice", Some(repo.to_str().unwrap()), None).unwrap();
+    let sink = Arc::new(CollectingSink::new());
+
+    let resp = state
+        .send_message(
+            &project.id,
+            None,
+            "追加で stream --dry-run のエラー原因を agy で調べて",
+            sink.clone(),
+        )
+        .unwrap();
+    assert_eq!(resp.intent, Intent::Investigate);
+    assert!(resp.investigation.is_some());
+    assert!(resp.reply.content.contains("裏調査サブエージェント（**agy**）"));
+
+    // Wait until the background subagent thread has entered the worker runner.
+    started_rx.recv_timeout(Duration::from_secs(3)).expect("subagent did not start");
+
+    // 1. Live active-agent registry shows the running subagent.
+    let active = state.all_active_agents();
+    assert_eq!(active.len(), 1, "expected 1 live subagent, got {active:?}");
+    assert_eq!(active[0].role, AgentRole::Subagent);
+    assert_eq!(active[0].agent, "agy");
+    assert_eq!(active[0].log_source, "subagent:agy");
+    assert_eq!(active[0].project_name.as_deref(), Some("veilvoice"));
+
+    // 2. Chatting while the subagent runs sees the live active agent in ground truth.
+    let status_reply = state
+        .send_message(&project.id, Some(&resp.session_id), "こんにちは", sink.clone())
+        .unwrap();
+    assert_eq!(status_reply.intent, Intent::Chat);
+    assert!(
+        status_reply.reply.content.contains("現在稼働中のエージェント（1 台）"),
+        "overseer chat should see real active subagent: {}",
+        status_reply.reply.content
+    );
+
+    // 3. Release the subagent and wait for its formatted report in the chat.
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found_report = false;
+    while Instant::now() < deadline {
+        let msgs = state.with_store(|s| Ok(s.list_messages(&resp.session_id).unwrap())).unwrap();
+        if msgs.iter().any(|m| m.content.contains("裏調査の結果（`agy`")) {
+            found_report = true;
+            assert!(msgs.iter().any(|m| m.content.contains("遅延は 79ms")));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(found_report, "subagent report was never posted back to chat");
+
+    // Active agent entry must be cleaned up immediately on completion.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !state.all_active_agents().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(state.all_active_agents().is_empty());
+
+    // Runtime log recorded the subagent under `subagent:agy`.
+    assert!(
+        state.get_runtime_logs().iter().any(|l| l.source == "subagent:agy"),
+        "expected subagent:agy in runtime logs"
+    );
+}
