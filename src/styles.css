@@ -3515,6 +3515,112 @@ input[type="radio"] {
   margin: 12px 0 0;
 }
 
+.execution-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.daemon-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.daemon-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.daemon-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
+
+.daemon-pill.on {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  color: var(--ok);
+}
+
+.daemon-pill.installed {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent-text);
+}
+
+.daemon-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.daemon-plans-count {
+  font-size: 12px;
+}
+
+.daemon-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.daemon-paths {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.daemon-paths code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-elev);
+  font-size: 10.5px;
+}
+
+.plan-head-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.pill-daemon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.plan-resume-foot {
+  border-top: 1px dashed var(--border-strong);
+  background: color-mix(in srgb, var(--warn-soft) 50%, transparent);
+  margin: 14px -18px -16px;
+  padding: 12px 18px;
+  border-radius: 0 0 14px 14px;
+}
+
 .settings-actions {
   display: flex;
   justify-content: flex-end;

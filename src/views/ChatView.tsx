@@ -7,6 +7,7 @@ import {
   type KantokuApi,
   type Message,
   type Plan,
+  type PlanRunState,
   type Project,
   type QaAnswer,
   type RuntimeLogEntry,
@@ -71,6 +72,8 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [runState, setRunState] = useState<PlanRunState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   // Behind-the-scenes runtime log (drawer closed by default).
@@ -113,9 +116,32 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
 
   const adoptPlan = useCallback((p: Plan | null) => {
     setPlan(p);
+    if (!p) setRunState(null);
     const r = planDetails(p).final_report;
     setReport(r && p?.status !== "superseded" ? r : null);
   }, []);
+
+  const refreshRunState = useCallback(
+    (planId: string) => {
+      api
+        .getPlanRunState(planId)
+        .then((st) => {
+          if (planRef.current?.id === planId) setRunState(st);
+        })
+        .catch(() => {
+          /* ignore if unsupported */
+        });
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    if (!plan) {
+      setRunState(null);
+      return;
+    }
+    refreshRunState(plan.id);
+  }, [plan?.id, plan?.status, refreshRunState]);
 
   // Load the session's messages and the project's active plan.
   useEffect(() => {
@@ -161,6 +187,7 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
           }
           case "step_started":
             if (planRef.current?.id !== event.plan_id) return;
+            setRunState((prev) => (prev ? { ...prev, running: true, can_resume: false } : prev));
             setActivity({
               planId: event.plan_id,
               position: event.position,
@@ -198,11 +225,13 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
             setReport(event.report);
             setActivity(null);
             setCorrection(null);
+            refreshRunState(event.plan_id);
             return;
           case "plan_failed":
             if (planRef.current?.id !== event.plan_id) return;
             setActivity(null);
             setNotice(`自律実行が停止しました: ${event.reason}`);
+            refreshRunState(event.plan_id);
             return;
           case "runtime_log":
             setLogs((prev) => mergeLogs(prev, [event.entry]));
@@ -298,6 +327,7 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
       adoptPlan(approved);
       const started = await api.runPlanAutonomous(plan.id);
       if (!started.started) setNotice(started.message);
+      refreshRunState(plan.id);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -305,11 +335,29 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
     }
   }
 
+  async function resume() {
+    if (!plan) return;
+    setResuming(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const started = await api.runPlanAutonomous(plan.id);
+      if (!started.started) setNotice(started.message);
+      else setNotice(started.message);
+      refreshRunState(plan.id);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setResuming(false);
+    }
+  }
+
   const items = buildItems(messages);
   const lastPlanIdx = findLastIndex(messages, (m) => m.kind === "plan" && m.role !== "user");
   const lastReportIdx = findLastIndex(messages, (m) => m.kind === "report");
   const planAnchored = plan !== null && lastPlanIdx >= 0;
-  const running = plan !== null && RUNNING.has(plan.status);
+  const canResume = Boolean(plan && runState?.plan_id === plan.id && runState.can_resume);
+  const running = plan !== null && RUNNING.has(plan.status) && !canResume;
   const other = projects.find((p) => p.id !== project.id);
   const errorCount = logs.filter((l) => l.level === "error").length;
   const latestLog = pending ? [...logs].reverse().find((l) => l.id > pending.logMark) ?? null : null;
@@ -320,7 +368,16 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
     if (!isUser && m.kind === "plan" && index === lastPlanIdx && plan) {
       body = (
         <>
-          <PlanCard plan={plan} onApprove={approve} approving={approving} daihonAutoSync={autoSync} />
+          <PlanCard
+            plan={plan}
+            onApprove={approve}
+            approving={approving}
+            canResume={canResume}
+            onResume={resume}
+            resuming={resuming}
+            runnerMode={runState?.runner_mode}
+            daihonAutoSync={autoSync}
+          />
           <details className="plan-raw">
             <summary>プランの全文</summary>
             <Markdown text={m.content} />
@@ -392,7 +449,16 @@ export default function ChatView({ api, project, projects = [], sessionId, onSes
                   監
                 </div>
                 <div className="msg-content">
-                  <PlanCard plan={plan} onApprove={approve} approving={approving} daihonAutoSync={autoSync} />
+                  <PlanCard
+            plan={plan}
+            onApprove={approve}
+            approving={approving}
+            canResume={canResume}
+            onResume={resume}
+            resuming={resuming}
+            runnerMode={runState?.runner_mode}
+            daihonAutoSync={autoSync}
+          />
                   {report && lastReportIdx < 0 && <ReportCard report={report} />}
                 </div>
               </li>

@@ -2,13 +2,78 @@
 //! cleanup (agent CLIs spawn their own children; killing only the direct
 //! child would leave the pipes open and hang the readers).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+/// Tracks process-group leader PIDs currently managed by this process, so
+/// shutdown can terminate them cleanly without leaving orphan agent CLIs.
+struct GroupRegistry {
+    active: Mutex<HashSet<u32>>,
+}
+
+impl GroupRegistry {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn register(&self, pid: u32) -> ActiveGroupGuard<'_> {
+        if let Ok(mut set) = self.active.lock() {
+            set.insert(pid);
+        }
+        ActiveGroupGuard { registry: self, pid }
+    }
+
+    fn count(&self) -> usize {
+        self.active.lock().map(|s| s.len()).unwrap_or(0)
+    }
+
+    fn kill_all(&self) -> usize {
+        let pids: Vec<u32> = self
+            .active
+            .lock()
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        for pid in &pids {
+            kill_group(*pid);
+        }
+        pids.len()
+    }
+}
+
+struct ActiveGroupGuard<'a> {
+    registry: &'a GroupRegistry,
+    pid: u32,
+}
+
+impl Drop for ActiveGroupGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.registry.active.lock() {
+            set.remove(&self.pid);
+        }
+    }
+}
+
+static ACTIVE_GROUPS: LazyLock<GroupRegistry> = LazyLock::new(GroupRegistry::new);
+
+/// Number of child process groups currently running inside this process.
+pub fn active_child_count() -> usize {
+    ACTIVE_GROUPS.count()
+}
+
+/// Terminate every live child process group spawned by this process.
+/// Used on desktop app exit (in-app mode) and daemon shutdown to prevent
+/// orphaned worker CLIs.
+pub fn kill_all_active_children() -> usize {
+    ACTIVE_GROUPS.kill_all()
+}
 
 /// A fully described command line, kept as data so it can be logged,
 /// persisted and asserted on in tests before anything is executed.
@@ -157,6 +222,7 @@ pub fn run_with_progress(
         program: spec.program.clone(),
         source,
     })?;
+    let _active_guard = ACTIVE_GROUPS.register(child.id());
     if let (Some(input), Some(mut pipe)) = (spec.stdin.clone(), child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = pipe.write_all(input.as_bytes());
@@ -349,5 +415,30 @@ mod tests {
         let d = spec.display();
         assert!(d.starts_with("claude -p '"));
         assert!(d.contains('…'));
+    }
+
+    #[test]
+    fn group_registry_tracks_and_kills_only_registered_children() {
+        let registry = GroupRegistry::new();
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let guard = registry.register(child.id());
+        assert_eq!(registry.count(), 1);
+        assert_eq!(registry.kill_all(), 1);
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(guard);
+        assert_eq!(registry.count(), 0);
     }
 }

@@ -1,8 +1,28 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Bot, Check, Cloud, Cpu, KeyRound, Loader2, RefreshCw, Save, Terminal, Workflow, WifiOff } from "lucide-react";
+import {
+  Bot,
+  Check,
+  Cloud,
+  Cpu,
+  Download,
+  KeyRound,
+  Laptop,
+  Loader2,
+  Play,
+  RefreshCw,
+  Save,
+  Server,
+  Square,
+  Terminal,
+  Trash2,
+  Workflow,
+  WifiOff,
+} from "lucide-react";
 import {
   errorText,
   type BrainSettings,
+  type DaemonStatus,
+  type ExecutionMode,
   type KantokuApi,
   type KantokuSettings,
   type ModelCatalog,
@@ -129,6 +149,9 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const [draft, setDraft] = useState<KantokuSettings | null>(null);
   const [catalog, setCatalog] = useState<ModelCatalog>(BUILTIN_MODEL_CATALOG);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [daemon, setDaemon] = useState<DaemonStatus | null>(null);
+  const [daemonBusy, setDaemonBusy] = useState<string | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
   const [anthropicKey, setAnthropicKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -138,6 +161,31 @@ export default function SettingsScreen({ api, onSaved }: Props) {
   const [actionsVisible, setActionsVisible] = useState(true);
   const actionsRef = useRef<HTMLDivElement | null>(null);
   const loaded = Boolean(draft && view);
+
+  const refreshDaemon = useCallback(() => {
+    api
+      .getDaemonStatus()
+      .then((st) => {
+        setDaemon(st);
+        setDaemonError(st.last_error);
+      })
+      .catch(() => {
+        /* ignore if unavailable */
+      });
+  }, [api]);
+
+  async function runDaemonAction(kind: string, fn: () => Promise<DaemonStatus>) {
+    setDaemonBusy(kind);
+    setDaemonError(null);
+    try {
+      const next = await fn();
+      setDaemon(next);
+    } catch (err) {
+      setDaemonError(errorText(err));
+    } finally {
+      setDaemonBusy(null);
+    }
+  }
 
   const refreshModels = useCallback(() => {
     setLoadingModels(true);
@@ -165,7 +213,8 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       .then(adopt)
       .catch((e) => setError(errorText(e)));
     refreshModels();
-  }, [api, refreshModels]);
+    refreshDaemon();
+  }, [api, refreshModels, refreshDaemon]);
 
   useEffect(() => {
     if (!loaded || typeof IntersectionObserver === "undefined") return;
@@ -255,6 +304,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       const patch: SettingsPatch = {
         brain,
         workers,
+        execution_mode: draft.execution_mode ?? "in_app",
         daihon_binary: draft.daihon_binary,
         daihon_watch_after_plan: draft.daihon_watch_after_plan,
         daihon_auto_sync: draft.daihon_auto_sync,
@@ -265,6 +315,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
       adopt(next);
       setSaved(true);
       if (!actionsVisible) setSavedToast(true);
+      refreshDaemon();
       onSaved?.(next);
     } catch (err) {
       setError(errorText(err));
@@ -621,6 +672,153 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             />
           </label>
         </div>
+      </section>
+
+      <section className="settings-card">
+        <header className="settings-card-head-split">
+          <div className="settings-card-head-main">
+            <Server size={16} aria-hidden="true" />
+            <div>
+              <h3>実行モード・バックグラウンド常駐</h3>
+              <p className="muted">アプリを閉じても自律開発を止めずに回し続けたい場合は、バックグラウンド常駐（デーモン）へ切り替えられます。</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn ghost sm"
+            onClick={refreshDaemon}
+            disabled={daemonBusy !== null}
+            title="デーモンの稼働状態を更新"
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            状態を更新
+          </button>
+        </header>
+        <div className="execution-mode-grid" role="radiogroup" aria-label="自律実行モード">
+          {(
+            [
+              {
+                id: "in_app" as ExecutionMode,
+                title: "アプリ内実行（既定）",
+                sub: "Kantoku.app 内で実行します。終了時に子プロセスも安全終了し、次回起動時に途中から再開できます。",
+                icon: Laptop,
+              },
+              {
+                id: "daemon" as ExecutionMode,
+                title: "バックグラウンド常駐（デーモン）",
+                sub: "裏の常駐プロセス（kantoku --daemon）で実行します。アプリを閉じたり落ちたりしても作業が止まらず、再起動で進捗に再接続します。",
+                icon: Server,
+              },
+            ] as const
+          ).map((m) => {
+            const Icon = m.icon;
+            const on = (draft.execution_mode ?? "in_app") === m.id;
+            return (
+              <label key={m.id} className={on ? "provider-card on" : "provider-card"}>
+                <input
+                  type="radio"
+                  name="execution_mode"
+                  value={m.id}
+                  checked={on}
+                  onChange={() => setTop({ execution_mode: m.id })}
+                />
+                <Icon size={18} aria-hidden="true" />
+                <span className="provider-title">{m.title}</span>
+                <span className="provider-sub">{m.sub}</span>
+              </label>
+            );
+          })}
+        </div>
+
+        {daemon && (
+          <div className="daemon-panel" data-testid="daemon-panel">
+            <div className="daemon-status-row">
+              <span className={`daemon-pill ${daemon.running ? "on" : "off"}`} data-testid="daemon-running-badge">
+                <span className="daemon-dot" aria-hidden="true" />
+                {daemon.running ? `稼働中${daemon.pid ? ` (PID ${daemon.pid})` : ""}` : "停止中"}
+              </span>
+              <span className={`daemon-pill ${daemon.installed ? "installed" : "off"}`} data-testid="daemon-installed-badge">
+                {daemon.installed ? "launchd 登録済み（ログイン時自動起動）" : "launchd 未インストール"}
+              </span>
+              {daemon.running && (
+                <span className="muted daemon-plans-count">実行中プラン: {daemon.running_plans.length} 件</span>
+              )}
+            </div>
+            <div className="daemon-actions">
+              {!daemon.installed ? (
+                <button
+                  type="button"
+                  className={(draft.execution_mode ?? "in_app") === "daemon" ? "btn primary sm" : "btn sm"}
+                  disabled={daemonBusy !== null || !daemon.supported}
+                  onClick={() => void runDaemonAction("install", () => api.installDaemon())}
+                >
+                  {daemonBusy === "install" ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Download size={13} aria-hidden="true" />
+                  )}
+                  デーモンをインストールして起動（launchd）
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={daemonBusy !== null}
+                  onClick={() => void runDaemonAction("uninstall", () => api.uninstallDaemon())}
+                >
+                  {daemonBusy === "uninstall" ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Trash2 size={13} aria-hidden="true" />
+                  )}
+                  launchd からアンインストール
+                </button>
+              )}
+              {!daemon.running ? (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={daemonBusy !== null || !daemon.supported}
+                  onClick={() => void runDaemonAction("start", () => api.startDaemon())}
+                >
+                  {daemonBusy === "start" ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Play size={13} aria-hidden="true" />
+                  )}
+                  {daemon.installed ? "デーモンを起動" : "一時起動（launchd 登録なし）"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  disabled={daemonBusy !== null}
+                  onClick={() => void runDaemonAction("stop", () => api.stopDaemon())}
+                >
+                  {daemonBusy === "stop" ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Square size={13} aria-hidden="true" />
+                  )}
+                  デーモンを停止
+                </button>
+              )}
+            </div>
+            {daemonError && (
+              <p className="form-error" role="alert">
+                {daemonError}
+              </p>
+            )}
+            <p className="daemon-paths muted">
+              ログ: <code>{daemon.log_path}</code>
+              {daemon.plist_path && (
+                <>
+                  {" / "}launchd: <code>{daemon.plist_path}</code>
+                </>
+              )}
+            </p>
+          </div>
+        )}
       </section>
 
       <section className="settings-card">

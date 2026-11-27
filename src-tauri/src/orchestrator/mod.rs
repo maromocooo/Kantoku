@@ -1031,11 +1031,17 @@ impl Orchestrator {
 
     // -- autonomous execution ----------------------------------------------
 
-    /// Execute an approved plan to completion without human relay.
+    /// Execute an approved plan to completion without human relay. Also
+    /// supports resuming an interrupted `executing` / `verifying` / `failed` /
+    /// `needs_attention` plan from its first non-completed step.
     pub fn run_plan(&self, plan_id: &str) -> Result<RunOutcome> {
         let plan = self.db(|s| s.get_plan(plan_id))?;
+        let resuming = matches!(
+            plan.status.as_str(),
+            "executing" | "verifying" | "failed" | "needs_attention"
+        );
         match plan.status.as_str() {
-            "approved" | "executing" => {}
+            "approved" | "executing" | "verifying" | "failed" | "needs_attention" => {}
             "planning" => {
                 return Err(OrchestratorError::InvalidState(
                     "このプランはまだ承認されていません。承認するまで作業エージェントは起動しません。".into(),
@@ -1058,7 +1064,31 @@ impl Orchestrator {
             Some(s) => s.clone(),
             None => self.ensure_session(&project.id, None)?.id,
         };
-        self.set_status(&plan, PlanStatus::Executing)?;
+        if resuming {
+            // Reset interrupted `running` / `failed` steps to `pending` while
+            // keeping already `completed` steps intact.
+            let done = plan.steps.iter().filter(|s| s.status == "completed").count();
+            let total = plan.steps.len();
+            self.db(|s| {
+                for step in &plan.steps {
+                    if step.status == "running" || step.status == "failed" {
+                        s.update_step(
+                            &step.id,
+                            StepUpdate {
+                                status: Some("pending".into()),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+            let msg = format!("🔄 中断していた自律実行を再開します（完了済み {done}/{total} ステップ）");
+            self.logger.info("orchestrator", &msg);
+            self.log_event(&plan.project_id, Some(plan_id), None, "plan_resumed", &msg, None)?;
+            self.post(&session_id, "progress", &msg)?;
+        }
+        let plan = self.set_status(&plan, PlanStatus::Executing)?;
         let details = PlanDetails::from_plan(&plan);
         let focus = details.daihon_focus.as_ref().and_then(|d| d.scenario_id.clone());
 

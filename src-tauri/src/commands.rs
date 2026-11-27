@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::daemon::{self, DaemonClient, DaemonStatus};
 use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
 use crate::graph::{self, ContextGraph, GraphFilter};
 use crate::llm::{build_brain_with_logger, OverseerBrain};
@@ -21,7 +22,7 @@ use crate::orchestrator::{
     ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, KantokuSettings, SettingsView};
+use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
 use crate::workers::WorkerSet;
 
 /// Event name the UI listens to for orchestration progress.
@@ -29,7 +30,9 @@ pub const ORCHESTRATOR_EVENT: &str = "kantoku://orchestrator";
 
 pub struct AppState {
     pub memory: Arc<Mutex<MemoryStore>>,
-    /// Directory for context dumps and other orchestrator state.
+    /// Path of the SQLite file when file-backed (used to launch `--daemon`).
+    pub db_path: Option<PathBuf>,
+    /// Directory for context dumps, daemon socket and other orchestrator state.
     pub state_dir: PathBuf,
     running: Arc<Mutex<HashSet<String>>>,
     /// Latest behind-the-scenes process activity (see [`crate::runtime_log`]).
@@ -45,6 +48,18 @@ pub struct RunStarted {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRunState {
+    pub plan_id: String,
+    pub status: String,
+    pub running: bool,
+    /// `"in_app"`, `"daemon"` or `"idle"`.
+    pub runner_mode: String,
+    pub can_resume: bool,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -53,12 +68,18 @@ impl AppState {
     pub fn new(memory: MemoryStore, state_dir: impl Into<PathBuf>) -> Self {
         Self {
             memory: Arc::new(Mutex::new(memory)),
+            db_path: None,
             state_dir: state_dir.into(),
             running: Arc::new(Mutex::new(HashSet::new())),
             runtime_logs: Arc::new(RuntimeLogBuffer::default()),
             brain_override: None,
             workers_override: None,
         }
+    }
+
+    pub fn with_db_path(mut self, db_path: impl Into<PathBuf>) -> Self {
+        self.db_path = Some(db_path.into());
+        self
     }
 
     /// Replace the brain / workers built from settings (tests, demos).
@@ -184,8 +205,8 @@ impl AppState {
         self.orchestrator(sink)?.run_plan(plan_id).map_err(err)
     }
 
-    /// Start the autonomous run on a background thread and return at once.
-    pub fn spawn_run(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunStarted, String> {
+    /// Start the autonomous run inside this process on a background thread.
+    pub fn spawn_run_local(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunStarted, String> {
         {
             let mut running = self.running.lock().map_err(|_| "lock poisoned".to_string())?;
             if !running.insert(plan_id.to_string()) {
@@ -225,8 +246,98 @@ impl AppState {
         })
     }
 
+    /// Start the autonomous run according to `execution_mode`: in-app thread
+    /// (default) or the background `kantoku --daemon` service.
+    pub fn spawn_run(&self, plan_id: &str, sink: Arc<dyn ProgressSink>) -> Result<RunStarted, String> {
+        let mode = self.settings()?.execution_mode;
+        if mode == ExecutionMode::Daemon {
+            let client = DaemonClient::new(&self.state_dir);
+            if client.ping().is_err() {
+                // Auto-start the background daemon when daemon mode is selected.
+                let bin = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+                let db = self.db_path.clone().unwrap_or_else(daemon::default_db_path);
+                daemon::start_daemon(&bin, &db, &self.state_dir, mode)?;
+            }
+            let mut started = client.start_plan(plan_id)?;
+            if started.started {
+                started.message = "バックグラウンドデーモンで自律実行を開始しました".into();
+            }
+            return Ok(started);
+        }
+        self.spawn_run_local(plan_id, sink)
+    }
+
     pub fn is_running(&self, plan_id: &str) -> bool {
         self.running.lock().map(|r| r.contains(plan_id)).unwrap_or(false)
+    }
+
+    pub fn running_plans(&self) -> Vec<String> {
+        self.running
+            .lock()
+            .map(|r| r.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn plan_run_state(&self, plan_id: &str) -> Result<PlanRunState, String> {
+        let plan = self.with_store(|s| s.get_plan(plan_id).map_err(err))?;
+        let completed_steps = plan.steps.iter().filter(|s| s.status == "completed").count();
+        let total_steps = plan.steps.len();
+        let (running, runner_mode) = if self.is_running(plan_id) {
+            (true, "in_app".to_string())
+        } else if DaemonClient::new(&self.state_dir)
+            .ping()
+            .map(|(_, plans)| plans.iter().any(|id| id == plan_id))
+            .unwrap_or(false)
+        {
+            (true, "daemon".to_string())
+        } else {
+            (false, "idle".to_string())
+        };
+        let resumable_status = matches!(
+            plan.status.as_str(),
+            "approved" | "executing" | "verifying" | "failed" | "needs_attention"
+        );
+        Ok(PlanRunState {
+            plan_id: plan.id,
+            status: plan.status,
+            running,
+            runner_mode,
+            can_resume: !running && resumable_status,
+            completed_steps,
+            total_steps,
+        })
+    }
+
+    pub fn daemon_status(&self) -> Result<DaemonStatus, String> {
+        let mode = self.settings()?.execution_mode;
+        Ok(daemon::inspect_status(&self.state_dir, mode))
+    }
+
+    fn daemon_paths(&self) -> Result<(PathBuf, PathBuf, ExecutionMode), String> {
+        let bin = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let db = self.db_path.clone().unwrap_or_else(daemon::default_db_path);
+        let mode = self.settings()?.execution_mode;
+        Ok((bin, db, mode))
+    }
+
+    pub fn install_daemon(&self) -> Result<DaemonStatus, String> {
+        let (bin, db, mode) = self.daemon_paths()?;
+        daemon::install_daemon(&bin, &db, &self.state_dir, mode)
+    }
+
+    pub fn uninstall_daemon(&self) -> Result<DaemonStatus, String> {
+        let mode = self.settings()?.execution_mode;
+        daemon::uninstall_daemon(&self.state_dir, mode)
+    }
+
+    pub fn start_daemon(&self) -> Result<DaemonStatus, String> {
+        let (bin, db, mode) = self.daemon_paths()?;
+        daemon::start_daemon(&bin, &db, &self.state_dir, mode)
+    }
+
+    pub fn stop_daemon(&self) -> Result<DaemonStatus, String> {
+        let mode = self.settings()?.execution_mode;
+        daemon::stop_daemon(&self.state_dir, mode)
     }
 
     pub fn get_active_plan(&self, project_id: &str) -> Result<Option<Plan>, String> {
@@ -368,9 +479,61 @@ pub fn approve_plan(
     state.approve_plan(&plan_id, auto_run.unwrap_or(false), sink(&app))
 }
 
+/// Background bridge that polls `kantokud.sock` (when present) and forwards
+/// live [`OrchestratorEvent`]s from the background daemon to the webview.
+pub fn spawn_daemon_event_bridge(app: AppHandle, state_dir: PathBuf, runtime_logs: Arc<RuntimeLogBuffer>) {
+    std::thread::spawn(move || {
+        let client = DaemonClient::new(&state_dir);
+        let sock = daemon::socket_path(&state_dir);
+        let mut last_pid: Option<u32> = None;
+        let mut cursor: u64 = 0;
+        loop {
+            if sock.exists() {
+                match client.poll_events(cursor) {
+                    Ok((pid, events, _running)) => {
+                        if last_pid != Some(pid) {
+                            last_pid = Some(pid);
+                            // Reconnected to a new daemon instance: replay its
+                            // recent ring-buffered events from the beginning.
+                            if cursor > 0 {
+                                cursor = 0;
+                                continue;
+                            }
+                        }
+                        for ev in events {
+                            cursor = cursor.max(ev.id);
+                            if let OrchestratorEvent::RuntimeLog { entry } = &ev.event {
+                                runtime_logs.push(
+                                    entry.level,
+                                    &entry.source,
+                                    &entry.message,
+                                    entry.elapsed_secs.map(std::time::Duration::from_secs_f64),
+                                );
+                            }
+                            let _ = app.emit(ORCHESTRATOR_EVENT, &ev.event);
+                        }
+                    }
+                    Err(_) => {
+                        last_pid = None;
+                    }
+                }
+            } else {
+                last_pid = None;
+                cursor = 0;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    });
+}
+
 #[tauri::command]
 pub fn run_plan_autonomous(app: AppHandle, state: State<'_, AppState>, plan_id: String) -> Result<RunStarted, String> {
     state.spawn_run(&plan_id, sink(&app))
+}
+
+#[tauri::command]
+pub fn get_plan_run_state(state: State<'_, AppState>, plan_id: String) -> Result<PlanRunState, String> {
+    state.plan_run_state(&plan_id)
 }
 
 #[tauri::command]
@@ -510,4 +673,37 @@ pub async fn list_available_models(app: AppHandle) -> Result<ModelCatalog, Strin
     use tauri::Manager;
     let settings = app.state::<AppState>().settings()?;
     blocking(move || Ok(models::discover_catalog(&settings))).await
+}
+
+#[tauri::command]
+pub fn get_daemon_status(state: State<'_, AppState>) -> Result<DaemonStatus, String> {
+    state.daemon_status()
+}
+
+#[tauri::command]
+pub async fn install_daemon(app: AppHandle) -> Result<DaemonStatus, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().install_daemon()).await
+}
+
+#[tauri::command]
+pub async fn uninstall_daemon(app: AppHandle) -> Result<DaemonStatus, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().uninstall_daemon()).await
+}
+
+#[tauri::command]
+pub async fn start_daemon(app: AppHandle) -> Result<DaemonStatus, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().start_daemon()).await
+}
+
+#[tauri::command]
+pub async fn stop_daemon(app: AppHandle) -> Result<DaemonStatus, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    blocking(move || app2.state::<AppState>().stop_daemon()).await
 }

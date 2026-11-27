@@ -123,11 +123,24 @@ impl Default for WorkerSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// Run autonomous loops inside the desktop app process (stops on app exit).
+    #[default]
+    InApp,
+    /// Delegate autonomous runs to the background `kantoku --daemon` service so
+    /// runs survive closing or restarting the desktop window.
+    Daemon,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KantokuSettings {
     pub brain: BrainSettings,
     pub workers: WorkerSettings,
+    /// Where autonomous plan runs execute (`in_app` vs `daemon`).
+    pub execution_mode: ExecutionMode,
     pub daihon_binary: String,
     /// Run `daihon watch` (separate watcher agent) after all steps finish.
     pub daihon_watch_after_plan: bool,
@@ -144,6 +157,7 @@ impl Default for KantokuSettings {
         Self {
             brain: BrainSettings::default(),
             workers: WorkerSettings::default(),
+            execution_mode: ExecutionMode::InApp,
             daihon_binary: "daihon".into(),
             daihon_watch_after_plan: false,
             daihon_auto_sync: true,
@@ -396,5 +410,16 @@ mod tests {
         assert_eq!(cleared.workers.codex_effort, None);
         assert_eq!(cleared.workers.agy_model, None);
         assert_eq!(cleared.workers.agy_effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn execution_mode_defaults_to_in_app_and_patches_to_daemon() {
+        assert_eq!(KantokuSettings::default().execution_mode, ExecutionMode::InApp);
+        let legacy: KantokuSettings = serde_json::from_str(r#"{"daihon_binary":"daihon"}"#).unwrap();
+        assert_eq!(legacy.execution_mode, ExecutionMode::InApp);
+        let daemon = KantokuSettings::default()
+            .apply_patch(&json!({"execution_mode": "daemon"}))
+            .unwrap();
+        assert_eq!(daemon.execution_mode, ExecutionMode::Daemon);
     }
 }

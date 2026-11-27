@@ -13,6 +13,7 @@
 //! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
 
 pub mod commands;
+pub mod daemon;
 pub mod daihon;
 pub mod graph;
 pub mod headless;
@@ -77,7 +78,7 @@ fn database_path(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let db = database_path(app)?;
             let state_dir = db
@@ -85,7 +86,10 @@ pub fn run() {
                 .map(|p| p.join("state"))
                 .unwrap_or_else(|| PathBuf::from("state"));
             let store = memory::MemoryStore::open(&db)?;
-            app.manage(commands::AppState::new(store, state_dir));
+            let state = commands::AppState::new(store, state_dir.clone()).with_db_path(&db);
+            let logs = state.runtime_logs.clone();
+            app.manage(state);
+            commands::spawn_daemon_event_bridge(app.handle().clone(), state_dir, logs);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -103,6 +107,7 @@ pub fn run() {
             commands::list_plans,
             commands::approve_plan,
             commands::run_plan_autonomous,
+            commands::get_plan_run_state,
             commands::get_worker_runs,
             commands::get_overseer_context,
             // memory & Q&A
@@ -118,11 +123,23 @@ pub fn run() {
             // behind-the-scenes runtime log
             commands::get_runtime_logs,
             commands::clear_runtime_logs,
-            // settings
+            // settings & daemon
             commands::get_settings,
             commands::update_settings,
             commands::list_available_models,
+            commands::get_daemon_status,
+            commands::install_daemon,
+            commands::uninstall_daemon,
+            commands::start_daemon,
+            commands::stop_daemon,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kantoku");
+        .build(tauri::generate_context!())
+        .expect("error while building Kantoku");
+    app.run(|_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // In-app worker CLIs are cleaned up cleanly on exit; any detached /
+            // launchd background daemon runs in its own process and keeps going.
+            process::kill_all_active_children();
+        }
+    });
 }

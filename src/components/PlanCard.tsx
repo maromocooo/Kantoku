@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
-import { Check, Info, Loader2, Play, ShieldCheck, Workflow, X } from "lucide-react";
+import { Check, Info, Loader2, Play, RotateCcw, Server, ShieldCheck, Workflow, X } from "lucide-react";
 import { planDetails, type Plan, type PlanStep } from "../api";
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
@@ -129,6 +129,12 @@ interface Props {
   plan: Plan;
   onApprove?: () => void;
   approving?: boolean;
+  /** Interrupted / stopped plan can resume from its next incomplete step. */
+  canResume?: boolean;
+  onResume?: () => void;
+  resuming?: boolean;
+  /** Where the plan is actively running (`in_app`, `daemon`, or `idle`). */
+  runnerMode?: string;
   /** Approval will register the plan in Daihon (setting on + project root set). */
   daihonAutoSync?: boolean;
 }
@@ -137,7 +143,16 @@ interface Props {
  * Plan approval card: approach, the ordered step pipeline with the agent in
  * charge of each step, and the commands that run after completion.
  */
-export default function PlanCard({ plan, onApprove, approving = false, daihonAutoSync = false }: Props) {
+export default function PlanCard({
+  plan,
+  onApprove,
+  approving = false,
+  canResume = false,
+  onResume,
+  resuming = false,
+  runnerMode,
+  daihonAutoSync = false,
+}: Props) {
   const details = planDetails(plan);
   const linked = details.daihon_scenario_id ?? null;
   const commands: PlannedCommand[] = [
@@ -146,6 +161,7 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
   ];
   const waiting = plan.status === "planning";
   const counts = agentCounts(plan.steps);
+  const completedCount = plan.steps.filter((s) => s.status === "completed").length;
   return (
     <section className={`plan-card status-${plan.status}`} aria-label="プラン承認カード" data-plan-status={plan.status}>
       <header className="plan-card-head">
@@ -153,7 +169,14 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
           <p className="eyebrow">実装プラン</p>
           <h3>{inline(plan.goal)}</h3>
         </div>
-        <span className={`status-pill pill-${plan.status}`}>{PLAN_STATUS_LABEL[plan.status] ?? plan.status}</span>
+        <div className="plan-head-pills">
+          {runnerMode === "daemon" && (
+            <span className="status-pill pill-daemon" data-testid="daemon-running-pill">
+              <Server size={11} aria-hidden="true" /> バックグラウンド実行中
+            </span>
+          )}
+          <span className={`status-pill pill-${plan.status}`}>{PLAN_STATUS_LABEL[plan.status] ?? plan.status}</span>
+        </div>
       </header>
       {linked && (
         <p className="daihon-linked" data-testid="daihon-linked">
@@ -224,6 +247,19 @@ export default function PlanCard({ plan, onApprove, approving = false, daihonAut
           <button type="button" className="btn primary" onClick={onApprove} disabled={approving}>
             {approving ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
             承認して自律開発を開始
+          </button>
+        </footer>
+      )}
+      {!waiting && canResume && onResume && (
+        <footer className="plan-card-foot plan-resume-foot" data-testid="plan-resume-bar">
+          <div className="plan-card-hints">
+            <p className="hint">
+              自律実行が途中で止まっています（完了済み {completedCount}/{plan.steps.length} ステップ）。完了済みステップを飛ばして続きから再開できます。
+            </p>
+          </div>
+          <button type="button" className="btn primary" onClick={onResume} disabled={resuming}>
+            {resuming ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <RotateCcw size={15} aria-hidden="true" />}
+            途中のステップから再開
           </button>
         </footer>
       )}

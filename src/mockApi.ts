@@ -10,6 +10,7 @@ import type {
   ChatResponse,
   Citation,
   ContextGraph,
+  DaemonStatus,
   DaihonSnapshot,
   Decision,
   FinalReport,
@@ -103,6 +104,7 @@ export function defaultSettings(): KantokuSettings {
       enabled: ["claude", "codex", "agy"],
       timeout_secs: 1800,
     },
+    execution_mode: "in_app",
     daihon_binary: "daihon",
     daihon_watch_after_plan: false,
     daihon_auto_sync: true,
@@ -593,6 +595,21 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
   // Mirror of the backend's runtime-log ring buffer (`get_runtime_logs`).
   const runtimeLogs: RuntimeLogEntry[] = [];
   let runtimeLogId = 0;
+  const activeRuns = new Set<string>();
+  const daemonState = { installed: false, running: false, pid: null as number | null };
+  const daemonStatus = (): DaemonStatus => ({
+    execution_mode: data.settings.execution_mode ?? "in_app",
+    supported: true,
+    installed: daemonState.installed,
+    running: daemonState.running,
+    pid: daemonState.pid,
+    socket_path: "/tmp/kantoku/state/kantokud.sock",
+    plist_path: "/Users/demo/Library/LaunchAgents/com.kantoku.daemon.plist",
+    log_path: "/tmp/kantoku/state/kantokud.log",
+    binary_path: "/Applications/Kantoku.app/Contents/MacOS/kantoku",
+    running_plans: daemonState.running ? [...activeRuns] : [],
+    last_error: null,
+  });
   const log = (level: RuntimeLogLevel, source: string, message: string, elapsed: number | null = null) => {
     runtimeLogId += 1;
     const entry: RuntimeLogEntry = { id: runtimeLogId, timestamp: iso(), level, source, message, elapsed_secs: elapsed };
@@ -684,11 +701,14 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
   };
 
   async function runPlan(plan: Plan) {
-    plan.status = "executing";
-    touchPlan(plan);
-    const session = ensureSession(plan.project_id, plan.session_id ?? null);
-    for (const step of plan.steps) {
-      await later(delay);
+    activeRuns.add(plan.id);
+    try {
+      plan.status = "executing";
+      touchPlan(plan);
+      const session = ensureSession(plan.project_id, plan.session_id ?? null);
+      for (const step of plan.steps) {
+        if (step.status === "completed") continue;
+        await later(delay);
       step.status = "running";
       step.attempts = (step.attempts ?? 0) + 1;
       emit({
@@ -788,8 +808,11 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     plan.details_json = JSON.stringify({ ...details, final_report: report });
     const m = post(session, "assistant", "report", report.markdown);
     emit({ type: "message_added", message: clone(m) });
-    touchPlan(plan);
-    emit({ type: "plan_completed", plan_id: plan.id, report });
+      touchPlan(plan);
+      emit({ type: "plan_completed", plan_id: plan.id, report });
+    } finally {
+      activeRuns.delete(plan.id);
+    }
   }
 
   function answer(text: string): { body: string; qa: ChatResponse["qa"] } {
@@ -979,9 +1002,35 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     async runPlanAutonomous(planId) {
       const plan = data.plans.find((p) => p.id === planId);
       if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
-      if (plan.status === "executing") return { plan_id: planId, started: false, message: "このプランは既に実行中です" };
+      if (activeRuns.has(planId)) return { plan_id: planId, started: false, message: "このプランは既に実行中です" };
+      if (data.settings.execution_mode === "daemon" && !daemonState.running) {
+        daemonState.running = true;
+        daemonState.pid = 42420;
+      }
       void runPlan(plan);
-      return { plan_id: planId, started: true, message: "自律実行を開始しました" };
+      return {
+        plan_id: planId,
+        started: true,
+        message:
+          data.settings.execution_mode === "daemon"
+            ? "バックグラウンドデーモンで自律実行を開始しました"
+            : "自律実行を開始しました",
+      };
+    },
+    async getPlanRunState(planId) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const running = activeRuns.has(planId);
+      const resumable = ["approved", "executing", "verifying", "failed", "needs_attention"].includes(plan.status);
+      return {
+        plan_id: plan.id,
+        status: plan.status,
+        running,
+        runner_mode: running ? (data.settings.execution_mode === "daemon" ? "daemon" : "in_app") : "idle",
+        can_resume: !running && resumable,
+        completed_steps: plan.steps.filter((s) => s.status === "completed").length,
+        total_steps: plan.steps.length,
+      };
     },
     async getWorkerRuns(projectId, planId = null) {
       const stepIds = planId ? new Set(data.plans.find((p) => p.id === planId)?.steps.map((s) => s.id)) : null;
@@ -1091,6 +1140,31 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async listAvailableModels() {
       return clone(BUILTIN_MODEL_CATALOG);
+    },
+    async getDaemonStatus() {
+      return daemonStatus();
+    },
+    async installDaemon() {
+      daemonState.installed = true;
+      daemonState.running = true;
+      daemonState.pid = 42420;
+      return daemonStatus();
+    },
+    async uninstallDaemon() {
+      daemonState.installed = false;
+      daemonState.running = false;
+      daemonState.pid = null;
+      return daemonStatus();
+    },
+    async startDaemon() {
+      daemonState.running = true;
+      daemonState.pid = 42420;
+      return daemonStatus();
+    },
+    async stopDaemon() {
+      daemonState.running = false;
+      daemonState.pid = null;
+      return daemonStatus();
     },
     async updateSettings(patch: SettingsPatch) {
       const next = clone(data.settings) as unknown as Record<string, unknown>;

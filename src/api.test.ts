@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 26 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 32 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -35,6 +35,7 @@ describe("Tauri IPC contract", () => {
     await tauriApi.listPlans("pid");
     await tauriApi.approvePlan("plan", false);
     await tauriApi.runPlanAutonomous("plan");
+    await tauriApi.getPlanRunState("plan");
     await tauriApi.getWorkerRuns("pid");
     await tauriApi.getOverseerContext("plan");
     await tauriApi.searchMemory("q", "pid", 5);
@@ -50,10 +51,15 @@ describe("Tauri IPC contract", () => {
     await tauriApi.getSettings();
     await tauriApi.updateSettings({ daihon_binary: "d" });
     await tauriApi.listAvailableModels();
+    await tauriApi.getDaemonStatus();
+    await tauriApi.installDaemon();
+    await tauriApi.uninstallDaemon();
+    await tauriApi.startDaemon();
+    await tauriApi.stopDaemon();
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(26);
+    expect(registered).toHaveLength(32);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);

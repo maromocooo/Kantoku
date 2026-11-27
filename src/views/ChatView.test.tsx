@@ -532,4 +532,28 @@ describe("chat — optimistic send, live thinking status and the runtime log", (
     expect(input()).toHaveValue("");
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("offers a resume button when a previously executing plan has no active worker and resumes it on click", async () => {
+    const { api } = fakeApi();
+    const user = userEvent.setup();
+    const project = api.data.projects[0];
+    api.data.plans.push({
+      id: "plan-interrupted",
+      project_id: project.id,
+      session_id: null,
+      goal: "中断したプラン",
+      status: "executing",
+      approach: "方針",
+      steps: [
+        { id: "st-1", position: 1, title: "完了済みステップ", status: "completed", assigned_agent: "claude", routing_reason: null },
+        { id: "st-2", position: 2, title: "残りのステップ", status: "running", assigned_agent: "codex", routing_reason: null },
+      ],
+    });
+    const spy = vi.spyOn(api, "runPlanAutonomous");
+    render(<ChatView api={api} project={project} sessionId={null} />);
+    const resumeBar = await screen.findByTestId("plan-resume-bar");
+    expect(resumeBar).toHaveTextContent("完了済み 1/2 ステップ");
+    await user.click(within(resumeBar).getByRole("button", { name: "途中のステップから再開" }));
+    expect(spy).toHaveBeenCalledWith("plan-interrupted");
+  });
 });

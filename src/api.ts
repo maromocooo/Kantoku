@@ -201,6 +201,32 @@ export interface RunStarted {
   message: string;
 }
 
+export interface PlanRunState {
+  plan_id: string;
+  status: string;
+  running: boolean;
+  runner_mode: "in_app" | "daemon" | "idle" | string;
+  can_resume: boolean;
+  completed_steps: number;
+  total_steps: number;
+}
+
+export type ExecutionMode = "in_app" | "daemon";
+
+export interface DaemonStatus {
+  execution_mode: ExecutionMode;
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  pid: number | null;
+  socket_path: string;
+  plist_path: string | null;
+  log_path: string;
+  binary_path: string | null;
+  running_plans: string[];
+  last_error: string | null;
+}
+
 export interface ChangedFile {
   path: string;
   /** `added`, `modified`, `deleted`, ... */
@@ -421,6 +447,8 @@ export interface WorkerSettings {
 export interface KantokuSettings {
   brain: BrainSettings;
   workers: WorkerSettings;
+  /** Where autonomous plan runs execute (`in_app` vs background `daemon`). */
+  execution_mode: ExecutionMode;
   daihon_binary: string;
   daihon_watch_after_plan: boolean;
   /** Initialise Daihon and register approved plans as scenarios / togaki automatically. */
@@ -530,7 +558,7 @@ export type OrchestratorEvent =
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
 // ---------------------------------------------------------------------------
-// API surface: one method per IPC command (26) plus the event subscription.
+// API surface: one method per IPC command (32) plus the event subscription.
 // ---------------------------------------------------------------------------
 
 export interface KantokuApi {
@@ -550,6 +578,7 @@ export interface KantokuApi {
   listPlans(projectId: string): Promise<Plan[]>;
   approvePlan(planId: string, autoRun: boolean): Promise<Plan>;
   runPlanAutonomous(planId: string): Promise<RunStarted>;
+  getPlanRunState(planId: string): Promise<PlanRunState>;
   getWorkerRuns(projectId: string, planId?: string | null): Promise<WorkerRun[]>;
   getOverseerContext(planId: string): Promise<OverseerContext>;
   // memory & Q&A
@@ -565,10 +594,15 @@ export interface KantokuApi {
   // behind-the-scenes runtime log
   getRuntimeLogs(): Promise<RuntimeLogEntry[]>;
   clearRuntimeLogs(): Promise<void>;
-  // settings
+  // settings & daemon
   getSettings(): Promise<SettingsView>;
   updateSettings(patch: SettingsPatch): Promise<SettingsView>;
   listAvailableModels(): Promise<ModelCatalog>;
+  getDaemonStatus(): Promise<DaemonStatus>;
+  installDaemon(): Promise<DaemonStatus>;
+  uninstallDaemon(): Promise<DaemonStatus>;
+  startDaemon(): Promise<DaemonStatus>;
+  stopDaemon(): Promise<DaemonStatus>;
   // events
   onOrchestratorEvent(handler: (event: OrchestratorEvent) => void): Promise<UnlistenFn>;
 }
@@ -588,6 +622,7 @@ export const tauriApi: KantokuApi = {
   listPlans: (projectId) => invoke("list_plans", { projectId }),
   approvePlan: (planId, autoRun) => invoke("approve_plan", { planId, autoRun }),
   runPlanAutonomous: (planId) => invoke("run_plan_autonomous", { planId }),
+  getPlanRunState: (planId) => invoke("get_plan_run_state", { planId }),
   getWorkerRuns: (projectId, planId = null) => invoke("get_worker_runs", { projectId, planId }),
   getOverseerContext: (planId) => invoke("get_overseer_context", { planId }),
   searchMemory: (query, projectHint = null, limit = 20) =>
@@ -604,6 +639,11 @@ export const tauriApi: KantokuApi = {
   getSettings: () => invoke("get_settings"),
   updateSettings: (patch) => invoke("update_settings", { patch }),
   listAvailableModels: () => invoke("list_available_models"),
+  getDaemonStatus: () => invoke("get_daemon_status"),
+  installDaemon: () => invoke("install_daemon"),
+  uninstallDaemon: () => invoke("uninstall_daemon"),
+  startDaemon: () => invoke("start_daemon"),
+  stopDaemon: () => invoke("stop_daemon"),
   onOrchestratorEvent: (handler) =>
     listen<OrchestratorEvent>(ORCHESTRATOR_EVENT, (e) => handler(e.payload)),
 };

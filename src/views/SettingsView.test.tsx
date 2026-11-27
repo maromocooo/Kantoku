@@ -201,4 +201,25 @@ describe("settings view", () => {
       globalThis.IntersectionObserver = OriginalIO;
     }
   });
+
+  it("switches execution_mode to daemon and installs / stops / uninstalls the background daemon", async () => {
+    const { api, user } = setup();
+    expect(await screen.findByRole("radio", { name: /アプリ内実行/ })).toBeChecked();
+    expect(screen.getByTestId("daemon-running-badge")).toHaveTextContent("停止中");
+    expect(screen.getByTestId("daemon-installed-badge")).toHaveTextContent("launchd 未インストール");
+
+    await user.click(screen.getByRole("radio", { name: /バックグラウンド常駐/ }));
+    await user.click(screen.getByRole("button", { name: /デーモンをインストールして起動/ }));
+    await waitFor(() => expect(screen.getByTestId("daemon-running-badge")).toHaveTextContent("稼働中"));
+    expect(screen.getByTestId("daemon-installed-badge")).toHaveTextContent("launchd 登録済み");
+
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+    await waitFor(() => expect(api.data.settings.execution_mode).toBe("daemon"));
+
+    await user.click(screen.getByRole("button", { name: "デーモンを停止" }));
+    await waitFor(() => expect(screen.getByTestId("daemon-running-badge")).toHaveTextContent("停止中"));
+
+    await user.click(screen.getByRole("button", { name: /launchd からアンインストール/ }));
+    await waitFor(() => expect(screen.getByTestId("daemon-installed-badge")).toHaveTextContent("launchd 未インストール"));
+  });
 });
