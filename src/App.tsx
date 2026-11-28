@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Sparkles } from "lucide-react";
 import {
   brainLabel,
   errorText,
@@ -14,6 +13,8 @@ import {
   type SettingsView,
 } from "./api";
 import { createMockApi } from "./mockApi";
+import kantokuLogo from "./assets/kantoku-logo.png";
+import kantokuLogoDark from "./assets/kantoku-logo-dark.png";
 import ActiveAgentsPopover from "./components/ActiveAgentsPopover";
 import Sidebar, { NAV_ITEMS, type ViewId } from "./components/Sidebar";
 import ProjectForm from "./components/ProjectForm";
@@ -319,7 +320,10 @@ function Onboarding({ onCreate }: { onCreate: (name: string, root: string | null
   return (
     <section className="onboarding" aria-label="はじめに">
       <div className="onboarding-card">
-        <Sparkles size={22} aria-hidden="true" />
+        <picture className="onboarding-logo-picture">
+          <source srcSet={kantokuLogoDark} media="(prefers-color-scheme: dark)" />
+          <img src={kantokuLogo} alt="Kantoku" className="onboarding-logo" />
+        </picture>
         <h3>Kantoku へようこそ</h3>
         <p>
           まず作業するプロジェクトを登録してください。ローカルのリポジトリを指定すると、俯瞰エージェントが Daihon

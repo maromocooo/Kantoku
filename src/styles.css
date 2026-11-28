@@ -580,23 +580,10 @@ input[type="radio"] {
 
 .brand-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
   padding: 4px 8px 14px;
-}
-
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: linear-gradient(140deg, var(--accent), color-mix(in srgb, var(--accent) 60%, #6b3a1f));
-  color: #fff;
-  font-weight: 700;
-  font-size: 16px;
-  box-shadow: var(--shadow-sm);
-  flex: none;
 }
 
 .brand {
@@ -604,7 +591,39 @@ input[type="radio"] {
   font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.01em;
-  line-height: 1.2;
+  line-height: 1;
+}
+
+.brand-logo-picture {
+  display: block;
+}
+
+.brand-logo {
+  display: block;
+  height: 30px;
+  width: auto;
+  max-width: 176px;
+  object-fit: contain;
+}
+
+.onboarding-logo-picture {
+  display: block;
+  margin-bottom: 12px;
+}
+
+.onboarding-logo {
+  display: block;
+  height: 36px;
+  width: auto;
+  object-fit: contain;
+}
+
+.hero-emblem {
+  display: block;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 12px;
+  object-fit: contain;
 }
 
 .conn-badge {
@@ -1167,6 +1186,13 @@ input[type="radio"] {
   font-weight: 700;
   font-size: 13px;
   margin-top: 2px;
+}
+
+.avatar-img {
+  display: block;
+  object-fit: cover;
+  background: #072235;
+  box-shadow: var(--shadow-sm);
 }
 
 .msg-author {

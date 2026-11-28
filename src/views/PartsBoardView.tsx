@@ -15,11 +15,11 @@ import {
   Pencil,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   Terminal,
   X,
   XCircle,
 } from "lucide-react";
+import kantokuSquircle from "../assets/kantoku-squircle.png";
 import {
   errorText,
   planDetails,
@@ -340,9 +340,7 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
 
       {!plan || parts.length === 0 ? (
         <div className="parts-empty card">
-          <div className="hero-mark" aria-hidden="true">
-            <Sparkles size={20} />
-          </div>
+          <img src={kantokuSquircle} alt="" className="hero-emblem" aria-hidden="true" />
           <h3>シナリオをパーツ分解して並列開発しましょう</h3>
           <p className="muted">
             俯瞰チャットで要望やシナリオを伝えると、Kantoku が自動でパーツ（上限なし）へ分解し、git worktree

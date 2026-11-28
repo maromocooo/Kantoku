@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Compass, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, ScrollText, Sparkles } from "lucide-react";
+import { Compass, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, ScrollText } from "lucide-react";
+import kantokuIcon from "../assets/kantoku-icon.png";
+import kantokuSquircle from "../assets/kantoku-squircle.png";
 import {
   errorText,
   planDetails,
@@ -552,9 +554,7 @@ export default function ChatView({
     return (
       <li key={m.id} className={`msg ${isUser ? "from-user" : "from-overseer"} kind-${m.kind}`} data-kind={m.kind}>
         {!isUser && (
-          <div className="avatar" aria-hidden="true">
-            監
-          </div>
+          <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
         )}
         <div className="msg-content">
           {!isUser && <span className="msg-author">俯瞰エージェント</span>}
@@ -570,9 +570,7 @@ export default function ChatView({
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 && !plan ? (
           <div className="chat-empty">
-            <div className="hero-mark" aria-hidden="true">
-              <Sparkles size={22} />
-            </div>
+            <img src={kantokuSquircle} alt="" className="hero-emblem" aria-hidden="true" />
             <h3>何を作りましょう？</h3>
             <p>
               「こういう物が欲しい」と伝えると、俯瞰エージェントがまずプランを整理します。承認すると claude / codex / agy
@@ -606,9 +604,7 @@ export default function ChatView({
             )}
             {plan && !planAnchored && (
               <li className="msg from-overseer kind-plan">
-                <div className="avatar" aria-hidden="true">
-                  監
-                </div>
+                <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
                 <div className="msg-content">
                   <PlanCard
             plan={plan}
@@ -642,9 +638,7 @@ export default function ChatView({
               .filter((q) => !sessionRef.current || q.session_id === sessionRef.current)
               .map((q) => (
                 <li key={q.id} className="msg from-overseer kind-clarification">
-                  <div className="avatar" aria-hidden="true">
-                    監
-                  </div>
+                  <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
                   <div className="msg-content">
                     <ClarificationCard
                       question={q}
@@ -657,9 +651,7 @@ export default function ChatView({
               ))}
             {busy && pending && (
               <li className="msg from-overseer pending" aria-label="応答を待っています">
-                <div className="avatar" aria-hidden="true">
-                  監
-                </div>
+                <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
                 <div className="msg-content">
                   <ThinkingStatus startedAt={pending.startedAt} latest={latestLog} onOpenLogs={() => setLogsOpen(true)} />
                 </div>

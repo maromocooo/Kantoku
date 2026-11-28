@@ -12,6 +12,8 @@ import {
   Workflow,
 } from "lucide-react";
 import type { Project, Session } from "../api";
+import kantokuLogo from "../assets/kantoku-logo.png";
+import kantokuLogoDark from "../assets/kantoku-logo-dark.png";
 import ProjectForm from "./ProjectForm";
 
 export type ViewId = "chat" | "parts" | "graph" | "memory" | "daihon" | "settings";
@@ -92,24 +94,24 @@ export default function Sidebar(props: Props) {
     <aside className="sidebar" aria-label="サイドバー">
       <div className="sidebar-drag" data-tauri-drag-region />
       <div className="brand-row">
-        <div className="brand-mark" aria-hidden="true">
-          監
-        </div>
-        <div>
-          <h1 className="brand">Kantoku</h1>
-          <span
-            className={`conn-badge conn-${props.connection}`}
-            data-testid="brain-badge"
-            title={
-              props.connection === "mock"
-                ? `ブラウザプレビュー（モック）: ${props.brain}`
-                : `俯瞰エージェント: ${props.brain}`
-            }
-          >
-            <span className="conn-dot" aria-hidden="true" />
-            {props.brain}
-          </span>
-        </div>
+        <h1 className="brand">
+          <picture className="brand-logo-picture">
+            <source srcSet={kantokuLogoDark} media="(prefers-color-scheme: dark)" />
+            <img src={kantokuLogo} alt="Kantoku" className="brand-logo" />
+          </picture>
+        </h1>
+        <span
+          className={`conn-badge conn-${props.connection}`}
+          data-testid="brain-badge"
+          title={
+            props.connection === "mock"
+              ? `ブラウザプレビュー（モック）: ${props.brain}`
+              : `俯瞰エージェント: ${props.brain}`
+          }
+        >
+          <span className="conn-dot" aria-hidden="true" />
+          {props.brain}
+        </span>
       </div>
 
       <nav aria-label="ビュー切替">

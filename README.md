@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/kantoku-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/kantoku-logo.png" />
+    <img alt="Kantoku" src="docs/assets/kantoku-logo.png" width="320" />
+  </picture>
+</p>
+
 # Kantoku
 
 Kantoku is a macOS desktop app (Tauri v2 + React) where a single **overseer agent** is your only conversation partner. You say "I want something like this"; the overseer plans first, and after your approval it routes each step to a worker agent (`claude` / `codex` / `agy`), continues automatically without copy-paste relay, keeps the work on track with [Daihon](#daihon-integration), verifies the deliverable with real commands, and reports back with usage instructions.
