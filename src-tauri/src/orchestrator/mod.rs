@@ -872,8 +872,12 @@ impl Orchestrator {
                     .filter(|a| a.id != _overseer_guard.id())
                     .map(|a| a.prompt_line())
                     .collect();
+                let resolved_root = self.resolve_project_root(&project);
                 let req = ChatRequest {
                     project_name: project.name.clone(),
+                    project_root: resolved_root
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .or_else(|| project.root_path.clone()),
                     message: text.to_string(),
                     conversation: self.recent_conversation(&session.id, 10)?,
                     memories,
@@ -931,7 +935,10 @@ impl Orchestrator {
         let conversation = self.recent_conversation(session_id, 10)?;
         let req = PlanRequest {
             project_name: project.name.clone(),
-            project_root: project.root_path.clone(),
+            project_root: resolved_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| project.root_path.clone()),
             request: request.to_string(),
             conversation,
             memories,
@@ -1415,7 +1422,10 @@ impl Orchestrator {
         let enriched_request = self.enrich_continuation_request(project_id, request, snapshot.as_ref());
         let req = PlanRequest {
             project_name: project.name.clone(),
-            project_root: project.root_path.clone(),
+            project_root: resolved_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| project.root_path.clone()),
             request: enriched_request,
             conversation,
             memories: memories.clone(),

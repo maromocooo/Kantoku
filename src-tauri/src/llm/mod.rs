@@ -313,6 +313,7 @@ mod tests {
         let b = FallbackBrain::new(Arc::new(Failing)).with_logger(RuntimeLogger::new(buffer.clone()));
         let _ = b.chat(&ChatRequest {
             project_name: "p".into(),
+            project_root: None,
             message: "hi".into(),
             conversation: vec![],
             memories: vec![],

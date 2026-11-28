@@ -1,8 +1,10 @@
 //! Local CLI transport (`claude` / `codex` / `agy` / custom) run as a clean,
 //! read-only planning session in an empty scratch directory, so the overseer
-//! never sees repository detail logs or project instruction files.
+//! never mutates code or loads project instruction files as its cwd, while
+//! optionally granting read-only access to the target repository when answering
+//! questions, clarifying requirements, or drafting plans.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::llm_brain::{LlmBrain, TextCompleter};
@@ -56,7 +58,11 @@ impl CliCompleter {
     /// The command line without the prompt, for the runtime log
     /// (e.g. `claude -p --model opus --effort high ...`).
     pub fn command_summary(&self) -> String {
-        let spec = self.command("");
+        self.command_summary_with_repo(None)
+    }
+
+    pub fn command_summary_with_repo(&self, repo_root: Option<&Path>) -> String {
+        let spec = self.command_with_repo("", repo_root);
         std::iter::once(spec.program.clone())
             .chain(
                 spec.args
@@ -68,8 +74,17 @@ impl CliCompleter {
             .join(" ")
     }
 
-    /// The exact command line for one completion (prompt included).
+    /// The exact command line for one completion without repository access.
     pub fn command(&self, prompt: &str) -> CommandSpec {
+        self.command_with_repo(prompt, None)
+    }
+
+    /// The exact command line for one completion. When `repo_root` points to
+    /// an existing directory, grants **read-only** access to that repository
+    /// while keeping `cwd` in the clean scratch directory (for Claude / Agy)
+    /// and enforcing read-only sandbox/mode across all CLI providers.
+    pub fn command_with_repo(&self, prompt: &str, repo_root: Option<&Path>) -> CommandSpec {
+        let valid_repo = repo_root.filter(|p| p.is_dir());
         let base = CommandSpec::new(&self.binary).cwd(&self.scratch_dir);
         let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
         match self.kind {
@@ -84,15 +99,25 @@ impl CliCompleter {
                 if let Some(p) = non_empty(&self.permission_mode) {
                     spec = spec.args(["--permission-mode".to_string(), p]);
                 }
+                if let Some(dir) = valid_repo {
+                    spec = spec
+                        .args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()])
+                        .args(["--allowedTools".to_string(), "Read,Glob,Grep".to_string()])
+                        .args([
+                            "--disallowedTools".to_string(),
+                            "Edit,Write,NotebookEdit,Bash".to_string(),
+                        ]);
+                }
                 spec.arg("--no-session-persistence")
                     .args(self.extra_args.clone())
                     .stdin(prompt)
             }
             CliKind::Codex => {
+                let work_dir = valid_repo.unwrap_or(&self.scratch_dir);
                 let mut spec = base
                     .arg("exec")
                     .arg("-C")
-                    .arg(self.scratch_dir.to_string_lossy())
+                    .arg(work_dir.to_string_lossy())
                     .args(["-s", "read-only", "--skip-git-repo-check"]);
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["-m".to_string(), m]);
@@ -104,6 +129,9 @@ impl CliCompleter {
             }
             CliKind::Agy => {
                 let mut spec = base.args(["--disable-slash-commands", "--mode", "plan"]);
+                if let Some(dir) = valid_repo {
+                    spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                }
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["--model".to_string(), m]);
                 }
@@ -115,20 +143,8 @@ impl CliCompleter {
             CliKind::Custom => base.args(self.extra_args.clone()).stdin(prompt),
         }
     }
-}
 
-impl TextCompleter for CliCompleter {
-    fn label(&self) -> String {
-        let kind = match self.kind {
-            CliKind::Claude => "claude",
-            CliKind::Codex => "codex",
-            CliKind::Agy => "agy",
-            CliKind::Custom => "custom",
-        };
-        format!("cli:{kind}")
-    }
-
-    fn complete(&self, system: &str, user: &str) -> BrainResult<String> {
+    fn complete_inner(&self, system: &str, user: &str, repo_root: Option<&Path>) -> BrainResult<String> {
         let source = format!("overseer/{}", self.label());
         let log = &self.logger;
         std::fs::create_dir_all(&self.scratch_dir).map_err(|e| {
@@ -137,15 +153,17 @@ impl TextCompleter for CliCompleter {
             BrainError::Transport(msg)
         })?;
         let prompt = format!("{system}\n\n---\n\n{user}");
-        let spec = self.command(&prompt);
+        let valid_repo = repo_root.filter(|p| p.is_dir());
+        let spec = self.command_with_repo(&prompt, valid_repo);
         let model = if self.model.trim().is_empty() { "既定" } else { self.model.as_str() };
         log.info(
             &source,
             format!(
-                "CLI 起動: {}（モデル: {model} / タイムアウト: {}s / プロンプト {} 文字）",
-                self.command_summary(),
+                "CLI 起動: {}（モデル: {model} / タイムアウト: {}s / プロンプト {} 文字{}）",
+                self.command_summary_with_repo(valid_repo),
                 self.timeout.as_secs(),
-                prompt.chars().count()
+                prompt.chars().count(),
+                if valid_repo.is_some() { " / リポジトリ読取可" } else { "" }
             ),
         );
         let mut on_progress = |p: ProcessProgress| match p {
@@ -185,7 +203,12 @@ impl TextCompleter for CliCompleter {
             log.log(
                 LogLevel::Error,
                 &source,
-                format!("CLI 異常終了: exit {:?}（{}）{}", out.exit_code, secs(took), if tail.is_empty() { String::new() } else { format!(" — {tail}") }),
+                format!(
+                    "CLI 異常終了: exit {:?}（{}）{}",
+                    out.exit_code,
+                    secs(took),
+                    if tail.is_empty() { String::new() } else { format!(" — {tail}") }
+                ),
                 Some(took),
             );
             return Err(BrainError::Transport(format!(
@@ -200,6 +223,30 @@ impl TextCompleter for CliCompleter {
             Some(took),
         );
         Ok(out.stdout)
+    }
+}
+
+impl TextCompleter for CliCompleter {
+    fn label(&self) -> String {
+        let kind = match self.kind {
+            CliKind::Claude => "claude",
+            CliKind::Codex => "codex",
+            CliKind::Agy => "agy",
+            CliKind::Custom => "custom",
+        };
+        format!("cli:{kind}")
+    }
+
+    fn supports_repo_read(&self) -> bool {
+        !matches!(self.kind, CliKind::Custom)
+    }
+
+    fn complete(&self, system: &str, user: &str) -> BrainResult<String> {
+        self.complete_inner(system, user, None)
+    }
+
+    fn complete_with_repo(&self, system: &str, user: &str, repo_root: Option<&Path>) -> BrainResult<String> {
+        self.complete_inner(system, user, repo_root)
     }
 }
 
@@ -319,5 +366,47 @@ mod tests {
         let last = buffer.list().pop().unwrap();
         assert_eq!(last.level, LogLevel::Error);
         assert!(last.message.starts_with("CLI タイムアウト"));
+    }
+
+    #[test]
+    fn command_with_repo_grants_read_only_access_for_existing_dir_only() {
+        let repo = tempfile::tempdir().unwrap();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let missing = repo.path().join("does-not-exist");
+
+        // Claude: clean scratch cwd + --add-dir + read-only tool whitelist/blacklist.
+        let claude = CliCompleter::from_settings(&BrainSettings::default());
+        let with_dir = claude.command_with_repo("hi", Some(repo.path()));
+        assert_eq!(with_dir.cwd.as_deref(), Some(claude.scratch_dir.as_path()));
+        assert!(with_dir.args.windows(2).any(|w| w == ["--add-dir", repo_str.as_str()]));
+        assert!(with_dir.args.windows(2).any(|w| w == ["--allowedTools", "Read,Glob,Grep"]));
+        assert!(with_dir
+            .args
+            .windows(2)
+            .any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit,Bash"]));
+        // Missing dir falls back to no --add-dir.
+        let without_dir = claude.command_with_repo("hi", Some(&missing));
+        assert!(!without_dir.args.iter().any(|a| a == "--add-dir"));
+
+        // Codex: -C <repo> with -s read-only.
+        let codex = CliCompleter::from_settings(&BrainSettings {
+            cli_kind: CliKind::Codex,
+            cli_binary: "codex".into(),
+            ..Default::default()
+        });
+        let codex_spec = codex.command_with_repo("hi", Some(repo.path()));
+        assert!(codex_spec.args.windows(2).any(|w| w == ["-C", repo_str.as_str()]));
+        assert!(codex_spec.args.windows(2).any(|w| w == ["-s", "read-only"]));
+
+        // Agy: clean scratch cwd + --mode plan + --add-dir <repo>.
+        let agy = CliCompleter::from_settings(&BrainSettings {
+            cli_kind: CliKind::Agy,
+            cli_binary: "agy".into(),
+            ..Default::default()
+        });
+        let agy_spec = agy.command_with_repo("hi", Some(repo.path()));
+        assert_eq!(agy_spec.cwd.as_deref(), Some(agy.scratch_dir.as_path()));
+        assert!(agy_spec.args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(agy_spec.args.windows(2).any(|w| w == ["--add-dir", repo_str.as_str()]));
     }
 }

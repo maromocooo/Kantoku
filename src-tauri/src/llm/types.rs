@@ -376,6 +376,8 @@ pub struct ReportDraft {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub project_name: String,
+    #[serde(default)]
+    pub project_root: Option<String>,
     pub message: String,
     pub conversation: Vec<(String, String)>,
     pub memories: Vec<MemorySnippet>,

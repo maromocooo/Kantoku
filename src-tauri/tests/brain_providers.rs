@@ -102,6 +102,51 @@ fn cli_brain_runs_clean_session_process_and_parses_plan() {
 }
 
 #[test]
+fn cli_brain_attaches_read_only_repo_flags_when_project_root_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let script = dir.path().join("fake-claude");
+    write_script(
+        &script,
+        &format!(
+            "printf '%s\\n' \"$*\" > '{d}/args'\npwd > '{d}/cwd'\ncat > '{d}/stdin'\necho '手順です: uv run app --help'",
+            d = dir.path().display()
+        ),
+    );
+    let mut c = CliCompleter::from_settings(&BrainSettings {
+        cli_binary: script.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    c.scratch_dir = dir.path().join("clean-session");
+    let brain = CliOverseerBrain::new(c);
+
+    let reply = brain
+        .chat(&kantoku_lib::llm::ChatRequest {
+            project_name: "my-repo".into(),
+            project_root: Some(repo.to_string_lossy().into_owned()),
+            message: "試す手順をコマンド付きで教えて".into(),
+            conversation: vec![],
+            memories: vec![],
+            active_plan: None,
+            daihon: None,
+            active_agents: vec![],
+        })
+        .unwrap();
+    assert!(reply.contains("uv run app --help"));
+
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(args.contains(&format!("--add-dir {}", repo.display())), "{args}");
+    assert!(args.contains("--allowedTools Read,Glob,Grep"), "{args}");
+    assert!(args.contains("--disallowedTools Edit,Write,NotebookEdit,Bash"), "{args}");
+    let cwd = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
+    assert!(cwd.trim().ends_with("clean-session"), "cwd stays clean: {cwd}");
+    let stdin = std::fs::read_to_string(dir.path().join("stdin")).unwrap();
+    assert!(stdin.contains("読み取り専用（Read / Glob / Grep）で直接参照して構いません"));
+    assert!(stdin.contains(&repo.to_string_lossy().into_owned()));
+}
+
+#[test]
 fn anthropic_api_brain_sends_messages_request_and_reads_text() {
     let reply = serde_json::json!({
         "id": "msg_1", "type": "message", "role": "assistant", "stop_reason": "end_turn",

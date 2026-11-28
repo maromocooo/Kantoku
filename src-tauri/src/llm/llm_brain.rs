@@ -2,6 +2,7 @@
 //! LLM-backed brain. Transports implement [`TextCompleter`].
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -14,6 +15,15 @@ use crate::workers::{TaskKind, WorkerKind};
 pub trait TextCompleter: Send + Sync {
     fn label(&self) -> String;
     fn complete(&self, system: &str, user: &str) -> BrainResult<String>;
+    /// Whether this transport can read files directly from a local repository
+    /// in read-only mode when `complete_with_repo` receives an existing dir.
+    fn supports_repo_read(&self) -> bool {
+        false
+    }
+    /// Completion that may grant read-only access to `repo_root`.
+    fn complete_with_repo(&self, system: &str, user: &str, _repo_root: Option<&Path>) -> BrainResult<String> {
+        self.complete(system, user)
+    }
 }
 
 pub struct LlmBrain<C: TextCompleter> {
@@ -29,9 +39,28 @@ impl<C: TextCompleter> LlmBrain<C> {
         &self.completer
     }
 
+    fn preamble(&self, repo_root: Option<&Path>) -> &'static str {
+        if self.completer.supports_repo_read() && repo_root.is_some_and(Path::is_dir) {
+            SYSTEM_PREAMBLE_WITH_REPO_READ
+        } else {
+            SYSTEM_PREAMBLE
+        }
+    }
+
     fn structured<T: DeserializeOwned>(&self, task: &str, schema: &str, user: &str) -> BrainResult<T> {
-        let system = format!("{SYSTEM_PREAMBLE}\n\n## タスク\n{task}\n\n## 出力形式（この JSON オブジェクトだけを出力）\n{schema}");
-        let text = self.completer.complete(&system, user)?;
+        self.structured_with_repo(task, schema, user, None)
+    }
+
+    fn structured_with_repo<T: DeserializeOwned>(
+        &self,
+        task: &str,
+        schema: &str,
+        user: &str,
+        repo_root: Option<&Path>,
+    ) -> BrainResult<T> {
+        let preamble = self.preamble(repo_root);
+        let system = format!("{preamble}\n\n## タスク\n{task}\n\n## 出力形式（この JSON オブジェクトだけを出力）\n{schema}");
+        let text = self.completer.complete_with_repo(&system, user, repo_root)?;
         let json = extract_json_object(&text)
             .ok_or_else(|| BrainError::BadResponse(format!("JSON が見つかりません: {}", preview(&text))))?;
         serde_json::from_str(json)
@@ -44,6 +73,13 @@ const SYSTEM_PREAMBLE: &str = "あなたは開発支援デスクトップアプ�
 実装の細部は作業エージェント（claude / codex / agy）に任せます。\
 リポジトリを読んだりコマンドを実行したりせず、与えられた情報だけで判断してください。\
 記憶の出典（どのプロジェクト・どの記録か）を混同しないこと。与えられていない事実を作らないこと。日本語で書くこと。";
+
+const SYSTEM_PREAMBLE_WITH_REPO_READ: &str = "あなたは開発支援デスクトップアプリ Kantoku の「俯瞰エージェント」です。\
+ユーザーとの唯一の対話窓口として全体方針・設計判断・プラン立案・進行管理を担い、\
+ファイルの編集・コード変更・コマンド実行は一切行わず作業エージェント（claude / codex / agy）に任せます。\
+ただし、正確な手順案内・設計確認・プラン作成のために必要なときは、与えられたプロジェクトのルートディレクトリ配下のファイル（README・docs・設定ファイル・CLI エントリポイント等）を読み取り専用（Read / Glob / Grep）で直接参照して構いません。\
+リポジトリ全体を網羅的に読むのではなく、必要最小限のファイルだけ素早く確認して要点を答えてください。\
+記憶の出典（どのプロジェクト・どの記録か）を混同しないこと。読んでいない内容や与えられていない事実を推測で作らないこと。日本語で書くこと。";
 
 fn preview(s: &str) -> String {
     let p: String = s.chars().take(300).collect();
@@ -289,13 +325,16 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             memories_section(&req.memories),
             daihon_section(&req.daihon),
         );
-        let w: ClarifyWire = self.structured(
+        let repo_root = req.project_root.as_deref().map(Path::new);
+        let w: ClarifyWire = self.structured_with_repo(
             "ユーザーの要望に対して実装プランを作る前に、勝手に決めると大きな手戻りや認識ズレにつながる未決事項・重要な設計分岐（例: 対象OS/環境、UI形式、保存先、外部サービス・モデル、スコープ外にすること、優先度など）があるか確認してください。\
              確認が必要な場合は needs_clarification: true とし、必要なだけ質問を questions に並べてください（質問数の上限は設けません。ただし細かい実装の些事は聞かず、本当に判断が分かれる重要な点だけを聞くこと）。\
              各質問には 2〜4 個の具体的な選択肢（最もおすすめの 1 つに recommended: true と短い理由 detail）を付けてください。\
+             対象リポジトリが参照できる場合は、すでにコードや設定・README で決まっている事項を重複して聞かないよう必要最小限だけ確認してください。\
              要望や過去の記憶・Daihon シナリオから仕様がすでに十分明確な場合や、単純な続きの作業指示の場合は needs_clarification: false, questions: [] にしてください。",
             CLARIFY_SCHEMA,
             &user,
+            repo_root,
         )?;
         let questions: Vec<ClarificationQuestion> = w
             .questions
@@ -357,7 +396,8 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
                 PLAN_SCHEMA,
             )
         };
-        let w: PlanWire = self.structured(task, schema, &user)?;
+        let repo_root = req.project_root.as_deref().map(Path::new);
+        let w: PlanWire = self.structured_with_repo(task, schema, &user, repo_root)?;
         let mut command_purposes: BTreeMap<String, String> = w
             .command_purposes
             .into_iter()
@@ -538,11 +578,20 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
     }
 
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
+        let repo_root = req.project_root.as_deref().map(Path::new);
+        let preamble = self.preamble(repo_root);
+        let can_read_repo = self.completer.supports_repo_read() && repo_root.is_some_and(Path::is_dir);
+        let repo_hint = if can_read_repo {
+            "使い方・動作確認手順・コマンド・現在の実装内容について質問された場合は、推測せず対象リポジトリの README・docs・設定ファイル・CLI エントリポイントなどを読み取り専用で素早く確認し、そのままコピペして実行できる具体的な手順や正確な答えをその場で返してください（手順を案内するためだけに不要な「手順書作成プラン」を提案しないこと）。"
+        } else {
+            ""
+        };
         let system = format!(
-            "{SYSTEM_PREAMBLE}\n\n## タスク\nユーザーと自然に会話してください。\
-             開発の要望であれば、すぐ実装せずプランを提案できることを伝えます。\
+            "{preamble}\n\n## タスク\nユーザーと自然に会話してください。\
+             {repo_hint}\
+             開発や実装の要望であれば、すぐ実装せずプランを提案できることを伝えます。\
              「## 現在稼働中のエージェント」に記載された実プロセスだけを事実として扱い、稼働中が 0 台なら「今動いているエージェントはいない」と正直に答えること。\
-             起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキストで答えます。"
+             起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキスト（必要なら Markdown の箇条書きやコードブロック）で答えます。"
         );
         let running_section = if req.active_agents.is_empty() {
             "現在稼働中の作業エージェント・サブエージェントは 0 台です。".to_string()
@@ -550,8 +599,9 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             req.active_agents.join("\n")
         };
         let user = format!(
-            "## プロジェクト\n{}\n## 現在のプラン\n{}\n## 現在稼働中のエージェント（実プロセス基準）\n{}\n## Daihon\n{}\n## 関連する記憶\n{}\n## 直近の会話\n{}\n## ユーザーのメッセージ\n{}",
+            "## プロジェクト\n{} (root: {})\n## 現在のプラン\n{}\n## 現在稼働中のエージェント（実プロセス基準）\n{}\n## Daihon\n{}\n## 関連する記憶\n{}\n## 直近の会話\n{}\n## ユーザーのメッセージ\n{}",
             req.project_name,
+            req.project_root.as_deref().unwrap_or("未設定"),
             req.active_plan.as_deref().unwrap_or("なし"),
             running_section,
             daihon_section(&req.daihon),
@@ -559,7 +609,7 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             conversation_section(&req.conversation),
             req.message
         );
-        let text = self.completer.complete(&system, &user)?;
+        let text = self.completer.complete_with_repo(&system, &user, repo_root)?;
         let text = text.trim();
         if text.is_empty() {
             return Err(BrainError::BadResponse("empty chat reply".into()));
