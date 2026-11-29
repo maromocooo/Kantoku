@@ -6,83 +6,106 @@
   </picture>
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.ja.md">日本語</a>
+</p>
+
 # Kantoku
 
-Kantoku is a macOS desktop app (Tauri v2 + React) where a single **overseer agent** is your only conversation partner. You say "I want something like this"; the overseer plans first, and after your approval it routes each step to a worker agent (`claude` / `codex` / `agy`), continues automatically without copy-paste relay, keeps the work on track with [Daihon](#daihon-integration), verifies the deliverable with real commands, and reports back with usage instructions.
+**Kantoku** (*"director"*) is a macOS desktop app (Tauri v2 + React) where a single **overseer agent** acts as your sole conversation partner for autonomous multi-agent software development.
 
-It also remembers conversations, design decisions and glossary terms across projects in a local SQLite database, so you can ask "what did X mean in project Y?" and get an answer with its source.
+Describe what you want in natural language. When key design forks are undecided, the overseer interviews you up front with selectable options; otherwise it drafts a structured plan with explicit assumptions. Once approved, Kantoku decomposes the scenario into isolated **parallel parts** (git worktrees), dispatches worker agents (`claude` / `codex` / `agy`), runs per-part unit verification, optionally pauses individual parts for your review, merges completed parts, verifies the whole deliverable against real commands and [Daihon](https://github.com/maromocooo/Daihon) scenarios, and delivers a final report with verified usage instructions.
+
+It also persists conversations, design decisions, and glossary terms across projects in a local SQLite database, letting you ask cross-project questions with full source provenance.
+
+## Key Features
+
+- **Single Overseer, Multi-Agent Workers**: Talk to one overseer (`claude` / `codex` / `agy` CLI, Anthropic API, or OpenAI API). The overseer inspects your repository read-only when needed (without editing files) and delegates implementation, testing, and documentation to worker CLIs.
+- **Pre-Plan Clarification Interview & Plan Assumptions**: Before drafting a plan, the overseer asks high-impact design questions (with selectable recommendations, custom input, or one-click skip) and persists your answers as architectural decisions. Minor assumptions are surfaced on the plan card before approval.
+- **Scenario → Parallel Parts Pipeline (`git worktree`)**: Automatically splits scenarios into any number of dependency-ordered parts, develops independent parts concurrently up to a configurable max worker count (`1–16`) inside isolated `git worktree` branches, runs per-part unit tests, supports optional per-part human approval/revision checkpoints, and runs integrated scenario verification after merging.
+- **Non-Blocking Blocker Questions**: If a worker gets genuinely blocked on a human decision, only that part pauses in `Needs Input` while independent peer parts keep progressing in parallel.
+- **Unified Two-Way Smartphone Notifications (`ntfy`)**: Configure `ntfy` once in Settings to receive pre-plan questions, part review alerts, and Daihon scenario pass notifications on your phone—and answer or approve directly by tapping action buttons or replying from the `ntfy` app.
+- **Daihon Alignment & Auto-Fix Loop**: Auto-initializes Daihon scenarios/togaki on plan approval, watches for `[DRIFT]` warnings, automatically triggers targeted fix rounds when checks fail, and keeps the Daihon view synced in the background.
+- **Background Daemon & Live Agent Telemetry**: Optionally run plans inside a `launchd` background daemon (`kantoku --daemon`) so work continues even if you close the window. Track every live agent/subagent instance and filter runtime logs per instance.
+- **Cross-Project Memory & Interactive Context Graph**: Local SQLite store with provenance-backed Q&A and an interactive SVG graph linking Projects, Decisions, Glossary Terms, and Daihon Scenarios.
 
 ## Requirements
 
-- macOS 11+, Node.js 20+, Rust (stable), Xcode command line tools
-- Optional CLIs on `PATH`: `claude` (default overseer brain and worker), `codex`, `agy`, `daihon`
-- Or an Anthropic / OpenAI API key (set in **Settings** or via `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
+- macOS 11+, Node.js 20+, Rust (stable), Xcode Command Line Tools
+- Local CLIs on your shell `PATH` (automatically discovered even when launched from Finder/Dock): `claude` (default overseer brain & worker), `codex`, `agy`, `daihon`
+- Or an Anthropic / OpenAI API key (configured in **Settings** or via `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
 
-## Getting started
+## Getting Started
 
 ```bash
 npm install
 npm run tauri dev                          # desktop app with hot reload
-npm run tauri build -- --bundles app       # release build
+npm run tauri build -- --bundles app       # release build (.app)
 open src-tauri/target/release/bundle/macos/Kantoku.app
 ```
 
-Browser-only preview (no Tauri): `npm run dev`, then open <http://localhost:1420>. The UI detects that the Tauri IPC bridge is missing and runs on built-in demo data (a banner says so). Append `#graph`, `#memory`, `#daihon` or `#settings` to the URL to open a view directly.
+**Browser-only preview (without Tauri)**: run `npm run dev` and open <http://localhost:1420>. When the Tauri IPC bridge is absent, Kantoku runs on built-in demo data. Append `#parts`, `#graph`, `#memory`, `#daihon`, or `#settings` to open a screen directly.
 
-Data is stored in `~/Library/Application Support/com.kantoku.desktop/kantoku.db` (override with `KANTOKU_DB_PATH`).
+Local data is stored in `~/Library/Application Support/com.kantoku.desktop/kantoku.db` (override with `KANTOKU_DB_PATH`).
 
-### Launch check without a window
+### Headless Smoke Check
 
 ```bash
 src-tauri/target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku \
-  --headless-chat --project demo --db /tmp/kantoku-check.db "挨拶 CLI が欲しい"
+  --headless-chat --project demo --db /tmp/kantoku-check.db "Build a greeting CLI"
 ```
 
-This sends one message through the same app state the IPC layer uses and prints the overseer's reply and plan as JSON (`--provider deterministic` by default, so no login is needed).
+Runs one turn through the same IPC `AppState` and outputs the overseer's reply and plan as JSON (`--provider deterministic` by default, so no login is required).
 
 ## Screens
 
-| View | What it does |
+| View | Purpose |
 | --- | --- |
-| **Chat** (俯瞰チャット) | A quiet conversation with the overseer, with Markdown replies. Plans show up as an approval card listing the steps, the worker assigned to each step with the reason, and the verification commands. **承認して自律開発を開始** runs `approve_plan` → `run_plan_autonomous`. While the plan runs, a small status strip shows which worker is on which step, plus short Daihon / course-correction badges; progress messages fold into one collapsible log row. Cross-project answers have collapsible source cards. When the work is done, a final report card shows the overview, the verified commands (one-click copy) and how to use the result. `Enter` sends, `Shift+Enter` adds a newline, and nothing is sent while the Japanese IME is composing. |
-| **Context Graph** (コンテキストグラフ) | An interactive SVG graph built in-house, with a hierarchical + force layout. It shows four node kinds, each with its own colour, shape and icon: Project, Decision, Term and DaihonScenario (with PASS / FAIL / 親待 / DRIFT badges). Edges are labelled `belongs_to` / `parent_of` / `references` / `informed_by` / `derived_from`. Zoom with the wheel, the `+` / `-` / Reset buttons or the keyboard; drag to pan, drag a node to move it; the arrow keys pan. Filter by kind chip and by project, or search by keyword to narrow to the matches and their neighbours and move the focus there. Selecting a node highlights its neighbours and dims the rest. A side panel shows the details (decision rationale and trade-offs, a term's meaning and source, scenario progress / stop point / drift), and you can click a related node to jump to it. |
-| **Memory** (記憶＆用語) | Live cross-project search with provenance, the decision (ADR) list, the glossary, and forms to add decisions and terms by hand. |
-| **Daihon & Workers** (Daihon＆作業状況) | The scenario → togaki tree with per-check `[x]` / `[!]` / `[ ]` marks, drift banners, the top stop point, a **今すぐ daihon watch** button, recent `worker_runs` (agent, exit code, changed files, duration) and the plan history. |
-| **Settings** (設定) | The overseer brain: local CLI (default `claude --model opus --effort high`), Anthropic API, OpenAI API, or offline deterministic mode. Also the worker CLIs and the Daihon binary and options. API keys are shown masked. |
+| **Chat** | Primary conversation with the overseer. Displays pre-plan clarification cards, interactive plan approval cards (with strategy toggle, max concurrency, per-part checkpoint switch, and assumptions), live execution status bar, per-instance runtime log drawer, cross-project citation cards, and final verified completion reports. |
+| **Parts Board** | Visual dashboard for parallel part development: 3-stage pipeline progress, concurrency meter, wave-grouped and Kanban status views, per-part unit test results, diff inspector modal, inline approval/revision feedback, and inline blocker question replies. |
+| **Context Graph** | Interactive SVG graph (hierarchical + force layout) visualizing Projects, Decisions, Terms, and Daihon Scenarios (`PASS` / `FAIL` / `BLOCKED` / `DRIFT`), with pan/zoom, filters, keyword search, and a detail inspector. |
+| **Memory** | Cross-project search with provenance, architectural decision (ADR) list, project glossary, and manual entry forms. |
+| **Daihon & Workers** | Scenario → Togaki tree with per-check `[x]` / `[!]` / `[ ]` status, drift banners, top stopped check, manual `daihon watch` trigger, recent `worker_runs`, and plan history. |
+| **Settings** | Configure the overseer brain (local CLI / Anthropic API / OpenAI API / deterministic), worker CLIs & models, in-app vs. `launchd` daemon execution, parallel-parts defaults, Daihon integration, and unified `ntfy` smartphone notifications with test push. |
 
-Light and dark mode follow the macOS appearance.
+Light and dark themes automatically follow macOS appearance.
 
-## How to use it
+## Typical Workflow
 
 1. Add a project in the sidebar (**+**) with its name and local repository path.
-2. In Chat, describe what you want, e.g. 「名前を渡すと挨拶を表示する CLI が欲しい」. The overseer replies with a plan only; nothing runs until you approve it.
-3. Refine the plan by chatting, then press **承認して自律開発を開始**.
-4. Watch the status strip. If a worker drifts (changes off-scope files, makes no progress, Daihon reports `[DRIFT]`), the overseer issues a course correction and retries.
-5. Read the final report and copy the verified commands to try the result.
-6. Ask cross-project questions any time, e.g. 「daihon プロジェクトのト書きってどういう意味だっけ？」. The answer cites its source project, record and background, and says so honestly when nothing is recorded.
+2. Describe what you want in **Chat** (e.g., *"Build a CLI that greets a user by name"*).
+3. If the overseer surfaces a **Clarification Card**, select options (or click **Apply all recommended** / **Skip**). Your answers are saved automatically as Decisions.
+4. Review the **Plan Card** (steps/parts, worker routing, assumptions, parallel concurrency, optional per-part review checkpoint) and click **Approve & Start Autonomous Run**.
+5. Monitor live progress on the **Parts Board** or status bar (or reply/approve from your phone via `ntfy`).
+6. Review the final completion report and run the verified commands.
+7. Ask cross-project questions any time (e.g., *"What did 'Togaki' mean in the daihon project?"*) to get answers backed by recorded citations.
 
-## Daihon integration
+## Daihon & `ntfy` Integration
 
-Daihon is a scenario-driven development harness. Scenarios live in `scenarios/*.md`, and their state lives in `.daihon/`.
+[Daihon](https://github.com/maromocooo/Daihon) is a scenario-driven development harness whose scenarios live in `scenarios/*.md` and state in `.daihon/`.
 
-- The overseer reads `daihon status` (or falls back to the files) when planning, to focus on the top-priority stopped step.
-- After each step it checks Daihon for drift warnings and feeds them into its course-correction decisions.
-- **Settings → Daihon** sets the binary path, whether `daihon watch` runs automatically after a plan finishes, and the maximum number of course corrections.
-- The Daihon & Workers screen shows the same data and lets you run `daihon watch` manually.
+- On plan approval, Kantoku can auto-initialize Daihon and register the plan as a scenario or Togaki (without overwriting existing configs).
+- During execution and completion, Kantoku checks Daihon status/drift warnings and automatically runs watch → fix → re-watch loops until checks pass.
+- In **Settings → Notifications (`ntfy`)**, configure one topic (shared with `DAIHON_NTFY_TOPIC`) to receive both Kantoku questions/part reviews and Daihon scenario pass notifications on your phone, with two-way reply support.
 
 ## Development
 
 ```bash
-npm test                                    # Vitest + React Testing Library (UI / integration)
-npm run build                               # tsc --noEmit + production bundle
+npm test                                    # Vitest + React Testing Library
+npm run build                               # tsc --noEmit + Vite production bundle
 cd src-tauri && cargo test                  # Rust unit / integration / E2E tests
 cd src-tauri && cargo clippy --all-targets -- -D warnings
 ```
 
-Layout:
+### Repository Layout
 
-- `src/api.ts`: typed wrappers for all 23 Tauri IPC commands, plus the `kantoku://orchestrator` event stream
-- `src/mockApi.ts`: the in-memory API for browser preview and tests
-- `src/views/`: Chat, Graph, Memory, Daihon, Settings; `src/components/`: cards, sidebar, composer, Markdown
-- `src/graph/`: graph filtering / neighbourhoods and the layout
-- `src-tauri/src/`: `memory` (SQLite), `daihon` (bridge), `graph`, `llm` (overseer brain), `workers`, `orchestrator`, `commands` (IPC)
+- `src/api.ts`: typed wrappers for all 41 Tauri IPC commands and the `kantoku://orchestrator` event stream
+- `src/mockApi.ts`: in-memory stand-in for browser preview and UI tests
+- `src/views/`: Chat, Parts Board, Context Graph, Memory, Daihon & Workers, Settings
+- `src/components/`: PlanCard, ClarificationCard, ReportCard, RunStatusBar, ActiveAgentsPopover, RuntimeLogDrawer, Sidebar, Composer, Markdown
+- `src-tauri/src/`: `memory` (SQLite), `daihon` (bridge & auto-sync), `graph`, `llm` (CLI / API / deterministic brain), `workers` (runners, router, `git worktree`), `orchestrator` (sequential & parallel pipelines, clarify, verify, drift), `notify` (two-way `ntfy`), `daemon` (`launchd`), `process` (enriched PATH & process groups), `commands` (IPC)
+
+## Documentation
+
+- **Japanese README**: [README.ja.md](README.ja.md)
+- **Daihon × Kantoku Workflow Playbook**: [docs/daihon-kantoku-workflow.md](docs/daihon-kantoku-workflow.md)
