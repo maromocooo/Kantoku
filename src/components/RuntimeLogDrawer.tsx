@@ -370,10 +370,12 @@ export default function RuntimeLogDrawer({
 export function ThinkingStatus({
   startedAt,
   latest,
+  label = "俯瞰エージェントが考えています…",
   onOpenLogs,
 }: {
   startedAt: number;
   latest: RuntimeLogEntry | null;
+  label?: string;
   onOpenLogs: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
@@ -387,7 +389,7 @@ export function ThinkingStatus({
     <div className="thinking-card" role="status" aria-live="polite" data-testid="thinking-status">
       <div className="thinking-main">
         <Loader2 size={15} className="spin thinking-spinner" aria-hidden="true" />
-        <span className="thinking-text">俯瞰エージェントが考えています…</span>
+        <span className="thinking-text">{label}</span>
         <span className="thinking-elapsed" data-testid="thinking-elapsed">
           {elapsed} 経過
         </span>

@@ -50,6 +50,9 @@ interface Props {
   onOpenPartsBoard?: () => void;
   /** Whether ntfy smartphone notifications are enabled. */
   notifyEnabled?: boolean;
+  /** Controlled composer draft preserved across tab/project switches. */
+  draft?: string;
+  onDraftChange?: (value: string) => void;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -92,6 +95,8 @@ export default function ChatView({
   logFocus = null,
   onOpenPartsBoard,
   notifyEnabled = false,
+  draft,
+  onDraftChange,
 }: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
@@ -104,7 +109,19 @@ export default function ChatView({
   const [verification, setVerification] = useState<VerificationProgress | null>(null);
   const [correction, setCorrection] = useState<string | null>(null);
   const [daihonHeadline, setDaihonHeadline] = useState<string | null>(null);
-  const [input, setInput] = useState("");
+  const [localInput, setLocalInput] = useState("");
+  const isControlledDraft = draft !== undefined && onDraftChange !== undefined;
+  const input = isControlledDraft ? draft : localInput;
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const setInput = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const value = typeof next === "function" ? next(inputRef.current) : next;
+      if (isControlledDraft) onDraftChange!(value);
+      else setLocalInput(value);
+    },
+    [isControlledDraft, onDraftChange],
+  );
   const [busy, setBusy] = useState(false);
   const [approving, setApproving] = useState(false);
   const [updatingOptions, setUpdatingOptions] = useState(false);
@@ -124,8 +141,8 @@ export default function ChatView({
     setLogAgentId(logFocus.agentId);
     setLogsOpen(true);
   }, [logFocus]);
-  // The in-flight send: when it started and the last log id before it.
-  const [pending, setPending] = useState<{ startedAt: number; logMark: number } | null>(null);
+  // The in-flight send or clarification submission: when it started and the last log id before it.
+  const [pending, setPending] = useState<{ startedAt: number; logMark: number; label?: string } | null>(null);
   const [failedDraft, setFailedDraft] = useState<string | null>(null);
   const logsRef = useRef<RuntimeLogEntry[]>([]);
   // The session in use: the prop, or the one the backend opened on first send.
@@ -359,10 +376,35 @@ export default function ChatView({
     };
   }, [api, project.id, adoptPlan]);
 
+  const remoteOverseer = activeAgents.find(
+    (a) => a.role === "overseer" && (!a.project_id || a.project_id === project.id),
+  );
+  const wasRemoteOverseerRef = useRef(false);
+  useEffect(() => {
+    const active = Boolean(remoteOverseer);
+    if (wasRemoteOverseerRef.current && !active) {
+      const sid = sessionRef.current;
+      void Promise.all([
+        sid ? api.getMessages(sid) : Promise.resolve(null as Message[] | null),
+        api.getActivePlan(project.id),
+        api.listPendingQuestions(project.id).catch(() => [] as PendingQuestion[]),
+      ])
+        .then(([msgs, activePlan, openQ]) => {
+          if (msgs) setMessages(msgs);
+          adoptPlan(relevant(activePlan, sid));
+          setPendingQuestions(openQ);
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    }
+    wasRemoteOverseerRef.current = active;
+  }, [remoteOverseer, api, project.id, adoptPlan]);
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, plan, report]);
+  }, [messages, plan, report, busy, pending, remoteOverseer?.id]);
 
   async function send(text?: string) {
     const content = (text ?? input).trim();
@@ -451,8 +493,19 @@ export default function ChatView({
     answers: ClarificationAnswerInput[],
     skip: boolean,
   ) {
+    const mark = logsRef.current.length ? logsRef.current[logsRef.current.length - 1].id : 0;
+    const targetQ = pendingQuestions.find((q) => q.id === questionId);
+    const statusLabel =
+      targetQ?.kind === "execution_blocker"
+        ? "回答を反映してパーツ作業を再開しています…"
+        : skip
+          ? "お任せでプランを作成しています…"
+          : "回答をもとにプランを作成しています…";
     setAnsweringQuestionId(questionId);
+    setBusy(true);
+    setPending({ startedAt: Date.now(), logMark: mark, label: statusLabel });
     setError(null);
+    setNotice(null);
     try {
       const nextPlan = await api.answerClarification(questionId, answers, skip);
       setPendingQuestions((prev) => prev.filter((q) => q.id !== questionId));
@@ -465,6 +518,8 @@ export default function ChatView({
       setError(errorText(e));
     } finally {
       setAnsweringQuestionId(null);
+      setBusy(false);
+      setPending(null);
     }
   }
 
@@ -568,7 +623,7 @@ export default function ChatView({
   return (
     <section className="chat" aria-label="俯瞰エージェントとのチャット">
       <div className="chat-scroll" ref={scrollRef}>
-        {messages.length === 0 && !plan ? (
+        {messages.length === 0 && !plan && pendingQuestions.length === 0 && !remoteOverseer ? (
           <div className="chat-empty">
             <img src={kantokuSquircle} alt="" className="hero-emblem" aria-hidden="true" />
             <h3>何を作りましょう？</h3>
@@ -649,11 +704,19 @@ export default function ChatView({
                   </div>
                 </li>
               ))}
-            {busy && pending && (
+            {((busy && pending) || remoteOverseer) && (
               <li className="msg from-overseer pending" aria-label="応答を待っています">
                 <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
                 <div className="msg-content">
-                  <ThinkingStatus startedAt={pending.startedAt} latest={latestLog} onOpenLogs={() => setLogsOpen(true)} />
+                  <ThinkingStatus
+                    startedAt={
+                      pending?.startedAt ??
+                      (remoteOverseer ? Date.parse(remoteOverseer.started_at) || Date.now() : Date.now())
+                    }
+                    label={pending?.label ?? (remoteOverseer ? `${remoteOverseer.task}…` : undefined)}
+                    latest={latestLog ?? (remoteOverseer ? logs[logs.length - 1] ?? null : null)}
+                    onOpenLogs={() => setLogsOpen(true)}
+                  />
                 </div>
               </li>
             )}

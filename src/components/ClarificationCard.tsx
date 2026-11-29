@@ -10,6 +10,12 @@ interface Props {
   onSubmit: (answers: ClarificationAnswerInput[], skip: boolean) => void;
 }
 
+/** Preserve half-filled clarification answers across tab switches (cleared on submit). */
+const clarifyDrafts = new Map<
+  string,
+  { selected: Record<string, string>; custom: Record<string, string> }
+>();
+
 /**
  * Interactive card for pre-plan design clarifications (unbounded question count)
  * and non-blocking execution blocker questions. Users can pick options, write
@@ -24,8 +30,14 @@ export default function ClarificationCard({
   const [selected, setSelected] = useState<Record<string, string>>({});
   const [custom, setCustom] = useState<Record<string, string>>({});
 
-  // Pre-select recommended option for convenience when a new question opens.
+  // Restore saved draft when returning from another tab, or pre-select recommended options.
   useEffect(() => {
+    const saved = clarifyDrafts.get(question.id);
+    if (saved) {
+      setSelected(saved.selected);
+      setCustom(saved.custom);
+      return;
+    }
     const initial: Record<string, string> = {};
     for (const q of question.questions) {
       const rec = q.options.find((o) => o.recommended) ?? q.options[0];
@@ -34,6 +46,17 @@ export default function ClarificationCard({
     setSelected(initial);
     setCustom({});
   }, [question.id, question.questions]);
+
+  function updateDraft(nextSelected: Record<string, string>, nextCustom: Record<string, string>) {
+    setSelected(nextSelected);
+    setCustom(nextCustom);
+    clarifyDrafts.set(question.id, { selected: nextSelected, custom: nextCustom });
+  }
+
+  function handleSubmit(answers: ClarificationAnswerInput[], skip: boolean) {
+    clarifyDrafts.delete(question.id);
+    onSubmit(answers, skip);
+  }
 
   function collectAnswers(): ClarificationAnswerInput[] {
     return question.questions
@@ -54,8 +77,7 @@ export default function ClarificationCard({
       const pick = q.options.find((o) => o.recommended) ?? q.options[0];
       if (pick) rec[q.id] = pick.label;
     }
-    setSelected(rec);
-    setCustom({});
+    updateDraft(rec, {});
   }
 
   const isPrePlan = question.kind === "pre_plan";
@@ -114,8 +136,7 @@ export default function ClarificationCard({
                         aria-pressed={active}
                         disabled={submitting}
                         onClick={() => {
-                          setSelected((prev) => ({ ...prev, [item.id]: opt.label }));
-                          setCustom((prev) => ({ ...prev, [item.id]: "" }));
+                          updateDraft({ ...selected, [item.id]: opt.label }, { ...custom, [item.id]: "" });
                         }}
                       >
                         <div className="clarify-opt-top">
@@ -137,7 +158,7 @@ export default function ClarificationCard({
                 className="clarify-custom-input"
                 value={curFree}
                 disabled={submitting}
-                onChange={(e) => setCustom((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                onChange={(e) => updateDraft(selected, { ...custom, [item.id]: e.target.value })}
                 placeholder={
                   item.options.length > 0
                     ? "その他・細かい条件があれば自由に入力（入力するとこちらを優先）"
@@ -168,7 +189,7 @@ export default function ClarificationCard({
               type="button"
               className="btn ghost sm"
               disabled={submitting}
-              onClick={() => onSubmit([], true)}
+              onClick={() => handleSubmit([], true)}
             >
               <SkipForward size={12} aria-hidden="true" />
               スキップしてお任せでプラン作成
@@ -179,7 +200,7 @@ export default function ClarificationCard({
           type="button"
           className="btn primary"
           disabled={submitting || answers.length === 0}
-          onClick={() => onSubmit(answers, false)}
+          onClick={() => handleSubmit(answers, false)}
         >
           {submitting ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Send size={14} aria-hidden="true" />}
           {isPrePlan ? "この回答でプランを作成" : "この回答で作業を再開"}

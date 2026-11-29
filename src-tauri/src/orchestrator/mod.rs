@@ -482,6 +482,13 @@ impl Orchestrator {
         Ok(m)
     }
 
+    /// Post a user-side message to the chat (e.g. clarification card / ntfy reply).
+    fn post_user(&self, session_id: &str, content: &str) -> Result<Message> {
+        let m = self.db(|s| s.append_message_kind(session_id, "user", "chat", content))?;
+        self.emit(OrchestratorEvent::MessageAdded { message: m.clone() });
+        Ok(m)
+    }
+
     /// Use `session_id`, or the latest open session of the project, or a new one.
     pub fn ensure_session(&self, project_id: &str, session_id: Option<&str>) -> Result<Session> {
         self.db(|s| {
@@ -977,6 +984,7 @@ impl Orchestrator {
         skip: bool,
         answered_via: &str,
     ) -> Result<(Option<Plan>, Message)> {
+        let started = std::time::Instant::now();
         let mut q = self
             .db(|s| clarify::get_question(s, question_id))?
             .ok_or_else(|| OrchestratorError::InvalidState(format!("質問 `{question_id}` が見つかりません")))?;
@@ -986,12 +994,46 @@ impl Orchestrator {
                 q.status
             )));
         }
+        let project_name = self.db(|s| s.get_project(&q.project_id)).ok().map(|p| p.name);
+        let _overseer_guard = (answered_via != "chat").then(|| {
+            let task = match q.kind {
+                PendingQuestionKind::PrePlan => {
+                    if skip {
+                        "お任せでプランを作成中".to_string()
+                    } else {
+                        "確認回答をもとにプランを作成中".to_string()
+                    }
+                }
+                PendingQuestionKind::ExecutionBlocker => "確認回答をパーツへ反映して再開中".to_string(),
+            };
+            self.active_agents.register(ActiveAgentSpec {
+                role: AgentRole::Overseer,
+                agent: overseer_agent_label(&self.brain.name()),
+                log_source: "overseer".into(),
+                project_id: Some(q.project_id.clone()),
+                project_name: project_name.clone(),
+                task,
+            })
+        });
 
         let (summary, decision_pairs) = if skip {
             ("（質問をスキップしてお任せで進行）".to_string(), vec![])
         } else {
             clarify::format_answers_and_decisions(&q, answers)
         };
+        self.logger.info(
+            "orchestrator",
+            format!(
+                "確認質問への回答を受領（{} / 経由: {}）。{}を開始します",
+                q.id,
+                answered_via,
+                if q.kind == PendingQuestionKind::PrePlan {
+                    "回答を設計判断へ保存してプラン作成"
+                } else {
+                    "保留パーツの再開"
+                }
+            ),
+        );
 
         // Persist user choices as first-class Decisions in memory so future
         // sessions and the Context Graph remember every design agreement.
@@ -1013,6 +1055,17 @@ impl Orchestrator {
             });
         }
 
+        // Show the submitted answers immediately in the chat timeline so the
+        // user sees confirmation right away while the overseer drafts the plan.
+        if answered_via != "chat" {
+            let user_body = if answered_via == "ntfy" {
+                format!("📱 スマホ通知（ntfy）からの回答:\n{summary}")
+            } else {
+                format!("確認質問への回答:\n{summary}")
+            };
+            let _ = self.post_user(&q.session_id, &user_body);
+        }
+
         q.status = if skip { "skipped" } else { "answered" }.into();
         q.answers_summary = Some(summary.clone());
         q.answered_via = Some(answered_via.to_string());
@@ -1031,13 +1084,6 @@ impl Orchestrator {
 
         match q.kind {
             PendingQuestionKind::PrePlan => {
-                if answered_via == "ntfy" {
-                    let _ = self.post(
-                        &q.session_id,
-                        "progress",
-                        &format!("{via_note}{summary}"),
-                    );
-                }
                 let combined_request = if skip || summary.trim().is_empty() {
                     q.original_request.clone()
                 } else {
@@ -1046,9 +1092,35 @@ impl Orchestrator {
                         q.original_request
                     )
                 };
-                let p = self.create_plan_from_request(&q.project_id, Some(&q.session_id), &combined_request)?;
-                let body = render_plan_message(&p, &PlanDetails::from_plan(&p));
+                let p = match self.create_plan_from_request(&q.project_id, Some(&q.session_id), &combined_request) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // Roll back question status so the user can retry if plan generation fails.
+                        q.status = "open".into();
+                        q.answers_summary = None;
+                        q.answered_via = None;
+                        let _ = self.db(|s| clarify::upsert_question(s, q.clone()));
+                        self.emit(OrchestratorEvent::QuestionOpened { question: q.clone() });
+                        self.logger.log(
+                            LogLevel::Error,
+                            "orchestrator",
+                            format!("回答後のプラン作成に失敗しました: {e}"),
+                            Some(started.elapsed()),
+                        );
+                        return Err(e);
+                    }
+                };
+                let mut body = render_plan_message(&p, &PlanDetails::from_plan(&p));
+                for n in self.brain.take_notices() {
+                    body.push_str(&format!("\n\n> ℹ️ {n}"));
+                }
                 let msg = self.post(&q.session_id, "plan", &body)?;
+                self.logger.log(
+                    LogLevel::Info,
+                    "orchestrator",
+                    format!("確認回答をもとにプランを作成しました（{}）", secs(started.elapsed())),
+                    Some(started.elapsed()),
+                );
                 Ok((Some(p), msg))
             }
             PendingQuestionKind::ExecutionBlocker => {

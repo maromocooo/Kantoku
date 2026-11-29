@@ -95,4 +95,24 @@ describe("App shell", () => {
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(screen.getByTestId("brain-badge")).toHaveTextContent("API: claude-opus-5-5"));
   });
+
+  it("preserves unsent chat composer text when switching to another tab and returning", async () => {
+    const { api } = fakeApi();
+    const user = userEvent.setup();
+    render(<App api={api} />);
+    const composer = await screen.findByRole("textbox", { name: "俯瞰エージェントへのメッセージ" });
+    await user.type(composer, "途中で書いていた大事な要件メモ");
+    expect(composer).toHaveValue("途中で書いていた大事な要件メモ");
+
+    // Switch to Settings and Parts Board, then return to Chat.
+    await user.click(screen.getByRole("button", { name: "設定" }));
+    expect(screen.getByRole("heading", { level: 2, name: "設定" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "パーツボード" }));
+    expect(screen.getByRole("heading", { level: 2, name: "パーツボード" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "俯瞰チャット" }));
+
+    expect(await screen.findByRole("textbox", { name: "俯瞰エージェントへのメッセージ" })).toHaveValue(
+      "途中で書いていた大事な要件メモ",
+    );
+  });
 });

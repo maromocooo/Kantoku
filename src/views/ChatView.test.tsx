@@ -568,4 +568,74 @@ describe("chat — optimistic send, live thinking status and the runtime log", (
     await user.click(within(resumeBar).getByRole("button", { name: "途中のステップから再開" }));
     expect(spy).toHaveBeenCalledWith("plan-interrupted");
   });
+
+  it("shows live ThinkingStatus while clarification answers are generating a plan and renders the resulting plan", async () => {
+    const { api } = fakeApi();
+    const user = userEvent.setup();
+    const project = api.data.projects[0];
+    api.data.sessions.push({
+      id: "s-clarify",
+      project_id: project.id,
+      title: "プラグイン相談",
+      started_at: "2026-11-30T00:00:00Z",
+      ended_at: null,
+    });
+    api.data.messages.push({
+      id: "m-q",
+      project_id: project.id,
+      session_id: "s-clarify",
+      role: "assistant",
+      kind: "clarification",
+      content: "Q1. どうしますか？",
+      created_at: "2026-11-30T00:00:01Z",
+    });
+    api.data.pendingQuestions = [
+      {
+        id: "q-live-1",
+        kind: "pre_plan",
+        project_id: project.id,
+        session_id: "s-clarify",
+        plan_id: null,
+        part_key: null,
+        original_request: "プラグインを作りたい",
+        intro: "先に確認します",
+        questions: [
+          {
+            id: "q1",
+            question: "構成は？",
+            why: null,
+            options: [{ label: "案A", recommended: true, detail: "おすすめ" }],
+          },
+        ],
+        created_at: "2026-11-30T00:00:01Z",
+        created_unix: 1795965000,
+        status: "open",
+      },
+    ];
+
+    let finishAnswer!: () => void;
+    const orig = api.answerClarification.bind(api);
+    vi.spyOn(api, "answerClarification").mockImplementation(
+      (qid, answers, skip) =>
+        new Promise((resolve) => {
+          finishAnswer = () => {
+            void orig(qid, answers, skip).then(resolve);
+          };
+        }),
+    );
+
+    render(<ChatView api={api} project={project} sessionId="s-clarify" />);
+    await screen.findByTestId("clarification-card");
+
+    await user.click(screen.getByRole("button", { name: "この回答でプランを作成" }));
+    // ThinkingStatus appears immediately while the backend generates the plan!
+    const thinking = await screen.findByTestId("thinking-status");
+    expect(thinking).toHaveTextContent("回答をもとにプランを作成しています…");
+
+    await act(async () => {
+      finishAnswer();
+    });
+    expect(await screen.findByRole("region", { name: "プラン承認カード" })).toBeInTheDocument();
+    expect(screen.queryByTestId("thinking-status")).toBeNull();
+  });
 });

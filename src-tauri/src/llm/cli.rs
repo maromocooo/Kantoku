@@ -102,11 +102,13 @@ impl CliCompleter {
                 if let Some(dir) = valid_repo {
                     spec = spec
                         .args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()])
+                        .args(["--tools".to_string(), "Read,Glob,Grep".to_string()])
                         .args(["--allowedTools".to_string(), "Read,Glob,Grep".to_string()])
-                        .args([
-                            "--disallowedTools".to_string(),
-                            "Edit,Write,NotebookEdit,Bash".to_string(),
-                        ]);
+                        .arg("--strict-mcp-config");
+                } else {
+                    spec = spec
+                        .args(["--tools".to_string(), String::new()])
+                        .arg("--strict-mcp-config");
                 }
                 spec.arg("--no-session-persistence")
                     .args(self.extra_args.clone())
@@ -262,7 +264,19 @@ mod tests {
         assert_eq!(spec.program, "claude");
         assert_eq!(
             spec.args,
-            ["-p", "--model", "claude-opus-5-5", "--effort", "high", "--permission-mode", "plan", "--no-session-persistence"]
+            [
+                "-p",
+                "--model",
+                "claude-opus-5-5",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "plan",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence"
+            ]
         );
         assert_eq!(spec.stdin.as_deref(), Some("hello"));
         assert_eq!(spec.cwd.as_deref(), Some(c.scratch_dir.as_path()));
@@ -301,7 +315,7 @@ mod tests {
         let c = CliCompleter::from_settings(&BrainSettings::default());
         assert_eq!(
             c.command_summary(),
-            "claude -p --model claude-opus-5-5 --effort high --permission-mode plan --no-session-persistence"
+            "claude -p --model claude-opus-5-5 --effort high --permission-mode plan --tools --strict-mcp-config --no-session-persistence"
         );
         let b = BrainSettings {
             cli_kind: CliKind::Agy,
@@ -374,19 +388,18 @@ mod tests {
         let repo_str = repo.path().to_string_lossy().into_owned();
         let missing = repo.path().join("does-not-exist");
 
-        // Claude: clean scratch cwd + --add-dir + read-only tool whitelist/blacklist.
+        // Claude: clean scratch cwd + --add-dir + strict Read,Glob,Grep-only toolset & no MCP hang.
         let claude = CliCompleter::from_settings(&BrainSettings::default());
         let with_dir = claude.command_with_repo("hi", Some(repo.path()));
         assert_eq!(with_dir.cwd.as_deref(), Some(claude.scratch_dir.as_path()));
         assert!(with_dir.args.windows(2).any(|w| w == ["--add-dir", repo_str.as_str()]));
+        assert!(with_dir.args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
         assert!(with_dir.args.windows(2).any(|w| w == ["--allowedTools", "Read,Glob,Grep"]));
-        assert!(with_dir
-            .args
-            .windows(2)
-            .any(|w| w == ["--disallowedTools", "Edit,Write,NotebookEdit,Bash"]));
-        // Missing dir falls back to no --add-dir.
+        assert!(with_dir.args.iter().any(|a| a == "--strict-mcp-config"));
+        // Missing dir falls back to no --add-dir and empty --tools "".
         let without_dir = claude.command_with_repo("hi", Some(&missing));
         assert!(!without_dir.args.iter().any(|a| a == "--add-dir"));
+        assert!(without_dir.args.windows(2).any(|w| w == ["--tools", ""]));
 
         // Codex: -C <repo> with -s read-only.
         let codex = CliCompleter::from_settings(&BrainSettings {

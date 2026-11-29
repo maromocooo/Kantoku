@@ -166,6 +166,14 @@ fn pre_plan_clarification_has_no_question_cap_saves_decisions_and_creates_plan_w
     )
     .unwrap()
     .is_empty());
+    // User's answer summary was posted immediately into the chat timeline.
+    let session_msgs = store.lock().unwrap().list_messages(&pq.session_id).unwrap();
+    assert!(
+        session_msgs
+            .iter()
+            .any(|m| m.role == "user" && m.content.contains("SQLite + CRDT")),
+        "expected user answer bubble in chat messages: {session_msgs:?}"
+    );
     assert!(sink
         .events()
         .iter()

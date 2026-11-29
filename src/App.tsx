@@ -52,6 +52,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
     reviewPending: 0,
   });
   const [logFocus, setLogFocus] = useState<{ agentId: string; role: ActiveAgent["role"]; seq: number } | null>(null);
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -214,9 +215,30 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const onSessionUsed = useCallback(
     (id: string) => {
       setSessionId(id);
-      if (projectId) void loadSessions(projectId, id);
+      if (projectId) {
+        setChatDrafts((prev) => {
+          const newKey = `${projectId}:__new__`;
+          if (!(newKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[newKey];
+          return next;
+        });
+        void loadSessions(projectId, id);
+      }
     },
     [projectId, loadSessions],
+  );
+
+  const chatDraftKey = project ? `${project.id}:${sessionId ?? "__new__"}` : "";
+  const handleChatDraftChange = useCallback(
+    (value: string) => {
+      if (!chatDraftKey) return;
+      setChatDrafts((prev) => {
+        if ((prev[chatDraftKey] ?? "") === value) return prev;
+        return { ...prev, [chatDraftKey]: value };
+      });
+    },
+    [chatDraftKey],
   );
 
   const connection: "online" | "offline" | "mock" = api.mode === "mock" ? "mock" : settings ? "online" : "offline";
@@ -307,6 +329,8 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 logFocus={logFocus}
                 onOpenPartsBoard={() => setView("parts")}
                 notifyEnabled={settings?.settings.notify?.enabled ?? false}
+                draft={chatDrafts[chatDraftKey] ?? ""}
+                onDraftChange={handleChatDraftChange}
               />
             )
           )}

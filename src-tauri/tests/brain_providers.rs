@@ -93,7 +93,7 @@ fn cli_brain_runs_clean_session_process_and_parses_plan() {
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     assert_eq!(
         args.trim(),
-        "-p --model claude-opus-5-5 --effort high --permission-mode plan --no-session-persistence"
+        "-p --model claude-opus-5-5 --effort high --permission-mode plan --tools  --strict-mcp-config --no-session-persistence"
     );
     let cwd = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
     assert!(cwd.trim().ends_with("clean-session"), "runs in an empty scratch dir: {cwd}");
@@ -137,8 +137,9 @@ fn cli_brain_attaches_read_only_repo_flags_when_project_root_exists() {
 
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     assert!(args.contains(&format!("--add-dir {}", repo.display())), "{args}");
+    assert!(args.contains("--tools Read,Glob,Grep"), "{args}");
     assert!(args.contains("--allowedTools Read,Glob,Grep"), "{args}");
-    assert!(args.contains("--disallowedTools Edit,Write,NotebookEdit,Bash"), "{args}");
+    assert!(args.contains("--strict-mcp-config"), "{args}");
     let cwd = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
     assert!(cwd.trim().ends_with("clean-session"), "cwd stays clean: {cwd}");
     let stdin = std::fs::read_to_string(dir.path().join("stdin")).unwrap();
