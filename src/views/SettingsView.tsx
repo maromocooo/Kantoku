@@ -127,6 +127,7 @@ function normalizeWorkers(w: WorkerSettings): WorkerSettings {
     agy_binary: w.agy_binary.trim() || "agy",
     agy_model: opt(w.agy_model),
     agy_effort: opt(w.agy_effort),
+    default_implementer: w.default_implementer ?? "agy",
     enabled: [...w.enabled].sort(),
   };
 }
@@ -163,9 +164,19 @@ function normalizeNotify(n?: NotifySettings | null): NotifySettings {
 }
 
 function comparableSettings(s: KantokuSettings): KantokuSettings {
+  const opt = (v: string | null | undefined) => {
+    const trimmed = (v ?? "").trim();
+    return trimmed ? trimmed : null;
+  };
   return {
     ...s,
-    brain: { ...s.brain, anthropic_api_key: null, openai_api_key: null },
+    brain: {
+      ...s.brain,
+      anthropic_api_key: null,
+      openai_api_key: null,
+      diagnosis_model: opt(s.brain.diagnosis_model),
+      judge_model: opt(s.brain.judge_model),
+    },
     workers: normalizeWorkers(s.workers),
     clarify_before_plan: s.clarify_before_plan ?? true,
     notify: normalizeNotify(s.notify),
@@ -375,7 +386,11 @@ export default function SettingsScreen({ api, onSaved }: Props) {
     setBusy(true);
     setError(null);
     try {
-      const brain: Partial<KantokuSettings["brain"]> = { ...draft.brain };
+      const brain: Partial<KantokuSettings["brain"]> = {
+        ...draft.brain,
+        diagnosis_model: draft.brain.diagnosis_model?.trim() ? draft.brain.diagnosis_model.trim() : null,
+        judge_model: draft.brain.judge_model?.trim() ? draft.brain.judge_model.trim() : null,
+      };
       delete brain.anthropic_api_key;
       delete brain.openai_api_key;
       const ak = keyPatch(anthropicKey, view.anthropic_key_source);
@@ -612,6 +627,33 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           </div>
         )}
 
+        <div className="form-grid">
+          <label>
+            <span>診断役モデル（詰まりカードの診断）</span>
+            <ModelSelect
+              ariaLabel="診断役モデル"
+              value={b.diagnosis_model ?? ""}
+              options={catalog.claude}
+              allowDefault={true}
+              defaultLabel="俯瞰モデル（既定: Claude Opus）を使用"
+              customPlaceholder="例: claude-opus-5-5"
+              onChange={(v) => setBrain({ diagnosis_model: v.trim() ? v : null })}
+            />
+          </label>
+          <label>
+            <span>判定役モデル（並列レースの差分審査）</span>
+            <ModelSelect
+              ariaLabel="判定役モデル"
+              value={b.judge_model ?? ""}
+              options={catalog.claude}
+              allowDefault={true}
+              defaultLabel="俯瞰モデル（既定: Claude Opus）を使用"
+              customPlaceholder="例: claude-opus-5-5"
+              onChange={(v) => setBrain({ judge_model: v.trim() ? v : null })}
+            />
+          </label>
+        </div>
+
         <label className="check-row">
           <input
             type="checkbox"
@@ -762,6 +804,18 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           })}
         </div>
         <div className="form-grid worker-extra-grid">
+          <label>
+            <span>実装ワーカー既定</span>
+            <select
+              aria-label="実装ワーカー既定"
+              value={draft.workers.default_implementer ?? "agy"}
+              onChange={(e) => setWorkers({ default_implementer: e.target.value as WorkerKind })}
+            >
+              <option value="agy">agy（Gemini・既定）</option>
+              <option value="claude">claude（Claude Code）</option>
+              <option value="codex">codex（Codex CLI）</option>
+            </select>
+          </label>
           <label>
             <span>作業エージェントのタイムアウト（秒）</span>
             <input

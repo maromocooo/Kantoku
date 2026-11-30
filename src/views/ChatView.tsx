@@ -7,6 +7,7 @@ import {
   planDetails,
   type ActiveAgent,
   type AgentRole,
+  type CapabilityItem,
   type ClarificationAnswerInput,
   type ExecutionStrategy,
   type FinalReport,
@@ -488,6 +489,20 @@ export default function ChatView({
     }
   }
 
+  async function updatePlanCapabilities(capabilities: CapabilityItem[]) {
+    if (!plan) return;
+    setUpdatingOptions(true);
+    setError(null);
+    try {
+      const updated = await api.updatePlanCapabilities(plan.id, capabilities);
+      adoptPlan(updated);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setUpdatingOptions(false);
+    }
+  }
+
   async function submitClarification(
     questionId: string,
     answers: ClarificationAnswerInput[],
@@ -583,6 +598,7 @@ export default function ChatView({
             runnerMode={runState?.runner_mode}
             daihonAutoSync={autoSync}
             onUpdateOptions={updatePlanOptions}
+            onUpdateCapabilities={updatePlanCapabilities}
             updatingOptions={updatingOptions}
             onOpenPartsBoard={onOpenPartsBoard}
           />
@@ -671,6 +687,7 @@ export default function ChatView({
             runnerMode={runState?.runner_mode}
             daihonAutoSync={autoSync}
             onUpdateOptions={updatePlanOptions}
+            onUpdateCapabilities={updatePlanCapabilities}
             updatingOptions={updatingOptions}
             onOpenPartsBoard={onOpenPartsBoard}
           />

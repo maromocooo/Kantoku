@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 41 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 42 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -39,6 +39,15 @@ describe("Tauri IPC contract", () => {
     await tauriApi.getWorkerRuns("pid");
     await tauriApi.getOverseerContext("plan");
     await tauriApi.updatePlanOptions("plan", "parallel_parts", 4, true);
+    await tauriApi.updatePlanCapabilities("plan", [
+      {
+        daihon_check_id: "s1-c1",
+        title: "アプリ一覧を出せる",
+        mode: "auto",
+        origin: "proposed",
+        status: "unstarted",
+      },
+    ]);
     await tauriApi.approvePart("plan", "core-impl");
     await tauriApi.requestPartRevision("plan", "core-impl", "エラー処理を追加して");
     await tauriApi.getPartDiff("plan", "core-impl");
@@ -68,10 +77,22 @@ describe("Tauri IPC contract", () => {
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(41);
+    expect(registered).toHaveLength(42);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);
+    expect(args.update_plan_capabilities).toEqual({
+      planId: "plan",
+      capabilities: [
+        {
+          daihon_check_id: "s1-c1",
+          title: "アプリ一覧を出せる",
+          mode: "auto",
+          origin: "proposed",
+          status: "unstarted",
+        },
+      ],
+    });
     expect(args.list_pending_questions).toEqual({ projectId: "pid" });
     expect(args.answer_clarification).toEqual({
       questionId: "q-1",

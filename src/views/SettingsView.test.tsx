@@ -259,4 +259,22 @@ describe("settings view", () => {
     await waitFor(() => expect(api.data.settings.clarify_before_plan).toBe(false));
     expect(api.data.settings.notify?.token).toBe("tk_secret_123");
   });
+
+  it("defaults implementer to agy (Gemini) and persists diagnosis_model, judge_model, and default_implementer", async () => {
+    const { api } = fakeApi();
+    const user = userEvent.setup();
+    render(<SettingsScreen api={api} />);
+
+    const implSelect = (await screen.findByLabelText("実装ワーカー既定")) as HTMLSelectElement;
+    expect(implSelect.value).toBe("agy");
+
+    await user.selectOptions(implSelect, "claude");
+    await user.selectOptions(screen.getByLabelText("診断役モデル"), "claude-opus-5-5");
+    await user.selectOptions(screen.getByLabelText("判定役モデル"), "claude-opus-5-5");
+    await user.click(screen.getByRole("button", { name: "設定を保存" }));
+
+    await waitFor(() => expect(api.data.settings.workers.default_implementer).toBe("claude"));
+    expect(api.data.settings.brain.diagnosis_model).toBe("claude-opus-5-5");
+    expect(api.data.settings.brain.judge_model).toBe("claude-opus-5-5");
+  });
 });

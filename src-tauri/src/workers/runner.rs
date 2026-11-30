@@ -24,12 +24,22 @@ pub struct WorkerTask {
 
 /// Structured lines a worker may print so the overseer can pick up results
 /// without anyone copy-pasting them:
-/// `KANTOKU_SUMMARY: ...`, `KANTOKU_VERIFY: <command>`, `KANTOKU_USAGE: <command>`,
-/// and (only when genuinely blocked on a human decision)
-/// `KANTOKU_QUESTION: <question>` + optional `KANTOKU_OPTIONS: opt1 | opt2`.
+/// `KANTOKU_SUMMARY: ...`, `KANTOKU_ACHIEVED: ...`, `KANTOKU_DECISION: ...`,
+/// `KANTOKU_SPEC_CHANGE: ...`, `KANTOKU_VERIFY: <command>`,
+/// `KANTOKU_USAGE: <command>`, and (only when genuinely blocked on a human
+/// decision) `KANTOKU_QUESTION: <question>` + optional `KANTOKU_OPTIONS: opt1 | opt2`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerMarkers {
     pub summary: Option<String>,
+    /// Worker's self-report of what the user can now do (always shown as self-report in UI).
+    #[serde(default)]
+    pub achieved: Option<String>,
+    /// Decisions the worker made autonomously (persisted to memory and micro-reports).
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    /// Deviations or adjustments from the original spec reported by the worker.
+    #[serde(default)]
+    pub spec_changes: Vec<String>,
     pub verify_commands: Vec<String>,
     pub usage_commands: Vec<String>,
     pub question: Option<String>,
@@ -50,6 +60,19 @@ pub fn parse_markers(stdout: &str) -> WorkerMarkers {
                 Some(prev) => format!("{prev} {s}"),
                 None => s,
             });
+        } else if let Some(a) = take("KANTOKU_ACHIEVED:") {
+            m.achieved = Some(match m.achieved.take() {
+                Some(prev) => format!("{prev} {a}"),
+                None => a,
+            });
+        } else if let Some(d) = take("KANTOKU_DECISION:") {
+            if !m.decisions.contains(&d) {
+                m.decisions.push(d);
+            }
+        } else if let Some(sc) = take("KANTOKU_SPEC_CHANGE:") {
+            if !m.spec_changes.contains(&sc) {
+                m.spec_changes.push(sc);
+            }
         } else if let Some(c) = take("KANTOKU_VERIFY:") {
             if !m.verify_commands.contains(&c) {
                 m.verify_commands.push(c);

@@ -104,7 +104,7 @@ pub fn sanitize_part_key(raw: &str) -> String {
 }
 
 /// Ensure `.kantoku/` is excluded in `.git/info/exclude` (never mutates tracked `.gitignore`).
-fn ensure_git_exclude(root: &Path) {
+pub fn ensure_git_exclude(root: &Path) {
     let Ok(common) = git_stdout(root, &["rev-parse", "--git-common-dir"]) else {
         return;
     };

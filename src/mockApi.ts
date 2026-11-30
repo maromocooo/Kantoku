@@ -8,6 +8,7 @@
  */
 import type {
   ActiveAgent,
+  CapabilityItem,
   ChatResponse,
   Citation,
   ClarificationAnswerInput,
@@ -96,6 +97,8 @@ export function defaultSettings(): KantokuSettings {
       api_effort: "high",
       api_timeout_secs: 600,
       fallback_to_deterministic: true,
+      diagnosis_model: null,
+      judge_model: null,
     },
     workers: {
       claude_binary: "claude",
@@ -107,6 +110,7 @@ export function defaultSettings(): KantokuSettings {
       agy_binary: "agy",
       agy_model: null,
       agy_effort: null,
+      default_implementer: "agy",
       enabled: ["claude", "codex", "agy"],
       timeout_secs: 1800,
     },
@@ -1245,6 +1249,15 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
           finished_at: null,
         }));
       }
+      plan.details_json = JSON.stringify(d);
+      touchPlan(plan);
+      return clone(plan);
+    },
+    async updatePlanCapabilities(planId, capabilities: CapabilityItem[]) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      d.capabilities = clone(capabilities);
       plan.details_json = JSON.stringify(d);
       touchPlan(plan);
       return clone(plan);

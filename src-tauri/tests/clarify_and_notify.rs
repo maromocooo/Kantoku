@@ -73,6 +73,7 @@ fn draft_with_assumptions() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Claude),
                 part_key: Some("part-alpha".into()),
                 depends_on: vec![],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["src/alpha.sh が動く".into()],
                 verification_commands: vec!["test -x src/alpha.sh".into()],
             },
@@ -84,6 +85,7 @@ fn draft_with_assumptions() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Codex),
                 part_key: Some("part-beta".into()),
                 depends_on: vec![],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["src/beta.sh が動く".into()],
                 verification_commands: vec!["test -x src/beta.sh".into()],
             },
@@ -97,6 +99,7 @@ fn draft_with_assumptions() -> PlanDraft {
             "設定ファイルは TOML 形式を既定にする".into(),
             "ログは stderr に出力する".into(),
         ],
+        capabilities: vec![],
     }
 }
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
@@ -12,11 +13,14 @@ import {
   GitBranch,
   GitMerge,
   Layers,
+  ListChecks,
   Loader2,
+  Lock,
   MessageSquare,
   Pencil,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Terminal,
   X,
   XCircle,
@@ -26,12 +30,15 @@ import {
   errorText,
   planDetails,
   type ActiveAgent,
+  type CapabilityItem,
+  type CapabilityStatus,
   type KantokuApi,
   type PartState,
   type PartStatus,
   type Plan,
   type PlanStep,
   type Project,
+  type TaskProgressReport,
 } from "../api";
 import AgentBadge from "../components/AgentBadge";
 import Markdown from "../components/Markdown";
@@ -46,8 +53,30 @@ interface Props {
   onOpenChat?: () => void;
 }
 
-type ViewLayout = "waves" | "status";
+type ViewLayout = "capabilities" | "waves" | "status";
 type StatusFilter = "all" | "active" | "review_pending" | "merged" | "pending" | "failed";
+
+export const CAPABILITY_STATUS_META: Record<CapabilityStatus, { label: string; shortLabel: string; cls: string }> = {
+  unstarted: { label: "未着手", shortLabel: "未着手", cls: "unstarted" },
+  in_progress: { label: "作業中", shortLabel: "作業中", cls: "in-progress" },
+  verify_pending: { label: "検証待ち（Daihon 未検証）", shortLabel: "検証待ち", cls: "verify-pending" },
+  passed: { label: "通った（Daihon 検証済み）", shortLabel: "通った", cls: "passed" },
+  stuck: { label: "詰まり中", shortLabel: "詰まり中", cls: "stuck" },
+};
+
+function formatWaitElapsed(sinceIso: string | null | undefined, nowMs: number): string | null {
+  if (!sinceIso) return null;
+  const start = Date.parse(sinceIso);
+  if (Number.isNaN(start)) return null;
+  const diffSec = Math.max(0, Math.floor((nowMs - start) / 1000));
+  if (diffSec < 60) return `${diffSec}秒`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return `${mins}分${secs > 0 ? `${secs}秒` : ""}`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}時間${remMins > 0 ? `${remMins}分` : ""}`;
+}
 
 export const PART_STATUS_META: Record<
   PartStatus,
@@ -135,8 +164,9 @@ function partElapsedLabel(part: PartState): string | null {
 export default function PartsBoardView({ api, project, activeAgents = [], onOpenChat }: Props) {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
-  const [layout, setLayout] = useState<ViewLayout>("waves");
+  const [layout, setLayout] = useState<ViewLayout | null>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -194,6 +224,29 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
               return { ...p, details_json: JSON.stringify({ ...d, parts }) };
             }),
           );
+        } else if (event.type === "progress_report_added") {
+          setPlans((prev) =>
+            prev.map((p) => {
+              if (p.id !== event.plan_id) return p;
+              const d = planDetails(p);
+              const existing = d.progress_reports ?? [];
+              if (existing.some((r) => r.id === event.report.id)) return p;
+              return { ...p, details_json: JSON.stringify({ ...d, progress_reports: [...existing, event.report] }) };
+            }),
+          );
+        } else if (event.type === "capability_verify_requested") {
+          const requestedAt = new Date().toISOString();
+          setPlans((prev) =>
+            prev.map((p) => {
+              if (p.id !== event.plan_id) return p;
+              const d = planDetails(p);
+              const idSet = new Set(event.capability_ids);
+              const capabilities = (d.capabilities ?? []).map((c) =>
+                idSet.has(c.daihon_check_id) ? { ...c, verify_requested_at: requestedAt } : c,
+              );
+              return { ...p, details_json: JSON.stringify({ ...d, capabilities }) };
+            }),
+          );
         } else if (event.type === "plan_completed" || event.type === "plan_failed") {
           void load();
         }
@@ -214,6 +267,46 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
   const plan = useMemo(() => plans.find((p) => p.id === selectedPlanId) ?? null, [plans, selectedPlanId]);
   const details = useMemo(() => planDetails(plan), [plan]);
   const parts = details.parts ?? [];
+  const capabilities = details.capabilities ?? [];
+  const progressReports = details.progress_reports ?? [];
+  const hasCapabilities = capabilities.length > 0;
+  const effectiveLayout: ViewLayout =
+    layout === null ? (hasCapabilities ? "capabilities" : "waves") : !hasCapabilities && layout === "capabilities" ? "waves" : layout;
+
+  const hasVerifyPending = useMemo(
+    () => capabilities.some((c) => c.status === "verify_pending"),
+    [capabilities],
+  );
+  useEffect(() => {
+    if (!hasVerifyPending) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasVerifyPending]);
+
+  const capabilityById = useMemo(() => {
+    const map = new Map<string, CapabilityItem>();
+    for (const c of capabilities) map.set(c.daihon_check_id, c);
+    return map;
+  }, [capabilities]);
+
+  const unassignedCapabilities = useMemo(() => {
+    if (parts.length === 0) return [];
+    const assigned = new Set(parts.flatMap((p) => p.capability_ids ?? []));
+    return capabilities.filter((c) => !assigned.has(c.daihon_check_id));
+  }, [capabilities, parts]);
+
+  const capabilityCounts = useMemo(() => {
+    const c = { total: capabilities.length, passed: 0, verifyPending: 0, inProgress: 0, unstarted: 0, stuck: 0 };
+    for (const cap of capabilities) {
+      if (cap.status === "passed") c.passed += 1;
+      else if (cap.status === "verify_pending") c.verifyPending += 1;
+      else if (cap.status === "in_progress") c.inProgress += 1;
+      else if (cap.status === "stuck") c.stuck += 1;
+      else c.unstarted += 1;
+    }
+    return c;
+  }, [capabilities]);
 
   const counts = useMemo(() => {
     const c = { total: parts.length, active: 0, review: 0, merged: 0, pending: 0, failed: 0 };
@@ -392,16 +485,25 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
         </div>
         <div className="parts-toolbar-actions">
           <div className="segmented" role="group" aria-label="表示レイアウト">
+            {hasCapabilities && (
+              <button
+                type="button"
+                className={effectiveLayout === "capabilities" ? "seg-btn active" : "seg-btn"}
+                onClick={() => setLayout("capabilities")}
+              >
+                できること別
+              </button>
+            )}
             <button
               type="button"
-              className={layout === "waves" ? "seg-btn active" : "seg-btn"}
+              className={effectiveLayout === "waves" ? "seg-btn active" : "seg-btn"}
               onClick={() => setLayout("waves")}
             >
               ウェーブ別（依存順）
             </button>
             <button
               type="button"
-              className={layout === "status" ? "seg-btn active" : "seg-btn"}
+              className={effectiveLayout === "status" ? "seg-btn active" : "seg-btn"}
               onClick={() => setLayout("status")}
             >
               ステータス別
@@ -555,7 +657,185 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
             </div>
           )}
 
-          {layout === "waves" ? (
+          {effectiveLayout === "capabilities" ? (
+            <div className="capabilities-board" data-testid="capabilities-board">
+              <div className="cap-summary-bar" data-testid="cap-summary-bar">
+                <span className="cap-sum-pill st-passed">
+                  <CheckCircle2 size={12} aria-hidden="true" />
+                  通った（Daihon 検証済み） {capabilityCounts.passed}/{capabilityCounts.total}
+                </span>
+                <span className="cap-sum-pill st-verify-pending">
+                  <Clock size={12} aria-hidden="true" />
+                  検証待ち {capabilityCounts.verifyPending}
+                </span>
+                <span className="cap-sum-pill st-in-progress">作業中 {capabilityCounts.inProgress}</span>
+                <span className="cap-sum-pill st-unstarted">未着手 {capabilityCounts.unstarted}</span>
+                {capabilityCounts.stuck > 0 && (
+                  <span className="cap-sum-pill st-stuck">詰まり中 {capabilityCounts.stuck}</span>
+                )}
+              </div>
+
+              {unassignedCapabilities.length > 0 && (
+                <div className="cap-gap-banner prominent" role="status" data-testid="capability-gap-banner">
+                  <AlertTriangle size={15} aria-hidden="true" />
+                  <div>
+                    <strong>抜けている項目（どのタスクにも未割当）が {unassignedCapabilities.length} 件あります</strong>
+                    <p>
+                      {unassignedCapabilities
+                        .map((c) => `${c.daihon_check_id}「${c.title}」`)
+                        .join(" / ")}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="capabilities-list">
+                {capabilities.map((cap) => {
+                  const linked = filteredParts.filter((p) => (p.capability_ids ?? []).includes(cap.daihon_check_id));
+                  const allLinked = parts.filter((p) => (p.capability_ids ?? []).includes(cap.daihon_check_id));
+                  const isGap = allLinked.length === 0;
+                  const cmeta = CAPABILITY_STATUS_META[cap.status] ?? CAPABILITY_STATUS_META.unstarted;
+                  const waitElapsed =
+                    cap.status === "verify_pending" ? formatWaitElapsed(cap.verify_pending_since, nowMs) : null;
+                  return (
+                    <section
+                      key={cap.daihon_check_id}
+                      className={`capability-card status-${cmeta.cls}${isGap ? " is-gap" : ""}`}
+                      data-testid="capability-card"
+                      data-check-id={cap.daihon_check_id}
+                      data-cap-status={cap.status}
+                    >
+                      <header className="capability-card-head">
+                        <div className="capability-head-main">
+                          <code className="cap-id-chip">{cap.daihon_check_id}</code>
+                          <span className={`cap-mode-chip mode-${cap.mode}`}>
+                            {cap.mode === "manual" ? "手動確認" : "自動検証"}
+                          </span>
+                          {cap.origin === "daihon" && (
+                            <span className="cap-origin-pill sm origin-daihon">
+                              <Lock size={10} aria-hidden="true" /> Daihon 正本
+                            </span>
+                          )}
+                          <h4>{cap.title}</h4>
+                        </div>
+                        <div className="capability-head-status">
+                          {isGap && <span className="cap-gap-pill">抜け（未割当）</span>}
+                          <span className={`cap-status-pill st-${cmeta.cls}`} data-testid="capability-status-pill">
+                            {cap.status === "passed" && <CheckCircle2 size={12} aria-hidden="true" />}
+                            {cap.status === "verify_pending" && <Clock size={12} aria-hidden="true" />}
+                            {cap.status === "in_progress" && <Loader2 size={12} className="spin" aria-hidden="true" />}
+                            {cap.status === "stuck" && <AlertCircle size={12} aria-hidden="true" />}
+                            {cmeta.label}
+                          </span>
+                        </div>
+                      </header>
+
+                      {cap.status === "verify_pending" && (
+                        <div className="cap-verify-pending-bar" data-testid="cap-verify-timer">
+                          <Loader2 size={12} className="spin" aria-hidden="true" />
+                          <span>
+                            {cap.verify_requested_at
+                              ? "Daihon 監視役へ即時検証を依頼済み（完了すると「通った」に変わります）"
+                              : "全パーツ統合済み — Daihon 監視役の検証待ち"}
+                          </span>
+                          {waitElapsed && (
+                            <span className="cap-wait-elapsed">
+                              <Clock size={11} aria-hidden="true" /> 検証待ち経過 {waitElapsed}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {cap.status === "verify_pending" && cap.needs_reverify && cap.last_verified_at && (
+                        <p className="cap-reverify-note">
+                          前回通過後に新しい変更が統合されたため、Daihon の再検証が完了するまで「検証待ち」に戻しています。
+                        </p>
+                      )}
+
+                      {cap.latest_note && (
+                        <p className="cap-latest-note">
+                          <ListChecks size={11} aria-hidden="true" /> Daihon 確認メモ: {cap.latest_note}
+                        </p>
+                      )}
+
+                      {linked.length > 0 ? (
+                        <div className={linked.length === 1 ? "parts-grid single-card" : "parts-grid"}>
+                          {linked.map((part) => (
+                            <PartCard
+                              key={part.part_key}
+                              part={part}
+                              step={stepById.get(part.step_id)}
+                              dependents={dependentsByKey.get(part.part_key) ?? []}
+                              partTitleByKey={partTitleByKey}
+                              remainingUnmerged={remainingUnmerged}
+                              mergedKeys={mergedKeySet}
+                              busy={busyKey === part.part_key || bulkApproving}
+                              onApprove={() => void handleApprove(part.part_key)}
+                              onRevise={(fb) => void handleRevise(part.part_key, fb)}
+                              onAnswer={
+                                part.pending_question_id
+                                  ? (ans) => void handleAnswerPart(part.part_key, part.pending_question_id!, ans)
+                                  : undefined
+                              }
+                              onInspect={() => setInspectedKey(part.part_key)}
+                            />
+                          ))}
+                        </div>
+                      ) : isGap ? (
+                        <p className="muted small cap-empty-parts">
+                          この項目に紐づくタスクがまだありません（抜け）。俯瞰チャットで追加を依頼できます。
+                        </p>
+                      ) : (
+                        <p className="muted small cap-empty-parts">
+                          紐づくパーツ {allLinked.length} 件は現在の絞り込み条件で非表示になっています。
+                        </p>
+                      )}
+                    </section>
+                  );
+                })}
+              </div>
+
+              {(() => {
+                const unlinked = filteredParts.filter((p) => (p.capability_ids ?? []).length === 0);
+                if (unlinked.length === 0) return null;
+                return (
+                  <section className="capability-card status-unstarted">
+                    <header className="capability-card-head">
+                      <div className="capability-head-main">
+                        <h4>「できること」未紐づけのパーツ（{unlinked.length} 件）</h4>
+                      </div>
+                    </header>
+                    <div className={unlinked.length === 1 ? "parts-grid single-card" : "parts-grid"}>
+                      {unlinked.map((part) => (
+                        <PartCard
+                          key={part.part_key}
+                          part={part}
+                          step={stepById.get(part.step_id)}
+                          dependents={dependentsByKey.get(part.part_key) ?? []}
+                          partTitleByKey={partTitleByKey}
+                          remainingUnmerged={remainingUnmerged}
+                          mergedKeys={mergedKeySet}
+                          busy={busyKey === part.part_key || bulkApproving}
+                          onApprove={() => void handleApprove(part.part_key)}
+                          onRevise={(fb) => void handleRevise(part.part_key, fb)}
+                          onAnswer={
+                            part.pending_question_id
+                              ? (ans) => void handleAnswerPart(part.part_key, part.pending_question_id!, ans)
+                              : undefined
+                          }
+                          onInspect={() => setInspectedKey(part.part_key)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                );
+              })()}
+
+              {progressReports.length > 0 && (
+                <ProgressReportFeed reports={progressReports} capabilityById={capabilityById} />
+              )}
+            </div>
+          ) : effectiveLayout === "waves" ? (
             <div className="parts-waves">
               {waves.map(([waveIdx, list]) => {
                 const waveDone = list.filter((p) => p.status === "merged").length;
@@ -649,6 +929,10 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                   </section>
                 ))}
             </div>
+          )}
+
+          {effectiveLayout !== "capabilities" && progressReports.length > 0 && (
+            <ProgressReportFeed reports={progressReports} capabilityById={capabilityById} />
           )}
         </>
       )}
@@ -752,6 +1036,23 @@ function PartCard({
       </header>
 
       <h4 className="part-card-title">{part.title}</h4>
+
+      {part.capability_ids && part.capability_ids.length > 0 && (
+        <div className="part-cap-tags" aria-label="対応するできること項目">
+          {part.capability_ids.map((cid) => (
+            <code key={cid} className="cap-id-chip sm">
+              {cid}
+            </code>
+          ))}
+        </div>
+      )}
+
+      {part.last_achieved && (
+        <div className="part-self-report" data-testid="part-self-report">
+          <span className="self-report-pill">実装ワーカーの自己申告</span>
+          <p>{part.last_achieved}</p>
+        </div>
+      )}
 
       {(scopeText || (expectedPaths.length > 0 && part.changed_files.length === 0)) && (
         <div className="part-scope-box" data-testid="part-scope">
@@ -1294,4 +1595,91 @@ function PartDetailModal({
   );
 
   return createPortal(modal, document.body);
+}
+
+function ProgressReportFeed({
+  reports,
+  capabilityById,
+}: {
+  reports: TaskProgressReport[];
+  capabilityById: Map<string, CapabilityItem>;
+}) {
+  const ordered = [...reports].reverse();
+  return (
+    <section className="progress-feed card" aria-label="小出し進捗フィード" data-testid="progress-reports-feed">
+      <header className="progress-feed-head">
+        <div>
+          <h4>
+            <Sparkles size={14} aria-hidden="true" /> タスク完了ごとの小出し進捗（全 {reports.length} 件）
+          </h4>
+          <p className="muted small">
+            「できるようになったこと」は実装ワーカーの自己申告です。最終的な「通った」判定は Daihon 監視役の検証結果に従います。
+          </p>
+        </div>
+      </header>
+      <ol className="progress-feed-list">
+        {ordered.map((r) => (
+          <li key={r.id} className="progress-feed-item" data-testid="progress-report-item">
+            <div className="progress-feed-meta">
+              <code className="part-key-chip sm">{r.part_key}</code>
+              <strong>{r.part_title}</strong>
+              <AgentBadge agent={r.worker} />
+              <span className="muted small progress-feed-time">
+                {new Date(r.created_at).toLocaleTimeString("ja-JP", {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                  second: "2-digit",
+                })}
+              </span>
+            </div>
+
+            {r.capability_ids.length > 0 && (
+              <div className="progress-feed-caps">
+                {r.capability_ids.map((cid) => {
+                  const cap = capabilityById.get(cid);
+                  const st = cap ? CAPABILITY_STATUS_META[cap.status] : null;
+                  return (
+                    <span key={cid} className="progress-cap-chip">
+                      <code>{cid}</code>
+                      {cap && <span className="truncate">{cap.title}</span>}
+                      {st && <em className={`cap-mini-st st-${st.cls}`}>{st.shortLabel}</em>}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="progress-self-report-row">
+              <span className="self-report-pill" data-testid="self-report-badge">
+                実装ワーカーの自己申告
+              </span>
+              <span className="progress-achieved-text">{r.achieved_self_report}</span>
+            </div>
+
+            {r.decisions.length > 0 && (
+              <div className="progress-detail-group">
+                <span className="progress-detail-label">エージェントが自分で決めたこと:</span>
+                <ul>
+                  {r.decisions.map((d, idx) => (
+                    <li key={idx}>{d}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {r.spec_changes.length > 0 && (
+              <div className="progress-detail-group is-spec-change">
+                <span className="progress-detail-label">仕様からの変更・調整:</span>
+                <ul>
+                  {r.spec_changes.map((s, idx) => (
+                    <li key={idx}>{s}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
 }

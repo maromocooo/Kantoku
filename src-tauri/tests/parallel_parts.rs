@@ -108,6 +108,7 @@ fn parallel_draft() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Claude),
                 part_key: Some("base".into()),
                 depends_on: vec![],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["src/base.env が存在する".into()],
                 verification_commands: vec!["test -f src/base.env".into()],
             },
@@ -119,6 +120,7 @@ fn parallel_draft() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Claude),
                 part_key: Some("part-alpha".into()),
                 depends_on: vec!["base".into()],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["src/alpha.sh が Alpha を出力する".into()],
                 verification_commands: vec!["sh tests/test_alpha.sh".into()],
             },
@@ -130,6 +132,7 @@ fn parallel_draft() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Codex),
                 part_key: Some("part-beta".into()),
                 depends_on: vec!["base".into()],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["src/beta.sh が Beta を出力する".into()],
                 verification_commands: vec!["sh tests/test_beta.sh".into()],
             },
@@ -141,6 +144,7 @@ fn parallel_draft() -> PlanDraft {
                 recommended_worker: Some(WorkerKind::Codex),
                 part_key: Some("part-integrate".into()),
                 depends_on: vec!["part-alpha".into(), "part-beta".into()],
+                capability_ids: vec![],
                 acceptance_criteria: vec!["全パーツ結合後のテストが通る".into()],
                 verification_commands: vec!["sh tests/test_all.sh".into()],
             },
@@ -151,6 +155,7 @@ fn parallel_draft() -> PlanDraft {
         deliverable: Some("4 パーツ統合済み greet CLI".into()),
         memory_references: vec![],
         assumptions: vec![],
+        capabilities: vec![],
     }
 }
 

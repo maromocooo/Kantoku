@@ -65,6 +65,10 @@ pub struct BrainSettings {
     pub api_timeout_secs: u64,
     /// Fall back to the offline deterministic brain when the provider fails.
     pub fallback_to_deterministic: bool,
+    /// Optional model override for stuck-card diagnosis (defaults to overseer Claude Opus).
+    pub diagnosis_model: Option<String>,
+    /// Optional model override for parallel-race diff judging (defaults to overseer Claude Opus).
+    pub judge_model: Option<String>,
 }
 
 impl Default for BrainSettings {
@@ -87,6 +91,8 @@ impl Default for BrainSettings {
             api_effort: "high".into(),
             api_timeout_secs: 600,
             fallback_to_deterministic: true,
+            diagnosis_model: None,
+            judge_model: None,
         }
     }
 }
@@ -103,6 +109,9 @@ pub struct WorkerSettings {
     pub agy_binary: String,
     pub agy_model: Option<String>,
     pub agy_effort: Option<String>,
+    /// Default implementation worker when routing general/implementation tasks
+    /// (default: `agy` = Gemini, while overseer/diagnosis/judge default to Claude Opus).
+    pub default_implementer: WorkerKind,
     pub enabled: Vec<WorkerKind>,
     pub timeout_secs: u64,
 }
@@ -119,6 +128,7 @@ impl Default for WorkerSettings {
             agy_binary: "agy".into(),
             agy_model: None,
             agy_effort: None,
+            default_implementer: WorkerKind::Agy,
             enabled: vec![WorkerKind::Claude, WorkerKind::Codex, WorkerKind::Agy],
             timeout_secs: 1800,
         }
@@ -515,5 +525,48 @@ mod tests {
             .apply_patch(&json!({"execution_mode": "daemon"}))
             .unwrap();
         assert_eq!(daemon.execution_mode, ExecutionMode::Daemon);
+    }
+
+    #[test]
+    fn default_settings_use_opus_for_overseer_and_gemini_for_implementer() {
+        let s = KantokuSettings::default();
+        // Overseer / diagnosis / judge default to Claude Opus.
+        assert_eq!(s.brain.cli_kind, CliKind::Claude);
+        assert_eq!(s.brain.cli_model, "claude-opus-5-5");
+        assert_eq!(s.brain.diagnosis_model, None);
+        assert_eq!(s.brain.judge_model, None);
+        // Implementation worker defaults to Gemini (`agy`).
+        assert_eq!(s.workers.default_implementer, WorkerKind::Agy);
+
+        // OrchestratorConfig propagates default_implementer and WorkerRouter selects Agy for Implement.
+        let cfg = crate::orchestrator::OrchestratorConfig::from_settings(&s, "/tmp/k");
+        assert_eq!(cfg.default_implementer, Some(WorkerKind::Agy));
+        let router = crate::workers::WorkerRouter::default()
+            .with_default_implementer(s.workers.default_implementer);
+        let paths = vec!["src/feature.ts".to_string()];
+        let routed = router.route(&crate::workers::RoutingInput {
+            title: "新機能を実装する",
+            kind: Some(crate::workers::TaskKind::Implement),
+            instructions: "コンポーネントを実装する",
+            expected_paths: &paths,
+            previous: None,
+        });
+        assert_eq!(routed.worker, WorkerKind::Agy);
+
+        // Role models and default implementer can be patched cleanly.
+        let patched = s
+            .apply_patch(&json!({
+                "brain": {
+                    "diagnosis_model": "claude-opus-5-5",
+                    "judge_model": "claude-opus-5-5"
+                },
+                "workers": {
+                    "default_implementer": "claude"
+                }
+            }))
+            .unwrap();
+        assert_eq!(patched.brain.diagnosis_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(patched.brain.judge_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(patched.workers.default_implementer, WorkerKind::Claude);
     }
 }

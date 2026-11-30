@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CheckCircle2, Compass, Eye, Layers, Loader2, ShieldCheck, Terminal, Workflow, XCircle } from "lucide-react";
+import { CheckCircle2, Compass, Eye, Layers, ListChecks, Loader2, ShieldCheck, Terminal, Workflow, XCircle } from "lucide-react";
 import { planDetails, type Plan, type VerificationResult } from "../api";
 import AgentBadge from "./AgentBadge";
 import { inline } from "./Markdown";
@@ -52,6 +52,9 @@ export default function RunStatusBar({
   const [verifyModalOpen, setVerifyModalOpen] = useState(false);
   const details = planDetails(plan);
   const parts = details.execution_strategy === "parallel_parts" ? (details.parts ?? []) : [];
+  const capabilities = details.capabilities ?? [];
+  const capPassed = capabilities.filter((c) => c.status === "passed").length;
+  const capVerifyPending = capabilities.filter((c) => c.status === "verify_pending").length;
   const isParallel = parts.length > 0;
   const activeParts = parts.filter((p) =>
     ["running", "verifying", "merging", "revising", "approved"].includes(p.status),
@@ -143,6 +146,16 @@ export default function RunStatusBar({
       <div className="progress" aria-hidden="true">
         <div className="progress-fill" style={{ width: `${pct}%` }} />
       </div>
+
+      {capabilities.length > 0 && (
+        <div className="run-capability-summary" data-testid="run-capability-summary">
+          <ListChecks size={12} aria-hidden="true" />
+          <span>
+            できること: 通過 <strong>{capPassed}</strong> / 検証待ち <strong>{capVerifyPending}</strong> / 全{" "}
+            {capabilities.length}
+          </span>
+        </div>
+      )}
 
       {isParallel && !verifying && (
         <ul className="run-parts-strip" aria-label="パーツ別進捗" data-testid="run-parts-strip">

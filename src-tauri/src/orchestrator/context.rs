@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::capabilities::{CapabilityItem, TaskProgressReport};
 use super::drift::CourseCorrection;
 use super::parts::{ExecutionStrategy, PartState};
 use crate::llm::{DaihonBrief, MemorySnippet, StepOutcome, VerificationResult};
@@ -45,6 +46,14 @@ pub struct PlanDetails {
     /// Decomposed parts with live status, dependencies and per-part test results.
     #[serde(default)]
     pub parts: Vec<PartState>,
+    /// User-observable "できること" checklist (Daihon is source of truth; each
+    /// item carries a required `daihon_check_id` and transitions to `Passed`
+    /// only when Daihon's watcher confirms it).
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityItem>,
+    /// Short per-task progress reports emitted whenever a part finishes and merges.
+    #[serde(default)]
+    pub progress_reports: Vec<TaskProgressReport>,
     /// Minor assumptions the overseer made while drafting the plan (shown on PlanCard).
     #[serde(default)]
     pub assumptions: Vec<String>,

@@ -200,6 +200,21 @@ pub struct VerificationResult {
 // Requests / responses
 // ---------------------------------------------------------------------------
 
+/// Lightweight capability representation exchanged between orchestrator and brain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityDraft {
+    /// Required Daihon check ID (e.g. `"s1-c1"`).
+    pub daihon_check_id: String,
+    pub title: String,
+    /// `"auto"` or `"manual"`.
+    #[serde(default = "default_cap_mode")]
+    pub mode: String,
+}
+
+fn default_cap_mode() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanRequest {
     pub project_name: String,
@@ -214,6 +229,11 @@ pub struct PlanRequest {
     /// be developed in parallel isolated worktrees.
     #[serde(default)]
     pub parallel_parts_mode: bool,
+    /// Authoritative check items loaded from the existing Daihon scenario (source
+    /// of truth). When non-empty, steps must map to these `daihon_check_id`s
+    /// instead of inventing new ones.
+    #[serde(default)]
+    pub existing_capabilities: Vec<CapabilityDraft>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +251,9 @@ pub struct StepDraft {
     /// `part_key`s that must be verified and merged before this part starts.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Required link to one or more `daihon_check_id`s that this part contributes to.
+    #[serde(default)]
+    pub capability_ids: Vec<String>,
     /// Human-readable acceptance criteria checked for this part alone.
     #[serde(default)]
     pub acceptance_criteria: Vec<String>,
@@ -290,6 +313,10 @@ pub struct PlanDraft {
     /// spot mismatches on the PlanCard before approving.
     #[serde(default)]
     pub assumptions: Vec<String>,
+    /// Proposed user-observable capabilities (only used when Daihon has no check
+    /// items yet; written to Daihon only after the user reviews & approves).
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityDraft>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

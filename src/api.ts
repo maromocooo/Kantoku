@@ -118,12 +118,44 @@ export type PartStatus =
   | "merged"
   | "failed";
 
+export type CapabilityStatus = "unstarted" | "in_progress" | "verify_pending" | "passed" | "stuck";
+export type CapabilityOrigin = "daihon" | "proposed";
+
+export interface CapabilityItem {
+  daihon_check_id: string;
+  daihon_scenario_id?: string | null;
+  title: string;
+  mode: "auto" | "manual" | string;
+  origin: CapabilityOrigin;
+  status: CapabilityStatus;
+  latest_note?: string | null;
+  verify_pending_since?: string | null;
+  verify_requested_at?: string | null;
+  last_linked_merge_at?: string | null;
+  last_verified_at?: string | null;
+  needs_reverify?: boolean;
+}
+
+export interface TaskProgressReport {
+  id: string;
+  part_key: string;
+  part_title: string;
+  worker: string | null;
+  capability_ids: string[];
+  /** Worker self-report (`KANTOKU_ACHIEVED:`) — distinct from Daihon verification. */
+  achieved_self_report: string;
+  decisions: string[];
+  spec_changes: string[];
+  created_at: string;
+}
+
 export interface PartState {
   step_id: string;
   part_key: string;
   title: string;
   wave: number;
   depends_on: string[];
+  capability_ids?: string[];
   acceptance_criteria: string[];
   verification_commands: string[];
   status: PartStatus;
@@ -132,6 +164,9 @@ export interface PartState {
   branch_name: string | null;
   attempts: number;
   summary: string | null;
+  last_achieved?: string | null;
+  last_decisions?: string[];
+  last_spec_changes?: string[];
   changed_files: ChangedFile[];
   verification_results: VerificationResult[];
   review_feedback: string | null;
@@ -200,6 +235,10 @@ export interface PlanDetails {
   require_part_approval?: boolean;
   /** Decomposed parts with live status, dependencies and per-part test results. */
   parts?: PartState[];
+  /** User-observable "できること" capability checklist (Daihon source-of-truth). */
+  capabilities?: CapabilityItem[];
+  /** Per-part micro progress reports emitted on every merge. */
+  progress_reports?: TaskProgressReport[];
   /** Explicit minor assumptions the overseer made while drafting the plan. */
   assumptions?: string[];
 }
@@ -523,6 +562,10 @@ export interface BrainSettings {
   api_effort: string;
   api_timeout_secs: number;
   fallback_to_deterministic: boolean;
+  /** Optional dedicated model for stuck diagnosis (defaults to overseer / Claude Opus). */
+  diagnosis_model?: string | null;
+  /** Optional dedicated model for parallel-race diff judgement (defaults to overseer / Claude Opus). */
+  judge_model?: string | null;
 }
 
 export interface WorkerSettings {
@@ -535,6 +578,8 @@ export interface WorkerSettings {
   agy_binary: string;
   agy_model: string | null;
   agy_effort: string | null;
+  /** Default worker for implementation tasks (`agy` = Gemini by default). */
+  default_implementer?: WorkerKind;
   enabled: WorkerKind[];
   timeout_secs: number;
 }
@@ -711,7 +756,14 @@ export type OrchestratorEvent =
   | { type: "active_agents_changed"; agents: ActiveAgent[] }
   | { type: "part_updated"; plan_id: string; part: PartState }
   | { type: "question_opened"; question: PendingQuestion }
-  | { type: "question_resolved"; question_id: string; project_id: string; answered_via: string };
+  | { type: "question_resolved"; question_id: string; project_id: string; answered_via: string }
+  | { type: "progress_report_added"; plan_id: string; report: TaskProgressReport }
+  | {
+      type: "capability_verify_requested";
+      plan_id: string;
+      scenario_id: string | null;
+      capability_ids: string[];
+    };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";
 
@@ -745,6 +797,7 @@ export interface KantokuApi {
     maxParallelWorkers?: number | null,
     requirePartApproval?: boolean | null,
   ): Promise<Plan>;
+  updatePlanCapabilities(planId: string, capabilities: CapabilityItem[]): Promise<Plan>;
   approvePart(planId: string, partKey: string): Promise<Plan>;
   requestPartRevision(planId: string, partKey: string, feedback: string): Promise<Plan>;
   getPartDiff(planId: string, partKey: string): Promise<string>;
@@ -804,6 +857,7 @@ export const tauriApi: KantokuApi = {
   getOverseerContext: (planId) => invoke("get_overseer_context", { planId }),
   updatePlanOptions: (planId, executionStrategy = null, maxParallelWorkers = null, requirePartApproval = null) =>
     invoke("update_plan_options", { planId, executionStrategy, maxParallelWorkers, requirePartApproval }),
+  updatePlanCapabilities: (planId, capabilities) => invoke("update_plan_capabilities", { planId, capabilities }),
   approvePart: (planId, partKey) => invoke("approve_part", { planId, partKey }),
   requestPartRevision: (planId, partKey, feedback) => invoke("request_part_revision", { planId, partKey, feedback }),
   getPartDiff: (planId, partKey) => invoke("get_part_diff", { planId, partKey }),

@@ -29,6 +29,7 @@ fn plan_request() -> PlanRequest {
         conversation: vec![],
         memories: vec![],
         daihon: None,
+        existing_capabilities: vec![],
         parallel_parts_mode: false,
     }
 }

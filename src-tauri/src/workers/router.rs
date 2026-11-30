@@ -34,6 +34,7 @@ pub struct RoutingDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRouter {
     enabled: Vec<WorkerKind>,
+    default_implementer: Option<WorkerKind>,
 }
 
 impl Default for WorkerRouter {
@@ -73,7 +74,17 @@ impl WorkerRouter {
         } else {
             enabled
         };
-        Self { enabled }
+        Self {
+            enabled,
+            default_implementer: None,
+        }
+    }
+
+    /// Prefer `worker` for implementation tasks (`TaskKind::Implement` / `Other`)
+    /// when it is enabled and no previous failure forces a fallback.
+    pub fn with_default_implementer(mut self, worker: WorkerKind) -> Self {
+        self.default_implementer = Some(worker);
+        self
     }
 
     pub fn route(&self, input: &RoutingInput<'_>) -> RoutingDecision {
@@ -84,7 +95,14 @@ impl WorkerRouter {
         let mut scores: BTreeMap<WorkerKind, i32> = WorkerKind::ALL.iter().map(|k| (*k, 0)).collect();
         let mut notes: Vec<String> = Vec::new();
 
-        if let Some(w) = kind_affinity(kind) {
+        if let Some(def_impl) = self
+            .default_implementer
+            .filter(|w| self.enabled.contains(w))
+            .filter(|_| matches!(kind, TaskKind::Implement | TaskKind::Other))
+        {
+            *scores.get_mut(&def_impl).unwrap() += 14;
+            notes.push(format!("既定の実装ワーカー設定 → {def_impl}"));
+        } else if let Some(w) = kind_affinity(kind) {
             *scores.get_mut(&w).unwrap() += 10;
             notes.push(format!("種別「{}」→ {w}（{}）", kind.label_ja(), w.strength_ja()));
         }

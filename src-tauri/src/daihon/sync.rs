@@ -155,14 +155,34 @@ impl DaihonClient {
 
         let scenarios = order_scenarios(read_scenarios(&self.project_root)?);
 
-        // 2. The plan continues / fixes an existing unpassed scenario.
-        let target = details
-            .target_scenario_id
-            .clone()
+        // 2. The plan continues / fixes an existing scenario (Daihon is source of truth;
+        //    existing scenario files with check items are NEVER overwritten).
+        let capability_scenario = details
+            .capabilities
+            .iter()
+            .find(|c| c.origin == crate::orchestrator::capabilities::CapabilityOrigin::Daihon)
+            .and_then(|c| c.daihon_scenario_id.clone());
+        let target = capability_scenario
             .filter(|id| scenarios.iter().any(|s| &s.id == id))
+            .or_else(|| {
+                details
+                    .target_scenario_id
+                    .clone()
+                    .filter(|id| scenarios.iter().any(|s| &s.id == id))
+            })
             .or_else(|| infer_target_scenario_for_plan(plan, &scenarios));
         if let Some(id) = target {
             if let Some(f) = files.iter().find(|f| f.id == id) {
+                // Only if the existing scenario has ZERO check items and the user
+                // approved proposed capabilities, append those approved checks without
+                // modifying existing frontmatter or body.
+                let existing_has_checks = scenarios
+                    .iter()
+                    .find(|s| s.id == id)
+                    .is_some_and(|s| s.steps.iter().any(|st| !st.checks.is_empty()));
+                if !existing_has_checks && !details.capabilities.is_empty() {
+                    let _ = append_approved_capabilities_to_empty_scenario(&f.path, &details.capabilities);
+                }
                 return Ok(self.result_for_existing(f, initialized, SyncOutcome::ReusedExisting));
             }
         }
@@ -584,6 +604,34 @@ pub fn render_scenario_markdown(
         .map(|c| one_line(c, 160).replace('`', "'"))
         .filter(|c| !c.is_empty())
         .collect();
+
+    // When the user reviewed & approved capability items ("できること"), write
+    // ONLY those approved items as the authoritative Daihon check items so
+    // Daihon TUI & watcher judge against user-observable capabilities.
+    if !details.capabilities.is_empty() {
+        out.push_str("\n### Step 1: できることチェックリスト\n- status: pending\n\n");
+        let mut next_idx = 1usize;
+        for cap in &details.capabilities {
+            let cid = cap.daihon_check_id.trim();
+            let cid = if cid.is_empty() {
+                format!("s1-c{next_idx}")
+            } else {
+                cid.to_string()
+            };
+            let mode = if cap.mode.eq_ignore_ascii_case("manual") {
+                "manual"
+            } else {
+                "auto"
+            };
+            let desc = one_line(&cap.title, 200);
+            if !desc.is_empty() {
+                out.push_str(&format!("- [ ] [{mode}] {cid}: {desc}\n"));
+                next_idx += 1;
+            }
+        }
+        return out;
+    }
+
     let last = steps.len();
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
@@ -599,6 +647,41 @@ pub fn render_scenario_markdown(
         }
     }
     out
+}
+
+/// Append user-approved capability checks ONLY to an existing scenario file
+/// that has zero check items (never alters existing frontmatter or body).
+fn append_approved_capabilities_to_empty_scenario(
+    path: &Path,
+    capabilities: &[crate::orchestrator::capabilities::CapabilityItem],
+) -> Result<()> {
+    let existing = std::fs::read_to_string(path).map_err(io_err(path))?;
+    let mut extra = String::new();
+    if !existing.ends_with('\n') {
+        extra.push('\n');
+    }
+    if !existing.contains("## ステップ") {
+        extra.push_str("\n## ステップ\n");
+    }
+    extra.push_str("\n### Step 1: できることチェックリスト\n- status: pending\n\n");
+    for (idx, cap) in capabilities.iter().enumerate() {
+        let cid = if cap.daihon_check_id.trim().is_empty() {
+            format!("s1-c{}", idx + 1)
+        } else {
+            cap.daihon_check_id.trim().to_string()
+        };
+        let mode = if cap.mode.eq_ignore_ascii_case("manual") {
+            "manual"
+        } else {
+            "auto"
+        };
+        let desc = one_line(&cap.title, 200);
+        if !desc.is_empty() {
+            extra.push_str(&format!("- [ ] [{mode}] {cid}: {desc}\n"));
+        }
+    }
+    let mut f = OpenOptions::new().append(true).open(path).map_err(io_err(path))?;
+    f.write_all(extra.as_bytes()).map_err(io_err(path))
 }
 
 /// `.daihon.toml` written when the `daihon` CLI is unavailable (mirrors

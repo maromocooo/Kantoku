@@ -20,8 +20,8 @@ use crate::memory::{
 use crate::models::{self, ModelCatalog};
 use crate::notify::{parse_ntfy_reply, NtfyClient, NtfyMessage, NtfyReplyCommand};
 use crate::orchestrator::{
-    clarify, ChatResponse, ClarificationAnswerInput, ExecutionStrategy, Intent, InvestigationRequest, NullSink,
-    Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext, PartDecisionSignal, PartStatus,
+    clarify, CapabilityItem, ChatResponse, ClarificationAnswerInput, ExecutionStrategy, Intent, InvestigationRequest,
+    NullSink, Orchestrator, OrchestratorConfig, OrchestratorEvent, OverseerContext, PartDecisionSignal, PartStatus,
     PendingQuestion, PlanDetails, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
@@ -721,6 +721,7 @@ impl AppState {
         }
         let proj_id = project.id.clone();
         let proj_name = project.name.clone();
+        let memory_for_bg = self.memory.clone();
         std::thread::spawn(move || {
             let _guard = active_agents.register(crate::active_agents::ActiveAgentSpec {
                 role: crate::active_agents::AgentRole::Daihon,
@@ -743,6 +744,7 @@ impl AppState {
             let client = DaihonClient::new(&root)
                 .with_binary(&binary)
                 .with_timeouts(std::time::Duration::from_secs(20), timeout);
+            let watch_started_at = chrono::Utc::now().to_rfc3339();
             let started = std::time::Instant::now();
             let logger_cb = logger.clone();
             let outcome = client.watch_with_progress(
@@ -772,6 +774,7 @@ impl AppState {
                     }
                 },
             );
+            let watch_ok = outcome.is_ok();
             let took = started.elapsed();
             match outcome {
                 Ok(o) => logger.log(
@@ -802,12 +805,51 @@ impl AppState {
                     headline: brief.headline(),
                     drift_warnings: fresh.drift_warnings.len(),
                 });
+                // Reconcile the project's active plan capabilities against the fresh Daihon snapshot.
+                let now = chrono::Utc::now().to_rfc3339();
+                let updated_plan = memory_for_bg.lock().ok().and_then(|s| {
+                    let p = s
+                        .list_plans(&proj_id)
+                        .ok()?
+                        .into_iter()
+                        .rev()
+                        .find(|p| p.status != "superseded")?;
+                    let mut d = PlanDetails::from_plan(&p);
+                    if d.capabilities.is_empty() {
+                        return None;
+                    }
+                    let target_sid = d.daihon_scenario_id.clone().or_else(|| d.target_scenario_id.clone());
+                    crate::orchestrator::capabilities::recompute_capability_statuses(
+                        &mut d.capabilities,
+                        &d.parts,
+                        Some(&fresh),
+                        target_sid.as_deref(),
+                        &now,
+                        watch_ok.then_some(watch_started_at.as_str()),
+                    );
+                    s.set_plan_details(&p.id, &d.to_json()).ok()?;
+                    s.get_plan(&p.id).ok()
+                });
+                if let Some(p) = updated_plan {
+                    sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
+                }
             }
             if let Ok(mut w) = watching_roots.lock() {
                 w.remove(&root_key);
             }
         });
         Ok(true)
+    }
+
+    pub fn update_plan_capabilities(
+        &self,
+        plan_id: &str,
+        capabilities: Vec<CapabilityItem>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        self.orchestrator(sink)?
+            .update_plan_capabilities(plan_id, capabilities)
+            .map_err(err)
     }
 
     pub fn get_active_plan(&self, project_id: &str) -> Result<Option<Plan>, String> {
@@ -1087,6 +1129,16 @@ pub fn update_plan_options(
 }
 
 #[tauri::command]
+pub fn update_plan_capabilities(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    plan_id: String,
+    capabilities: Vec<CapabilityItem>,
+) -> Result<Plan, String> {
+    state.update_plan_capabilities(&plan_id, capabilities, sink(&app))
+}
+
+#[tauri::command]
 pub fn approve_part(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1228,7 +1280,9 @@ pub async fn run_daihon_watch(
     scenario: Option<String>,
 ) -> Result<WatchOutcome, String> {
     use tauri::Manager;
-    let settings = app.state::<AppState>().settings()?;
+    let state = app.state::<AppState>();
+    let settings = state.settings()?;
+    let memory = state.memory.clone();
     let binary = settings.daihon_binary;
     let mut watch_env = Vec::new();
     let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
@@ -1238,7 +1292,10 @@ pub async fn run_daihon_watch(
         }
     }
     let root = crate::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
-    blocking(move || {
+    let root_for_reconcile = root.clone();
+    let binary_for_snap = binary.clone();
+    let watch_started_at = chrono::Utc::now().to_rfc3339();
+    let outcome = blocking(move || {
         DaihonClient::new(root)
             .with_binary(binary)
             .watch(&WatchOptions {
@@ -1248,7 +1305,69 @@ pub async fn run_daihon_watch(
             })
             .map_err(err)
     })
-    .await
+    .await?;
+
+    // Reconcile active plan capabilities for any project matching `project_root`.
+    let event_sink = sink(&app);
+    let root_norm = root_for_reconcile.clone();
+    let snap = blocking(move || {
+        Ok(DaihonClient::new(root_for_reconcile)
+            .with_binary(binary_for_snap)
+            .snapshot()
+            .ok())
+    })
+    .await;
+    if let Ok(Some(fresh)) = snap {
+        let now = chrono::Utc::now().to_rfc3339();
+        let updated_plans: Vec<Plan> = memory
+            .lock()
+            .ok()
+            .map(|s| {
+                let mut changed = Vec::new();
+                if let Ok(projects) = s.list_projects() {
+                    for proj in projects {
+                        let matches_root = proj
+                            .root_path
+                            .as_deref()
+                            .and_then(crate::normalize_dir_path)
+                            .map(|p| p == root_norm)
+                            .unwrap_or(false);
+                        if !matches_root {
+                            continue;
+                        }
+                        if let Ok(plans) = s.list_plans(&proj.id) {
+                            if let Some(p) = plans.into_iter().rev().find(|p| p.status != "superseded") {
+                                let mut d = PlanDetails::from_plan(&p);
+                                if d.capabilities.is_empty() {
+                                    continue;
+                                }
+                                let target_sid =
+                                    d.daihon_scenario_id.clone().or_else(|| d.target_scenario_id.clone());
+                                crate::orchestrator::capabilities::recompute_capability_statuses(
+                                    &mut d.capabilities,
+                                    &d.parts,
+                                    Some(&fresh),
+                                    target_sid.as_deref(),
+                                    &now,
+                                    Some(watch_started_at.as_str()),
+                                );
+                                if s.set_plan_details(&p.id, &d.to_json()).is_ok() {
+                                    if let Ok(fresh_plan) = s.get_plan(&p.id) {
+                                        changed.push(fresh_plan);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                changed
+            })
+            .unwrap_or_default();
+        for p in updated_plans {
+            event_sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
+        }
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]

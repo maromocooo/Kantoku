@@ -739,7 +739,7 @@ fn runtime_log_records_and_emits_orchestrator_worker_and_daihon_activity() {
     assert_eq!(outcome.plan.status, "completed", "{:?}", outcome.failure);
     let logs = state.get_runtime_logs();
     let msgs: Vec<&str> = logs.iter().map(|l| l.message.as_str()).collect();
-    assert!(msgs.iter().any(|m| m.starts_with("作業エージェント claude 起動: Step 1/3")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.starts_with("作業エージェント agy 起動: Step 1/3")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.starts_with("作業エージェント codex 完了: exit Some(0)")), "{msgs:?}");
     assert!(logs.iter().any(|l| l.source == "daihon" && l.message.starts_with("daihon: 状態取得完了")));
     assert!(logs.iter().any(|l| l.source == "verify" && l.message.starts_with("検証コマンドを")));

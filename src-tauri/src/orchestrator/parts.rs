@@ -88,6 +88,9 @@ pub struct PartState {
     /// Computed topological wave (0 = no dependencies, 1 = depends on wave 0, ...).
     pub wave: usize,
     pub depends_on: Vec<String>,
+    /// Required link to one or more Daihon check IDs (`daihon_check_id`) that this part implements.
+    #[serde(default)]
+    pub capability_ids: Vec<String>,
     pub acceptance_criteria: Vec<String>,
     pub verification_commands: Vec<String>,
     pub status: PartStatus,
@@ -96,6 +99,15 @@ pub struct PartState {
     pub branch_name: Option<String>,
     pub attempts: u32,
     pub summary: Option<String>,
+    /// Worker's self-reported outcome (`KANTOKU_ACHIEVED:`).
+    #[serde(default)]
+    pub last_achieved: Option<String>,
+    /// Decisions the worker reported via `KANTOKU_DECISION:`.
+    #[serde(default)]
+    pub last_decisions: Vec<String>,
+    /// Spec changes/adjustments reported via `KANTOKU_SPEC_CHANGE:`.
+    #[serde(default)]
+    pub last_spec_changes: Vec<String>,
     pub changed_files: Vec<ChangedFile>,
     pub verification_results: Vec<VerificationResult>,
     pub review_feedback: Option<String>,
@@ -114,6 +126,7 @@ impl Default for PartState {
             title: String::new(),
             wave: 0,
             depends_on: Vec::new(),
+            capability_ids: Vec::new(),
             acceptance_criteria: Vec::new(),
             verification_commands: Vec::new(),
             status: PartStatus::Pending,
@@ -122,6 +135,9 @@ impl Default for PartState {
             branch_name: None,
             attempts: 0,
             summary: None,
+            last_achieved: None,
+            last_decisions: Vec::new(),
+            last_spec_changes: Vec::new(),
             changed_files: Vec::new(),
             verification_results: Vec::new(),
             review_feedback: None,
@@ -206,6 +222,15 @@ pub fn build_parts_from_drafts(steps: &[PlanStep], drafts: &[StepDraft]) -> Vec<
                         d.depends_on
                             .iter()
                             .map(|dep| sanitize_part_key(dep))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                capability_ids: draft
+                    .map(|d| {
+                        d.capability_ids
+                            .iter()
+                            .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect()
                     })
@@ -349,10 +374,12 @@ pub fn compute_waves(parts: &mut [PartState]) {
 }
 
 /// Focused worker prompt for developing (or revising) a single isolated part.
+#[allow(clippy::too_many_arguments)]
 pub fn build_part_worker_prompt(
     ctx: &OverseerContext,
     step: &PlanStep,
     part: &PartState,
+    targeted_capabilities: &[(String, String)],
     total_parts: usize,
     worker: WorkerKind,
     merged_prereqs: &[(String, String, String)],
@@ -366,6 +393,13 @@ pub fn build_part_worker_prompt(
     );
     out.push_str(&format!("## シナリオ全体の目標\n{}\n\n", ctx.approved_plan.goal));
     out.push_str(&format!("## 当初のユーザー要望\n{}\n\n", ctx.original_request.trim()));
+    if !targeted_capabilities.is_empty() {
+        out.push_str("## このパーツが担当する「できること」項目（Daihon 正本）\n");
+        for (cid, title) in targeted_capabilities {
+            out.push_str(&format!("- `{cid}`: {title}\n"));
+        }
+        out.push('\n');
+    }
     if let Some(d) = &ctx.daihon_focus {
         if d.scenario_id.is_some() {
             out.push_str(&format!("## Daihon の本筋\n{}\n\n", d.headline()));
@@ -424,6 +458,8 @@ pub fn build_part_worker_prompt(
          - 他の並列パーツとファイル衝突を避けるため、担当パーツ以外の不要なファイルは変更しないこと。\n\
          - このパーツ単体で意図どおり動くことを確かめる単体テストを必ず書き、実行して通すこと。\n\
          - 最後に 1 行で `KANTOKU_SUMMARY: <このパーツで実装・確認した要点を簡潔に（目安 80〜120 文字。1文目に結論、続けて主な成果物やテスト結果のみ。細かいファイル名の列挙は不要）>` を出力すること。\n\
+         - ユーザーができるようになったことを 1 行で `KANTOKU_ACHIEVED: <この作業でユーザーができるようになったこと（自己申告）>` として出力すること。\n\
+         - 作業中に自分で決めた設計・実装判断があれば `KANTOKU_DECISION: <決めたことと理由>`（複数行可）を、元の仕様から変えたこと・制約上の調整があれば `KANTOKU_SPEC_CHANGE: <変えた点と理由>`（複数行可）を必ず出力すること。\n\
          - このパーツ単体の自動検証コマンドがあれば `KANTOKU_VERIFY: <command>`、利用例があれば `KANTOKU_USAGE: <command>` を出力すること。\n\
          - 認証情報・実機デバイスの不足や仕様の重大な矛盾など、どうしてもユーザーの判断なしに進められない場合のみ、勝手に仮決めせず `KANTOKU_QUESTION: <ユーザーへの質問>`（任意で `KANTOKU_OPTIONS: 案A | 案B | 案C`）を出力して終了すること。\n",
     );

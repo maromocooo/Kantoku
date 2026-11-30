@@ -250,4 +250,155 @@ describe("PlanCard — parallel parts controls", () => {
     await user.click(screen.getByRole("button", { name: "順次実行" }));
     expect(onUpdateOptions).toHaveBeenCalledWith("sequential", 4, true);
   });
+
+  it("protects Daihon source-of-truth capabilities, highlights coverage gaps, and lets users edit proposed items", async () => {
+    const user = userEvent.setup();
+    const onUpdateCapabilities = vi.fn();
+    const base = makeParallelPlan(2);
+    const d = JSON.parse(base.details_json!);
+    d.parts[0].capability_ids = ["s1-c1"];
+    d.parts[1].capability_ids = ["s1-c1"];
+    d.capabilities = [
+      {
+        daihon_check_id: "s1-c1",
+        daihon_scenario_id: "remote-flow",
+        title: "他端末のアプリ一覧を出せる",
+        mode: "auto",
+        origin: "daihon",
+        status: "unstarted",
+      },
+      {
+        daihon_check_id: "s1-c2",
+        daihon_scenario_id: "remote-flow",
+        title: "キーボード入力を受け付ける",
+        mode: "manual",
+        origin: "daihon",
+        status: "unstarted",
+      },
+    ];
+    const daihonPlan: Plan = { ...base, status: "planning", details_json: JSON.stringify(d) };
+    const { rerender } = render(
+      <PlanCard plan={daihonPlan} onApprove={() => {}} onUpdateCapabilities={onUpdateCapabilities} />,
+    );
+
+    expect(screen.getByTestId("cap-origin-badge")).toHaveTextContent("Daihon 正本（保護・上書きしません）");
+    expect(screen.getByTestId("plan-capability-gap")).toHaveTextContent("s1-c2「キーボード入力を受け付ける」");
+    expect(screen.queryByLabelText("できること項目を追加")).not.toBeInTheDocument();
+
+    // Proposed items (when Daihon had no checks yet) ARE editable before approval.
+    d.capabilities = [
+      {
+        daihon_check_id: "s1-c1",
+        title: "初期提案項目",
+        mode: "auto",
+        origin: "proposed",
+        status: "unstarted",
+      },
+    ];
+    const proposedPlan: Plan = { ...base, status: "planning", details_json: JSON.stringify(d) };
+    rerender(<PlanCard plan={proposedPlan} onApprove={() => {}} onUpdateCapabilities={onUpdateCapabilities} />);
+
+    expect(screen.getByTestId("cap-origin-badge")).toHaveTextContent("提案候補（目通し・承認後に Daihon へ追記）");
+    await user.type(screen.getByLabelText("できること項目を追加"), "Command N で新しいウィンドウが開く");
+    await user.click(screen.getByRole("button", { name: "追加" }));
+    expect(onUpdateCapabilities).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ daihon_check_id: "s1-c1", title: "初期提案項目" }),
+        expect.objectContaining({
+          daihon_check_id: "s1-c2",
+          title: "Command N で新しいウィンドウが開く",
+          origin: "proposed",
+        }),
+      ]),
+    );
+  });
+});
+
+describe("PartsBoardView — Phase 1 capabilities, VerifyPending timer & self-report feed", () => {
+  it("opens on できること別 view, shows VerifyPending wait timer, highlights coverage gaps, and labels self-reports", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const base = makeParallelPlan(2);
+    const d = JSON.parse(base.details_json!);
+    const fortyFiveSecsAgo = new Date(Date.now() - 45_000).toISOString();
+    d.parts[0].status = "merged";
+    d.parts[0].capability_ids = ["s1-c1"];
+    d.parts[1].status = "merged";
+    d.parts[1].capability_ids = ["s1-c2"];
+    d.parts[1].last_achieved = "キーボード転送ハンドラを実装した";
+    d.capabilities = [
+      {
+        daihon_check_id: "s1-c1",
+        daihon_scenario_id: "seguito-flow",
+        title: "アプリ一覧を出せる",
+        mode: "auto",
+        origin: "daihon",
+        status: "passed",
+        last_verified_at: fortyFiveSecsAgo,
+      },
+      {
+        daihon_check_id: "s1-c2",
+        daihon_scenario_id: "seguito-flow",
+        title: "キーボード入力を受け付ける",
+        mode: "auto",
+        origin: "daihon",
+        status: "verify_pending",
+        verify_pending_since: fortyFiveSecsAgo,
+        verify_requested_at: fortyFiveSecsAgo,
+        last_linked_merge_at: fortyFiveSecsAgo,
+        needs_reverify: true,
+      },
+      {
+        daihon_check_id: "s1-c3",
+        daihon_scenario_id: "seguito-flow",
+        title: "Command N で新しいウィンドウを増やせる",
+        mode: "manual",
+        origin: "daihon",
+        status: "unstarted",
+      },
+    ];
+    d.progress_reports = [
+      {
+        id: "pr-1",
+        part_key: d.parts[1].part_key,
+        part_title: d.parts[1].title,
+        worker: "agy",
+        capability_ids: ["s1-c2"],
+        achieved_self_report: "キーボード入力イベントの転送処理を実装した",
+        decisions: ["キーリピート間隔は OS 既定値をそのまま使う"],
+        spec_changes: ["修飾キー単独押下は送らない仕様に調整した"],
+        created_at: fortyFiveSecsAgo,
+      },
+    ];
+    base.details_json = JSON.stringify(d);
+    api.data.plans.push(base);
+
+    render(<PartsBoardView api={api} project={project} />);
+
+    // Defaults to 「できること別」 when capabilities exist.
+    const board = await screen.findByTestId("capabilities-board");
+    expect(board).toBeInTheDocument();
+
+    // Unassigned capability is highlighted as a coverage gap ("抜け").
+    const gapBanner = screen.getByTestId("capability-gap-banner");
+    expect(gapBanner).toHaveTextContent("抜けている項目（どのタスクにも未割当）が 1 件あります");
+    expect(gapBanner).toHaveTextContent("s1-c3「Command N で新しいウィンドウを増やせる」");
+
+    // Passed vs VerifyPending cards are clearly distinct, with elapsed timer on VerifyPending.
+    const capCards = screen.getAllByTestId("capability-card");
+    const c1 = capCards.find((el) => el.getAttribute("data-check-id") === "s1-c1")!;
+    const c2 = capCards.find((el) => el.getAttribute("data-check-id") === "s1-c2")!;
+    expect(within(c1).getByTestId("capability-status-pill")).toHaveTextContent("通った（Daihon 検証済み）");
+    expect(within(c2).getByTestId("capability-status-pill")).toHaveTextContent("検証待ち（Daihon 未検証）");
+    const timer = within(c2).getByTestId("cap-verify-timer");
+    expect(timer).toHaveTextContent("Daihon 監視役へ即時検証を依頼済み");
+    expect(timer).toHaveTextContent(/検証待ち経過 \d+秒/);
+
+    // Micro progress feed clearly marks worker output as 自己申告 alongside decisions & spec changes.
+    const feed = screen.getByTestId("progress-reports-feed");
+    expect(within(feed).getByTestId("self-report-badge")).toHaveTextContent("実装ワーカーの自己申告");
+    expect(feed).toHaveTextContent("キーボード入力イベントの転送処理を実装した");
+    expect(feed).toHaveTextContent("キーリピート間隔は OS 既定値をそのまま使う");
+    expect(feed).toHaveTextContent("修飾キー単独押下は送らない仕様に調整した");
+  });
 });

@@ -1,6 +1,31 @@
 import { useId, useState, type ReactNode } from "react";
-import { Check, Eye, GitBranch, Info, Layers, Loader2, Play, RotateCcw, Server, ShieldCheck, Workflow, X } from "lucide-react";
-import { planDetails, type ExecutionStrategy, type PartState, type Plan, type PlanStep } from "../api";
+import {
+  AlertTriangle,
+  Check,
+  Eye,
+  GitBranch,
+  Info,
+  Layers,
+  ListChecks,
+  Loader2,
+  Lock,
+  Play,
+  Plus,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  Trash2,
+  Workflow,
+  X,
+} from "lucide-react";
+import {
+  planDetails,
+  type CapabilityItem,
+  type ExecutionStrategy,
+  type PartState,
+  type Plan,
+  type PlanStep,
+} from "../api";
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
 import Markdown, { inline } from "./Markdown";
@@ -144,6 +169,8 @@ interface Props {
     maxParallelWorkers: number,
     requirePartApproval: boolean,
   ) => void;
+  /** Update proposed capability checklist items before approval (Daihon items are read-only). */
+  onUpdateCapabilities?: (capabilities: CapabilityItem[]) => void;
   updatingOptions?: boolean;
   /** Jump to the full Parts Board view. */
   onOpenPartsBoard?: () => void;
@@ -187,11 +214,15 @@ export default function PlanCard({
   runnerMode,
   daihonAutoSync = false,
   onUpdateOptions,
+  onUpdateCapabilities,
   updatingOptions = false,
   onOpenPartsBoard,
 }: Props) {
+  const [newCapTitle, setNewCapTitle] = useState("");
+  const [newCapMode, setNewCapMode] = useState<"auto" | "manual">("auto");
   const details = planDetails(plan);
   const linked = details.daihon_scenario_id ?? null;
+  const capabilities = details.capabilities ?? [];
   const commands: PlannedCommand[] = [
     ...(details.verification_commands ?? []).map((command) => ({ command, kind: "verify" as const })),
     ...(details.usage_commands ?? []).map((command) => ({ command, kind: "usage" as const })),
@@ -206,6 +237,48 @@ export default function PlanCard({
   const requireApproval = details.require_part_approval ?? false;
   const waves = isParallel ? groupPartsByWave(parts) : [];
   const reviewPendingCount = parts.filter((p) => p.status === "review_pending").length;
+
+  const assignedCapIds = new Set(parts.flatMap((pt) => pt.capability_ids ?? []));
+  const unassignedCaps =
+    parts.length > 0 ? capabilities.filter((c) => !assignedCapIds.has(c.daihon_check_id)) : [];
+  const hasDaihonAuthoritative = capabilities.some((c) => c.origin === "daihon");
+  const canEditProposed = waiting && Boolean(onUpdateCapabilities) && !hasDaihonAuthoritative;
+
+  function nextProposedCheckId(list: CapabilityItem[]): string {
+    const existing = new Set(list.map((c) => c.daihon_check_id));
+    let idx = list.length + 1;
+    while (existing.has(`s1-c${idx}`)) idx += 1;
+    return `s1-c${idx}`;
+  }
+
+  function handleAddProposed() {
+    const title = newCapTitle.trim();
+    if (!title || !onUpdateCapabilities) return;
+    const next: CapabilityItem[] = [
+      ...capabilities,
+      {
+        daihon_check_id: nextProposedCheckId(capabilities),
+        daihon_scenario_id: null,
+        title,
+        mode: newCapMode,
+        origin: "proposed",
+        status: "unstarted",
+      },
+    ];
+    setNewCapTitle("");
+    onUpdateCapabilities(next);
+  }
+
+  function handleUpdateProposed(checkId: string, patch: Partial<CapabilityItem>) {
+    if (!onUpdateCapabilities) return;
+    const next = capabilities.map((c) => (c.daihon_check_id === checkId ? { ...c, ...patch } : c));
+    onUpdateCapabilities(next);
+  }
+
+  function handleRemoveProposed(checkId: string) {
+    if (!onUpdateCapabilities) return;
+    onUpdateCapabilities(capabilities.filter((c) => c.daihon_check_id !== checkId));
+  }
   return (
     <section className={`plan-card status-${plan.status}`} aria-label="プラン承認カード" data-plan-status={plan.status}>
       <header className="plan-card-head">
@@ -243,6 +316,140 @@ export default function PlanCard({
               <li key={i}>{inline(a)}</li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {capabilities.length > 0 && (
+        <div className="plan-capabilities" data-testid="plan-capabilities">
+          <div className="plan-capabilities-head">
+            <span className="label">
+              <ListChecks size={13} aria-hidden="true" />
+              「できること」チェックリスト（全 {capabilities.length} 項目）
+            </span>
+            {hasDaihonAuthoritative ? (
+              <span className="cap-origin-pill origin-daihon" data-testid="cap-origin-badge">
+                <Lock size={11} aria-hidden="true" /> Daihon 正本（保護・上書きしません）
+              </span>
+            ) : (
+              <span className="cap-origin-pill origin-proposed" data-testid="cap-origin-badge">
+                提案候補（目通し・承認後に Daihon へ追記）
+              </span>
+            )}
+          </div>
+          {unassignedCaps.length > 0 && (
+            <div className="cap-gap-banner" role="status" data-testid="plan-capability-gap">
+              <AlertTriangle size={13} aria-hidden="true" />
+              <span>
+                抜け（どのパーツにも未割当）が {unassignedCaps.length} 件あります:{" "}
+                {unassignedCaps.map((c) => `${c.daihon_check_id}「${c.title}」`).join(" / ")}
+              </span>
+            </div>
+          )}
+          <ul className="plan-cap-list">
+            {capabilities.map((cap) => {
+              const isUnassigned = parts.length > 0 && !assignedCapIds.has(cap.daihon_check_id);
+              const linkedParts = parts.filter((pt) => (pt.capability_ids ?? []).includes(cap.daihon_check_id));
+              return (
+                <li
+                  key={cap.daihon_check_id}
+                  className={`plan-cap-row${isUnassigned ? " is-gap" : ""}`}
+                  data-testid="plan-cap-row"
+                  data-check-id={cap.daihon_check_id}
+                >
+                  <code className="cap-id-chip">{cap.daihon_check_id}</code>
+                  <span className={`cap-mode-chip mode-${cap.mode}`}>
+                    {cap.mode === "manual" ? "手動確認" : "自動検証"}
+                  </span>
+                  {canEditProposed && cap.origin === "proposed" ? (
+                    <>
+                      <input
+                        type="text"
+                        className="cap-title-input"
+                        aria-label={`${cap.daihon_check_id} の内容`}
+                        defaultValue={cap.title}
+                        disabled={updatingOptions}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v && v !== cap.title) handleUpdateProposed(cap.daihon_check_id, { title: v });
+                        }}
+                      />
+                      <select
+                        aria-label={`${cap.daihon_check_id} の検証方式`}
+                        className="cap-mode-select"
+                        value={cap.mode === "manual" ? "manual" : "auto"}
+                        disabled={updatingOptions}
+                        onChange={(e) =>
+                          handleUpdateProposed(cap.daihon_check_id, { mode: e.target.value })
+                        }
+                      >
+                        <option value="auto">auto</option>
+                        <option value="manual">manual</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="icon-btn sm"
+                        aria-label={`${cap.daihon_check_id} を削除`}
+                        disabled={updatingOptions || capabilities.length <= 1}
+                        onClick={() => handleRemoveProposed(cap.daihon_check_id)}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                      </button>
+                    </>
+                  ) : (
+                    <span className="cap-title-text">{inline(cap.title)}</span>
+                  )}
+                  {isUnassigned ? (
+                    <span className="cap-gap-pill">抜け（未割当）</span>
+                  ) : (
+                    linkedParts.length > 0 && (
+                      <span className="cap-linked-parts">
+                        {linkedParts.map((pt) => (
+                          <code key={pt.part_key} className="cap-part-ref">
+                            {pt.part_key}
+                          </code>
+                        ))}
+                      </span>
+                    )
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {canEditProposed && (
+            <div className="plan-cap-add">
+              <input
+                type="text"
+                value={newCapTitle}
+                onChange={(e) => setNewCapTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddProposed();
+                  }
+                }}
+                placeholder="「できること」候補を追加（例: キーボード入力を受け付ける）"
+                aria-label="できること項目を追加"
+                disabled={updatingOptions}
+              />
+              <select
+                aria-label="追加項目の検証方式"
+                value={newCapMode}
+                disabled={updatingOptions}
+                onChange={(e) => setNewCapMode(e.target.value === "manual" ? "manual" : "auto")}
+              >
+                <option value="auto">auto</option>
+                <option value="manual">manual</option>
+              </select>
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={updatingOptions || !newCapTitle.trim()}
+                onClick={handleAddProposed}
+              >
+                <Plus size={12} aria-hidden="true" /> 追加
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -361,6 +568,15 @@ export default function PlanCard({
                           </span>
                         </div>
                         <div className="plan-part-tile-title">{inline(part.title)}</div>
+                        {part.capability_ids && part.capability_ids.length > 0 && (
+                          <div className="plan-part-caps" aria-label="対応するできること">
+                            {part.capability_ids.map((cid) => (
+                              <code key={cid} className="cap-id-chip sm">
+                                {cid}
+                              </code>
+                            ))}
+                          </div>
+                        )}
                         {scope && <p className="plan-part-tile-desc">{scope}</p>}
                         <div className="plan-part-tile-meta">
                           <AgentBadge agent={part.assigned_agent} />

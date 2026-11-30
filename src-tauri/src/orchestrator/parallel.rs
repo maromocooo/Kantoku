@@ -19,17 +19,20 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::json;
 
+use super::capabilities::{self, TaskProgressReport};
 use super::parts::{
     build_conflict_resolution_prompt, build_part_worker_prompt, PartState, PartStatus,
 };
 use super::{verify, Orchestrator, OrchestratorError, OrchestratorEvent, PlanDetails, PlanStatus, Result};
 use crate::active_agents::{ActiveAgentSpec, AgentRole};
+use crate::daihon::{DaihonClient, SnapshotMode};
 use crate::llm::VerificationResult;
-use crate::memory::{ChangedFile, NewWorkerRun, Plan, PlanStep, StepUpdate, WorkerRunCompletion};
+use crate::memory::{ChangedFile, NewDecision, NewWorkerRun, Plan, PlanStep, StepUpdate, WorkerRunCompletion};
 use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel};
 use crate::workers::worktree::{self, MergeOutcome, PartWorktree};
-use crate::workers::{run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerTask};
+use crate::workers::{run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerTask};
+use uuid::Uuid;
 
 struct PartWorkerDone {
     part_key: String,
@@ -37,7 +40,7 @@ struct PartWorkerDone {
 }
 
 enum PartWorkerOutcome {
-    Verified(PartVerified),
+    Verified(Box<PartVerified>),
     NeedsInput(Box<PartNeedsInput>),
     Failed(Box<PartFailed>),
 }
@@ -52,6 +55,9 @@ struct PartNeedsInput {
 
 struct PartVerified {
     summary: String,
+    achieved: Option<String>,
+    decisions: Vec<String>,
+    spec_changes: Vec<String>,
     changed_files: Vec<ChangedFile>,
     verification_results: Vec<VerificationResult>,
     worktree: PartWorktree,
@@ -85,6 +91,21 @@ impl Orchestrator {
                 })?;
             f(part);
             let snapshot = part.clone();
+            if !d.capabilities.is_empty() {
+                let target_sid = d
+                    .daihon_scenario_id
+                    .clone()
+                    .or_else(|| d.target_scenario_id.clone());
+                let now = Utc::now().to_rfc3339();
+                capabilities::recompute_capability_statuses(
+                    &mut d.capabilities,
+                    &d.parts,
+                    None,
+                    target_sid.as_deref(),
+                    &now,
+                    None,
+                );
+            }
             s.set_plan_details(plan_id, &d.to_json())?;
             let fresh = s.get_plan(plan_id)?;
             Ok((fresh, snapshot))
@@ -263,6 +284,19 @@ impl Orchestrator {
                             )
                         })
                         .collect();
+                    let targeted_capabilities: Vec<(String, String)> = running_part
+                        .capability_ids
+                        .iter()
+                        .map(|cid| {
+                            let title = current_details
+                                .capabilities
+                                .iter()
+                                .find(|c| c.daihon_check_id == *cid)
+                                .map(|c| c.title.clone())
+                                .unwrap_or_else(|| cid.clone());
+                            (cid.clone(), title)
+                        })
+                        .collect();
                     let ctx = self.overseer_context(&plan.id)?;
                     let plan_id = plan.id.clone();
                     let project_id = plan.project_id.clone();
@@ -280,6 +314,7 @@ impl Orchestrator {
                             &ctx,
                             &step,
                             running_part,
+                            &targeted_capabilities,
                             total_parts,
                             &merged_prereqs,
                         );
@@ -381,6 +416,9 @@ impl Orchestrator {
                 let (plan, part) = self.mutate_part(plan_id, &done.part_key, |p| {
                     p.status = next_status;
                     p.summary = Some(ok.summary.clone());
+                    p.last_achieved = ok.achieved.clone();
+                    p.last_decisions = ok.decisions.clone();
+                    p.last_spec_changes = ok.spec_changes.clone();
                     p.changed_files = ok.changed_files.clone();
                     p.verification_results = ok.verification_results.clone();
                     p.attempts = ok.attempts;
@@ -495,10 +533,11 @@ impl Orchestrator {
         ctx: &super::OverseerContext,
         step: &PlanStep,
         mut part: PartState,
+        targeted_capabilities: &[(String, String)],
         total_parts: usize,
         merged_prereqs: &[(String, String, String)],
     ) -> PartWorkerOutcome {
-        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let router = self.worker_router();
         let kind = step.kind.as_deref().and_then(TaskKind::parse);
         let mut worker = step
             .assigned_agent
@@ -577,6 +616,7 @@ impl Orchestrator {
                 ctx,
                 step,
                 &part,
+                targeted_capabilities,
                 total_parts,
                 worker,
                 merged_prereqs,
@@ -768,17 +808,20 @@ impl Orchestrator {
                 .collect();
             if failed_cmds.is_empty() {
                 part.attempts = attempts;
-                return PartWorkerOutcome::Verified(PartVerified {
+                return PartWorkerOutcome::Verified(Box::new(PartVerified {
                     summary: if summary.trim().is_empty() {
                         format!("パーツ「{}」を実装し単体テストを通過しました", part.title)
                     } else {
                         summary
                     },
+                    achieved: result.markers.achieved.clone(),
+                    decisions: result.markers.decisions.clone(),
+                    spec_changes: result.markers.spec_changes.clone(),
                     changed_files: accumulated_changes,
                     verification_results: vresults,
                     worktree: wt,
                     attempts,
-                });
+                }));
             }
 
             if round < max_rounds {
@@ -831,7 +874,7 @@ impl Orchestrator {
         match worktree::merge_part_worktree(root, wt, &part.part_key) {
             Ok(MergeOutcome::Merged { .. }) | Ok(MergeOutcome::NoChanges) => {
                 worktree::cleanup_part_worktree(root, wt);
-                self.mark_part_merged(plan, session_id, part, total_parts)?;
+                self.mark_part_merged(plan, root, session_id, part, total_parts)?;
             }
             Ok(MergeOutcome::Conflict { files, detail }) => {
                 self.logger.warn(
@@ -846,7 +889,7 @@ impl Orchestrator {
                 match resolved {
                     Ok(()) => {
                         worktree::cleanup_part_worktree(root, wt);
-                        self.mark_part_merged(plan, session_id, part, total_parts)?;
+                        self.mark_part_merged(plan, root, session_id, part, total_parts)?;
                     }
                     Err(e) => {
                         worktree::abort_merge(root);
@@ -924,16 +967,114 @@ impl Orchestrator {
         Ok(())
     }
 
-    fn mark_part_merged(&self, plan: &Plan, session_id: &str, part: &PartState, total_parts: usize) -> Result<()> {
+    fn mark_part_merged(
+        &self,
+        plan: &Plan,
+        root: &Path,
+        session_id: &str,
+        part: &PartState,
+        total_parts: usize,
+    ) -> Result<()> {
+        let merged_at = Utc::now().to_rfc3339();
         let summary = part
             .summary
             .clone()
             .unwrap_or_else(|| format!("パーツ「{}」を統合しました", part.title));
-        let (fresh_plan, _) = self.mutate_part(&plan.id, &part.part_key, |p| {
-            p.status = PartStatus::Merged;
-            p.worktree_path = None;
-            p.finished_at = Some(Utc::now().to_rfc3339());
+        let achieved_self_report = part
+            .last_achieved
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| summary.clone());
+        let report = TaskProgressReport {
+            id: format!("rep-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            part_key: part.part_key.clone(),
+            part_title: part.title.clone(),
+            worker: part.assigned_agent.clone(),
+            capability_ids: part.capability_ids.clone(),
+            achieved_self_report,
+            decisions: part.last_decisions.clone(),
+            spec_changes: part.last_spec_changes.clone(),
+            created_at: merged_at.clone(),
+        };
+
+        // Fast file-based Daihon snapshot for status recomputation (never fakes Passed;
+        // stale passes from before `merged_at` are rejected and reverted to VerifyPending).
+        let snap = DaihonClient::new(root)
+            .with_mode(SnapshotMode::FilesOnly)
+            .snapshot()
+            .ok();
+
+        let (fresh_plan, updated_part, updated_caps, target_sid, needs_verify_ids) = self.db(|s| {
+            let p = s.get_plan(&plan.id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            let mut snap_part = part.clone();
+            if let Some(pt) = d.parts.iter_mut().find(|pt| pt.part_key == part.part_key) {
+                pt.status = PartStatus::Merged;
+                pt.worktree_path = None;
+                pt.finished_at = Some(merged_at.clone());
+                snap_part = pt.clone();
+            }
+            let target_sid = d
+                .daihon_scenario_id
+                .clone()
+                .or_else(|| d.target_scenario_id.clone());
+            // Invalidate any previously Passed capability linked to this newly merged part
+            // so it reverts to VerifyPending until Daihon re-verifies it.
+            capabilities::mark_linked_capabilities_merged(&mut d.capabilities, &part.capability_ids, &merged_at);
+            let needs_verify = capabilities::recompute_capability_statuses(
+                &mut d.capabilities,
+                &d.parts,
+                snap.as_ref(),
+                target_sid.as_deref(),
+                &merged_at,
+                None,
+            );
+            d.progress_reports.push(report.clone());
+            let caps_clone = d.capabilities.clone();
+            s.set_plan_details(&plan.id, &d.to_json())?;
+            let fresh = s.get_plan(&plan.id)?;
+            Ok((fresh, snap_part, caps_clone, target_sid, needs_verify))
         })?;
+
+        self.emit(OrchestratorEvent::PartUpdated {
+            plan_id: plan.id.clone(),
+            part: updated_part,
+        });
+        self.emit(OrchestratorEvent::ProgressReportAdded {
+            plan_id: plan.id.clone(),
+            report: report.clone(),
+        });
+        self.emit(OrchestratorEvent::PlanUpdated { plan: fresh_plan.clone() });
+
+        // Persist worker's autonomous design decisions into long-term project memory.
+        if !report.decisions.is_empty() {
+            let source_ref = format!("part:{}:{}", plan.id, part.part_key);
+            let _ = self.db(|s| {
+                for dec in &report.decisions {
+                    let title: String = dec.chars().take(60).collect();
+                    let _ = s.record_decision(NewDecision {
+                        project_id: plan.project_id.clone(),
+                        session_id: Some(session_id.to_string()),
+                        title,
+                        conclusion: dec.clone(),
+                        rationale: Some(format!(
+                            "パーツ「{}」（{}）の作業中にエージェントが自律判断",
+                            part.title,
+                            part.assigned_agent.as_deref().unwrap_or("-")
+                        )),
+                        tradeoffs: None,
+                        source_ref: Some(source_ref.clone()),
+                    });
+                }
+                Ok(())
+            });
+        }
+
+        // Write human-readable & machine-readable progress logs under `.kantoku/reports/`
+        // (excluded via `.git/info/exclude` so git status stays clean).
+        worktree::ensure_git_exclude(root);
+        let _ = capabilities::append_progress_report_files(root, &fresh_plan, &report, &updated_caps);
+
         if let Some(step) = fresh_plan.steps.iter().find(|s| s.id == part.step_id) {
             self.db(|s| {
                 s.update_step(
@@ -965,15 +1106,15 @@ impl Orchestrator {
             &format!("パーツ「{}」（`{}`）を統合 ({merged_count}/{total_parts})", part.title, part.part_key),
             Some(json!({"part_key": part.part_key, "merged": merged_count, "total": total_parts})),
         )?;
-        self.post(
-            session_id,
-            "progress",
-            &format!(
-                "🧩✔️ パーツ「{}」完了・統合済み（{merged_count}/{total_parts}）: {summary}",
-                part.title
-            ),
-        )?;
+        let chat_report = capabilities::render_progress_report_chat(&report, &updated_caps, merged_count, total_parts);
+        self.post(session_id, "progress", &chat_report)?;
         self.persist_context(&plan.id)?;
+
+        // Immediately request Daihon verification for any capability that just reached
+        // VerifyPending (without waiting for the rest of the plan or periodic watch).
+        if !needs_verify_ids.is_empty() {
+            self.request_immediate_daihon_verification(&plan.id, root, target_sid, needs_verify_ids);
+        }
         Ok(())
     }
 
@@ -1007,6 +1148,18 @@ impl Orchestrator {
             }
             if d.execution_strategy == super::parts::ExecutionStrategy::ParallelParts && d.parts.is_empty() {
                 d.parts = super::parts::synthesize_parts_from_steps(&p.steps);
+                if !d.capabilities.is_empty() {
+                    let all_cap_ids: Vec<String> = d
+                        .capabilities
+                        .iter()
+                        .map(|c| c.daihon_check_id.clone())
+                        .collect();
+                    for part in &mut d.parts {
+                        if part.capability_ids.is_empty() {
+                            part.capability_ids = all_cap_ids.clone();
+                        }
+                    }
+                }
             }
             s.set_plan_details(plan_id, &d.to_json())?;
             s.get_plan(plan_id)

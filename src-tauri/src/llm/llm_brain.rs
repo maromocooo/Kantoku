@@ -170,6 +170,16 @@ fn conversation_section(c: &[(String, String)]) -> String {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct CapabilityWire {
+    daihon_check_id: String,
+    #[serde(alias = "id")]
+    alt_id: String,
+    title: String,
+    mode: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct StepWire {
     title: String,
     kind: String,
@@ -178,6 +188,7 @@ struct StepWire {
     recommended_worker: String,
     part_key: Option<String>,
     depends_on: Vec<String>,
+    capability_ids: Vec<String>,
     acceptance_criteria: Vec<String>,
     verification_commands: Vec<CommandWire>,
 }
@@ -188,6 +199,7 @@ struct PlanWire {
     goal: String,
     summary: String,
     approach: String,
+    capabilities: Vec<CapabilityWire>,
     steps: Vec<StepWire>,
     verification_commands: Vec<CommandWire>,
     usage_commands: Vec<CommandWire>,
@@ -296,10 +308,14 @@ pub(crate) const PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プ
 
 pub(crate) const PARALLEL_PARTS_PLAN_SCHEMA: &str = r#"{"goal": "短い目標", "summary": "プランの要約",
  "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### パーツ分割の方針` `### 構成` `### 統合とシナリオ検証`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。参照した記憶があれば出典付きで言及",
+ "capabilities": [{"daihon_check_id": "s1-c1（既存の Daihon チェック項目がある場合はその ID をそのまま使う）",
+                   "title": "ユーザーが実際に触って確かめられる『できること』（例: キーボード入力を受け付ける）",
+                   "mode": "auto|manual"}],
  "steps": [{"part_key": "短い英小文字kebab-caseのパーツID（例: audio-capture）",
             "title": "何を作るパーツか一目でわかる具体的な日本語タイトル（『コア実装』のような抽象名ではなく具体的な機能・画面・モジュール名）",
             "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
             "depends_on": ["このパーツ開始前に完了・統合が必要な前提パーツの part_key（独立していれば空配列 []）"],
+            "capability_ids": ["このパーツが貢献する capabilities の daihon_check_id（必ず1つ以上）"],
             "instructions": "冒頭1文で『このパーツで何を作り・何ができるようになるか』を人間向けに明記し、続けて作業エージェントへの具体的な実装・単体テスト手順を書く",
             "expected_paths": ["他パーツと極力重複しない変更ファイル範囲の glob"],
             "acceptance_criteria": ["ユーザーがパーツ承認時に『これが満たされていればOK』と判断できる具体的な確認観点（箇条書き）"],
@@ -370,28 +386,43 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
     }
 
     fn plan(&self, req: &PlanRequest) -> BrainResult<PlanDraft> {
+        let cap_section = if req.existing_capabilities.is_empty() {
+            "（Daihon にまだチェック項目がありません。ユーザーが実際に触って確かめられる『できること』チェックリスト候補を capabilities に `s1-c1`, `s1-c2` ... で提案してください）".to_string()
+        } else {
+            let lines: Vec<String> = req
+                .existing_capabilities
+                .iter()
+                .map(|c| format!("- `{}` [{}]: {}", c.daihon_check_id, c.mode, c.title))
+                .collect();
+            format!(
+                "以下は Daihon 正本のチェック項目です（変更・削除禁止）。すべてのステップの `capability_ids` は必ずこの ID のいずれかへ紐づけ、抜けが出ないようにしてください:\n{}",
+                lines.join("\n")
+            )
+        };
         let user = format!(
-            "## プロジェクト\n{} (root: {})\n\n## ユーザーの要望（原文）\n{}\n\n## 直近の会話\n{}\n\n## 関連する記憶（出典付き）\n{}\n\n## Daihon の状態\n{}",
+            "## プロジェクト\n{} (root: {})\n\n## ユーザーの要望（原文）\n{}\n\n## 直近の会話\n{}\n\n## 関連する記憶（出典付き）\n{}\n\n## Daihon の状態\n{}\n\n## できることチェックリスト（Daihon 正本）\n{}",
             req.project_name,
             req.project_root.as_deref().unwrap_or("未設定"),
             req.request,
             conversation_section(&req.conversation),
             memories_section(&req.memories),
             daihon_section(&req.daihon),
+            cap_section,
         );
         let (task, schema) = if req.parallel_parts_mode {
             (
                 "要望・シナリオをすぐ実装せず、責務が明確で単体テスト可能な「パーツ（部品）」へ自動で細かく分割した並列開発プランを作成してください。\
                  パーツの数に上限は設けません（シナリオの規模に応じて必要なだけ細かく分割してよい）。\
                  独立して開発できるパーツ同士は depends_on を空（または共通基盤のみ）にして並列開発しやすくし、ファイル範囲（expected_paths）が他パーツと衝突しないよう配慮してください。\
-                 各パーツに part_key・depends_on・acceptance_criteria（意図どおりか判断する基準）・verification_commands（そのパーツ単体のテストコマンド）・推奨作業エージェント（設計/複雑実装→claude、テスト/検証/修正→codex、定型/ドキュメント/調査→agy）を必ず付けてください。\
+                 各パーツは必ず1つ以上の「できること」項目（capability_ids = daihon_check_id）へ紐づけ、抜けがないようにしてください。\
+                 各パーツに part_key・depends_on・capability_ids・acceptance_criteria（意図どおりか判断する基準）・verification_commands（そのパーツ単体のテストコマンド）・推奨作業エージェント（設計→claude、実装既定→agy、テスト/検証/修正→codex、ドキュメント/調査→agy）を必ず付けてください。\
                  全パーツ統合後の検証コマンドはトップレベルの verification_commands に書き、Daihon に未達シナリオがあればその開通を本筋にしてください。",
                 PARALLEL_PARTS_PLAN_SCHEMA,
             )
         } else {
             (
                 "要望をすぐ実装せず、実装方針と 2〜6 個のステップから成るプランを作成してください。\
-                 各ステップには推奨作業エージェント（設計・複雑な実装→claude、テスト・検証・修正→codex、定型・ドキュメント・調査→agy）を付けます。\
+                 各ステップには推奨作業エージェント（設計→claude、実装既定→agy、テスト・検証・修正→codex、定型・ドキュメント・調査→agy）を付けます。\
                  過去の決定や他プロジェクトの判断を使う場合は、どのプロジェクトのどの記録かを明記してください。\
                  Daihon に未達シナリオがあれば、その停止ステップの開通を本筋にしてください。",
                 PLAN_SCHEMA,
@@ -404,6 +435,31 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             .into_iter()
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
             .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .collect();
+        let capabilities: Vec<CapabilityDraft> = w
+            .capabilities
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| !c.title.trim().is_empty())
+            .map(|(idx, c)| {
+                let raw_id = if !c.daihon_check_id.trim().is_empty() {
+                    c.daihon_check_id.trim().to_string()
+                } else if !c.alt_id.trim().is_empty() {
+                    c.alt_id.trim().to_string()
+                } else {
+                    format!("s1-c{}", idx + 1)
+                };
+                let mode = if c.mode.trim().eq_ignore_ascii_case("manual") {
+                    "manual".into()
+                } else {
+                    "auto".into()
+                };
+                CapabilityDraft {
+                    daihon_check_id: raw_id,
+                    title: c.title.trim().to_string(),
+                    mode,
+                }
+            })
             .collect();
         let steps: Vec<StepDraft> = w
             .steps
@@ -423,6 +479,12 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
                     recommended_worker: WorkerKind::parse(&s.recommended_worker),
                     part_key: s.part_key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
                     depends_on: s.depends_on,
+                    capability_ids: s
+                        .capability_ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty())
+                        .collect(),
                     acceptance_criteria: s.acceptance_criteria,
                     verification_commands: part_verify,
                 }
@@ -453,6 +515,7 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            capabilities,
         })
     }
 
@@ -655,6 +718,7 @@ mod tests {
             conversation: vec![],
             memories: vec![],
             daihon: None,
+            existing_capabilities: vec![],
             parallel_parts_mode: false,
         };
         let p = brain.plan(&req).unwrap();
@@ -671,6 +735,7 @@ mod tests {
             conversation: vec![],
             memories: vec![],
             daihon: None,
+            existing_capabilities: vec![],
             parallel_parts_mode: false,
         }
     }

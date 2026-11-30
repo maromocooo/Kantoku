@@ -13,6 +13,7 @@
 //! 3. Verify the deliverable with real commands and publish a
 //!    [`FinalReport`] that only lists commands that actually passed.
 
+pub mod capabilities;
 pub mod clarify;
 pub mod context;
 pub mod drift;
@@ -21,6 +22,7 @@ pub mod parallel;
 pub mod parts;
 pub mod verify;
 
+pub use capabilities::{CapabilityItem, CapabilityOrigin, CapabilityStatus, TaskProgressReport};
 pub use clarify::{ClarificationAnswerInput, PendingQuestion, PendingQuestionKind};
 pub use context::{build_worker_prompt, render_plan_message, FinalReport, OverseerContext, PlanDetails};
 pub use drift::{brief_from_snapshot, detect_drift_or_deviation, CourseCorrection, DriftInput};
@@ -124,6 +126,9 @@ pub struct OrchestratorConfig {
     pub verify_timeout: Duration,
     pub usage_timeout: Duration,
     pub enabled_workers: Vec<WorkerKind>,
+    /// Optional preferred worker for implementation tasks (from `settings.workers.default_implementer`,
+    /// which defaults to `agy` = Gemini).
+    pub default_implementer: Option<WorkerKind>,
     /// Experimental: decompose scenarios into parts and execute independent
     /// parts concurrently inside isolated git worktrees.
     pub parallel_parts_mode: bool,
@@ -153,6 +158,7 @@ impl OrchestratorConfig {
             verify_timeout: Duration::from_secs(600),
             usage_timeout: Duration::from_secs(60),
             enabled_workers: WorkerKind::ALL.to_vec(),
+            default_implementer: None,
             parallel_parts_mode: false,
             max_parallel_workers: 3,
             require_part_approval: false,
@@ -170,6 +176,7 @@ impl OrchestratorConfig {
             worker_timeout: Duration::from_secs(s.workers.timeout_secs.max(1)),
             verify_timeout: Duration::from_secs(s.verify_timeout_secs.max(1)),
             enabled_workers: s.workers.enabled.clone(),
+            default_implementer: Some(s.workers.default_implementer),
             parallel_parts_mode: s.parallel_parts_mode,
             max_parallel_workers: s.max_parallel_workers.clamp(1, 16),
             require_part_approval: s.require_part_approval,
@@ -251,6 +258,17 @@ pub enum OrchestratorEvent {
         question_id: String,
         project_id: String,
         answered_via: String,
+    },
+    /// Short per-task progress report emitted whenever a part finishes and merges.
+    ProgressReportAdded {
+        plan_id: String,
+        report: TaskProgressReport,
+    },
+    /// Immediate Daihon verification requested when capabilities reach `VerifyPending`.
+    CapabilityVerifyRequested {
+        plan_id: String,
+        scenario_id: Option<String>,
+        capability_ids: Vec<String>,
     },
 }
 
@@ -376,6 +394,8 @@ pub struct Orchestrator {
     active_agents: Arc<ActiveAgentRegistry>,
     extra_active_agents: Vec<ActiveAgent>,
     part_signal: Arc<PartDecisionSignal>,
+    /// Serializes immediate background `daihon watch` verification requests per orchestrator.
+    verify_watch_lock: Arc<Mutex<()>>,
 }
 
 const RECALL_LIMIT: usize = 6;
@@ -398,7 +418,16 @@ impl Orchestrator {
             active_agents: Arc::new(ActiveAgentRegistry::new("in_app")),
             extra_active_agents: Vec::new(),
             part_signal: Arc::new(PartDecisionSignal::new()),
+            verify_watch_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub(super) fn worker_router(&self) -> WorkerRouter {
+        let mut r = WorkerRouter::new(self.config.enabled_workers.clone());
+        if let Some(def_impl) = self.config.default_implementer {
+            r = r.with_default_implementer(def_impl);
+        }
+        r
     }
 
     /// Share a wakeup signal with `AppState` / daemon so approving or revising
@@ -616,6 +645,14 @@ impl Orchestrator {
             }
         };
         details.daihon_scenario_id = Some(result.scenario_id.clone());
+        for cap in &mut details.capabilities {
+            if cap.daihon_scenario_id.is_none() {
+                cap.daihon_scenario_id = Some(result.scenario_id.clone());
+            }
+            if cap.origin == CapabilityOrigin::Proposed {
+                cap.origin = CapabilityOrigin::Daihon;
+            }
+        }
         let plan = self
             .db(|s| {
                 s.set_plan_details(&plan.id, &details.to_json())?;
@@ -951,6 +988,7 @@ impl Orchestrator {
             memories,
             daihon,
             parallel_parts_mode: self.config.parallel_parts_mode,
+            existing_capabilities: Vec::new(),
         };
         let draft = match self.brain.clarify(&req) {
             Ok(d) => d,
@@ -1484,9 +1522,40 @@ impl Orchestrator {
             .as_deref()
             .and_then(|r| self.daihon_snapshot(r));
         let daihon = snapshot.as_ref().and_then(brief_of);
-        let target_scenario_id = snapshot
+        let mut target_scenario_id = snapshot.as_ref().and_then(|s| {
+            infer_target_scenario(request, &s.scenarios).or_else(|| {
+                // Also match any existing Daihon scenario (even already-passed ones) when
+                // its id or title is explicitly named in the user's request.
+                s.scenarios
+                    .iter()
+                    .find(|sc| {
+                        (!sc.id.trim().is_empty() && request.contains(sc.id.trim()))
+                            || (!sc.title.trim().is_empty() && request.contains(sc.title.trim()))
+                    })
+                    .map(|sc| sc.id.clone())
+            })
+        });
+        // Daihon is the source of truth: load check items from the targeted
+        // existing Daihon scenario (if it has checks) instead of letting the
+        // LLM invent or overwrite them.
+        let daihon_source_caps: Vec<CapabilityItem> = snapshot
             .as_ref()
-            .and_then(|s| infer_target_scenario(request, &s.scenarios));
+            .and_then(|snap| {
+                target_scenario_id
+                    .as_deref()
+                    .and_then(|sid| snap.scenarios.iter().find(|sc| sc.id == sid))
+            })
+            .map(capabilities::capabilities_from_daihon_scenario)
+            .filter(|caps| !caps.is_empty())
+            .unwrap_or_default();
+        let existing_capabilities: Vec<crate::llm::CapabilityDraft> = daihon_source_caps
+            .iter()
+            .map(|c| crate::llm::CapabilityDraft {
+                daihon_check_id: c.daihon_check_id.clone(),
+                title: c.title.clone(),
+                mode: c.mode.clone(),
+            })
+            .collect();
         let conversation = match session_id {
             Some(sid) => self.recent_conversation(sid, 10)?,
             None => vec![],
@@ -1503,10 +1572,11 @@ impl Orchestrator {
             memories: memories.clone(),
             daihon: daihon.clone(),
             parallel_parts_mode: self.config.parallel_parts_mode,
+            existing_capabilities,
         };
         let draft = self.brain.plan(&req)?;
 
-        let router = WorkerRouter::new(self.config.enabled_workers.clone());
+        let router = self.worker_router();
         let steps: Vec<NewPlanStep> = draft
             .steps
             .iter()
@@ -1546,6 +1616,52 @@ impl Orchestrator {
         } else {
             ExecutionStrategy::Sequential
         };
+        let plan_capabilities = if !daihon_source_caps.is_empty() {
+            daihon_source_caps
+        } else if draft.capabilities.is_empty() {
+            // If the planner directly linked step capability_ids that belong to an
+            // existing Daihon scenario, adopt that scenario as the authoritative source.
+            let referenced_ids: Vec<&str> = draft
+                .steps
+                .iter()
+                .flat_map(|st| st.capability_ids.iter().map(|s| s.as_str()))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if !referenced_ids.is_empty() {
+                if let Some(matched) = snapshot.as_ref().and_then(|snap| {
+                    snap.scenarios.iter().find(|sc| {
+                        let caps = capabilities::capabilities_from_daihon_scenario(sc);
+                        !caps.is_empty()
+                            && referenced_ids
+                                .iter()
+                                .all(|rid| caps.iter().any(|c| c.daihon_check_id == *rid))
+                    })
+                }) {
+                    target_scenario_id = Some(matched.id.clone());
+                    capabilities::capabilities_from_daihon_scenario(matched)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            capabilities::normalize_capabilities(
+                draft
+                    .capabilities
+                    .iter()
+                    .map(|c| {
+                        CapabilityItem::new(
+                            c.daihon_check_id.clone(),
+                            target_scenario_id.clone(),
+                            c.title.clone(),
+                            c.mode.clone(),
+                            CapabilityOrigin::Proposed,
+                        )
+                    })
+                    .collect(),
+            )
+        };
         let mut details = PlanDetails {
             verification_commands: draft.verification_commands.clone(),
             usage_commands: draft.usage_commands.clone(),
@@ -1562,6 +1678,8 @@ impl Orchestrator {
             max_parallel_workers: self.config.max_parallel_workers.clamp(1, 16),
             require_part_approval: self.config.require_part_approval,
             parts: Vec::new(),
+            capabilities: plan_capabilities,
+            progress_reports: Vec::new(),
             assumptions: draft.assumptions.clone(),
         };
         let mut plan = self.db(|s| {
@@ -1600,6 +1718,241 @@ impl Orchestrator {
         self.persist_context(&plan.id)?;
         self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
         Ok(plan)
+    }
+
+    /// Edit proposed capability checklist items while a plan is awaiting
+    /// user review (`planning`). Authoritative items loaded from an existing
+    /// Daihon scenario (`origin == Daihon`) are preserved untouched so user
+    /// scenarios are never overwritten.
+    pub fn update_plan_capabilities(&self, plan_id: &str, capabilities: Vec<CapabilityItem>) -> Result<Plan> {
+        let plan = self.db(|s| s.get_plan(plan_id))?;
+        if plan.status != PlanStatus::Planning.as_str() {
+            return Err(OrchestratorError::InvalidState(format!(
+                "チェックリストを編集できるのは承認待ち（planning）のプランだけです（現在: {}）",
+                plan.status
+            )));
+        }
+        let updated = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            let existing_daihon: Vec<CapabilityItem> = d
+                .capabilities
+                .iter()
+                .filter(|c| c.origin == CapabilityOrigin::Daihon)
+                .cloned()
+                .collect();
+            let mut merged = existing_daihon;
+            let existing_ids: std::collections::HashSet<String> =
+                merged.iter().map(|c| c.daihon_check_id.clone()).collect();
+            for mut item in capabilities {
+                if item.origin == CapabilityOrigin::Daihon && existing_ids.contains(&item.daihon_check_id) {
+                    continue;
+                }
+                item.origin = CapabilityOrigin::Proposed;
+                merged.push(item);
+            }
+            d.capabilities = capabilities::normalize_capabilities(merged);
+            s.set_plan_details(plan_id, &d.to_json())?;
+            s.get_plan(plan_id)
+        })?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: updated.clone() });
+        Ok(updated)
+    }
+
+    /// Reconcile a plan's capability checklist against a Daihon snapshot.
+    /// Only Daihon's watcher marking a check `Passed` (fresher than any linked
+    /// part merge) promotes an item to `CapabilityStatus::Passed`.
+    pub fn refresh_capabilities_from_daihon(
+        &self,
+        plan_id: &str,
+        snapshot: &DaihonSnapshot,
+        fresh_watch_started_at: Option<&str>,
+    ) -> Result<Plan> {
+        let now = Utc::now().to_rfc3339();
+        let (updated, changed) = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            if d.capabilities.is_empty() {
+                return Ok((p, false));
+            }
+            let before = d.capabilities.clone();
+            let target_sid = d
+                .daihon_scenario_id
+                .clone()
+                .or_else(|| d.target_scenario_id.clone());
+            capabilities::recompute_capability_statuses(
+                &mut d.capabilities,
+                &d.parts,
+                Some(snapshot),
+                target_sid.as_deref(),
+                &now,
+                fresh_watch_started_at,
+            );
+            if d.capabilities == before {
+                return Ok((p, false));
+            }
+            s.set_plan_details(plan_id, &d.to_json())?;
+            Ok((s.get_plan(plan_id)?, true))
+        })?;
+        if changed {
+            self.emit(OrchestratorEvent::PlanUpdated { plan: updated.clone() });
+        }
+        Ok(updated)
+    }
+
+    /// Immediately dispatch a non-blocking `daihon watch` request as soon as
+    /// one or more capabilities enter `VerifyPending` (without waiting for the
+    /// rest of the plan to finish).
+    pub(super) fn request_immediate_daihon_verification(
+        &self,
+        plan_id: &str,
+        root: &Path,
+        scenario_id: Option<String>,
+        capability_ids: Vec<String>,
+    ) {
+        if capability_ids.is_empty() {
+            return;
+        }
+        let requested_at = Utc::now().to_rfc3339();
+        let updated = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            for cap in &mut d.capabilities {
+                if capability_ids.contains(&cap.daihon_check_id) {
+                    cap.verify_requested_at = Some(requested_at.clone());
+                    if cap.verify_pending_since.is_none() {
+                        cap.verify_pending_since = Some(requested_at.clone());
+                    }
+                }
+            }
+            s.set_plan_details(plan_id, &d.to_json())?;
+            s.get_plan(plan_id)
+        });
+        if let Ok(plan) = updated {
+            self.emit(OrchestratorEvent::CapabilityVerifyRequested {
+                plan_id: plan_id.to_string(),
+                scenario_id: scenario_id.clone(),
+                capability_ids: capability_ids.clone(),
+            });
+            self.emit(OrchestratorEvent::PlanUpdated { plan: plan.clone() });
+            let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
+            let _ = self.log_event(
+                &plan.project_id,
+                Some(plan_id),
+                None,
+                "capability_verify_requested",
+                &format!(
+                    "検証待ち項目（{}）の即時検証を Daihon へ依頼",
+                    capability_ids.join(", ")
+                ),
+                Some(json!({ "scenario_id": scenario_id, "capability_ids": capability_ids })),
+            );
+            self.logger.info(
+                "daihon",
+                format!(
+                    "できること項目（{}）が検証待ちになったため、Daihon へ即時検証を依頼します",
+                    capability_ids.join(", ")
+                ),
+            );
+
+            // Spawn background watcher immediately without blocking peer parts.
+            let store = self.store.clone();
+            let sink = self.sink.clone();
+            let logger = self.logger.clone();
+            let active_agents = self.active_agents.clone();
+            let watch_lock = self.verify_watch_lock.clone();
+            let config = self.config.clone();
+            let root_buf = root.to_path_buf();
+            let plan_id_owned = plan_id.to_string();
+            let project_id = plan.project_id.clone();
+            let cap_ids = capability_ids;
+
+            std::thread::spawn(move || {
+                let _lock = watch_lock.lock();
+                let watch_started_at = Utc::now().to_rfc3339();
+                let _guard = active_agents.register(ActiveAgentSpec {
+                    role: AgentRole::Daihon,
+                    agent: "daihon".into(),
+                    log_source: "daihon".into(),
+                    project_id: Some(project_id.clone()),
+                    project_name,
+                    task: format!("Daihon 即時検証（{}）", cap_ids.join(", ")),
+                });
+                let client = DaihonClient::new(&root_buf)
+                    .with_binary(&config.daihon_binary)
+                    .with_mode(config.daihon_mode)
+                    .with_timeouts(Duration::from_secs(20), config.worker_timeout);
+                let mut watch_env = Vec::new();
+                let notify_active = config.notify.enabled && config.notify.on_daihon_pass;
+                if notify_active {
+                    if let Some(topic) = config.notify.resolve_topic(&system_env) {
+                        watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+                    }
+                }
+                let watch_res = client.watch_with_progress(
+                    &WatchOptions {
+                        scenario: scenario_id.clone(),
+                        dry_run_notify: !notify_active,
+                        env: watch_env,
+                    },
+                    &mut |p| match p {
+                        crate::process::ProcessProgress::Heartbeat { elapsed } => {
+                            logger.log(
+                                LogLevel::Info,
+                                "daihon",
+                                format!("Daihon 即時検証中（{}・{} 経過）", cap_ids.join(", "), secs(elapsed)),
+                                Some(elapsed),
+                            );
+                        }
+                        crate::process::ProcessProgress::Stderr { line, elapsed } => {
+                            if !line.trim().is_empty() {
+                                logger.log(LogLevel::Info, "daihon", format!("stderr: {}", line.trim()), Some(elapsed));
+                            }
+                        }
+                    },
+                );
+                match &watch_res {
+                    Ok(o) => logger.info(
+                        "daihon",
+                        format!("Daihon 即時検証完了（{}）: exit {:?}", cap_ids.join(", "), o.exit_code),
+                    ),
+                    Err(e) => logger.warn(
+                        "daihon",
+                        format!("Daihon 即時検証を実行できませんでした（{}）: {e}", cap_ids.join(", ")),
+                    ),
+                }
+                let Ok(snap) = client.snapshot() else {
+                    return;
+                };
+                let now = Utc::now().to_rfc3339();
+                let updated_plan = store.lock().ok().and_then(|s| {
+                    let p = s.get_plan(&plan_id_owned).ok()?;
+                    let mut d = PlanDetails::from_plan(&p);
+                    if d.capabilities.is_empty() {
+                        return None;
+                    }
+                    let target_sid = d
+                        .daihon_scenario_id
+                        .clone()
+                        .or_else(|| d.target_scenario_id.clone())
+                        .or_else(|| scenario_id.clone());
+                    let watch_ts = watch_res.is_ok().then_some(watch_started_at.as_str());
+                    capabilities::recompute_capability_statuses(
+                        &mut d.capabilities,
+                        &d.parts,
+                        Some(&snap),
+                        target_sid.as_deref(),
+                        &now,
+                        watch_ts,
+                    );
+                    s.set_plan_details(&plan_id_owned, &d.to_json()).ok()?;
+                    s.get_plan(&plan_id_owned).ok()
+                });
+                if let Some(p) = updated_plan {
+                    sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
+                }
+            });
+        }
     }
 
     /// `planning` → `approved`. Nothing runs before this.
@@ -2499,6 +2852,7 @@ impl Orchestrator {
     }
 
     fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<(String, Option<DaihonSnapshot>)> {
+        let watch_started_at = Utc::now().to_rfc3339();
         let started = std::time::Instant::now();
         let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
         let _daihon_guard = self.active_agents.register(ActiveAgentSpec {
@@ -2587,6 +2941,11 @@ impl Orchestrator {
         let snap = self.daihon_snapshot(root);
         if let Some(s) = &snap {
             let _ = self.record_daihon(plan, s);
+            let _ = self.refresh_capabilities_from_daihon(
+                &plan.id,
+                s,
+                watch_ok.then_some(watch_started_at.as_str()),
+            );
         }
         self.log_event(&plan.project_id, Some(&plan.id), None, "daihon_watch", &note, None)?;
         Ok((note, if watch_ok { snap } else { None }))

@@ -132,6 +132,7 @@ pub fn run() {
             commands::get_worker_runs,
             commands::get_overseer_context,
             commands::update_plan_options,
+            commands::update_plan_capabilities,
             commands::approve_part,
             commands::request_part_revision,
             commands::get_part_diff,

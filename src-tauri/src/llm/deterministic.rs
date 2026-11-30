@@ -76,6 +76,7 @@ fn step(title: String, kind: TaskKind, instructions: String, expected: &[&str]) 
         recommended_worker: None,
         part_key: None,
         depends_on: vec![],
+        capability_ids: vec![],
         acceptance_criteria: vec![],
         verification_commands: vec![],
     }
@@ -173,6 +174,33 @@ impl OverseerBrain for DeterministicBrain {
             format!("過去の判断との一貫性を保つこと: {}", memory_references.join(" / "))
         };
 
+        let capabilities = if !req.existing_capabilities.is_empty() {
+            req.existing_capabilities.clone()
+        } else {
+            vec![
+                CapabilityDraft {
+                    daihon_check_id: "s1-c1".into(),
+                    title: format!("「{goal}」の主要機能を実際に動かして期待どおりに使える"),
+                    mode: "auto".into(),
+                },
+                CapabilityDraft {
+                    daihon_check_id: "s1-c2".into(),
+                    title: format!("「{goal}」のセットアップと使い方が README からすぐ試せる"),
+                    mode: "auto".into(),
+                },
+            ]
+        };
+        let all_cap_ids: Vec<String> = capabilities.iter().map(|c| c.daihon_check_id.clone()).collect();
+        let primary_cap_ids: Vec<String> = capabilities
+            .iter()
+            .take(1)
+            .map(|c| c.daihon_check_id.clone())
+            .collect();
+        let docs_cap_ids: Vec<String> = capabilities
+            .last()
+            .map(|c| vec![c.daihon_check_id.clone()])
+            .unwrap_or_else(|| primary_cap_ids.clone());
+
         let steps = if req.parallel_parts_mode {
             vec![
                 StepDraft {
@@ -185,6 +213,7 @@ impl OverseerBrain for DeterministicBrain {
                     recommended_worker: Some(WorkerKind::Claude),
                     part_key: Some("foundation".into()),
                     depends_on: vec![],
+                    capability_ids: primary_cap_ids.clone(),
                     acceptance_criteria: vec![
                         "各パーツが並列開発できるファイル構成とインターフェースが決まっている".into(),
                     ],
@@ -197,9 +226,10 @@ impl OverseerBrain for DeterministicBrain {
                         "共通設計に沿って「{goal}」の中核機能を実装し、単体テストで動作を確認する。"
                     ),
                     expected_paths: vec![],
-                    recommended_worker: Some(WorkerKind::Claude),
+                    recommended_worker: None,
                     part_key: Some("core-impl".into()),
                     depends_on: vec!["foundation".into()],
+                    capability_ids: all_cap_ids.clone(),
                     acceptance_criteria: vec!["コア機能が仕様どおり動作し単体テストが通る".into()],
                     verification_commands: vec![],
                 },
@@ -213,6 +243,7 @@ impl OverseerBrain for DeterministicBrain {
                     recommended_worker: Some(WorkerKind::Agy),
                     part_key: Some("docs-guide".into()),
                     depends_on: vec!["foundation".into()],
+                    capability_ids: docs_cap_ids,
                     acceptance_criteria: vec!["README に概要と起動・利用手順が記載されている".into()],
                     verification_commands: vec![],
                 },
@@ -226,6 +257,7 @@ impl OverseerBrain for DeterministicBrain {
                     recommended_worker: Some(WorkerKind::Codex),
                     part_key: Some("integration-tests".into()),
                     depends_on: vec!["core-impl".into(), "docs-guide".into()],
+                    capability_ids: all_cap_ids,
                     acceptance_criteria: vec!["全自動テストがエラーなく通過する".into()],
                     verification_commands: vec![],
                 },
@@ -272,6 +304,7 @@ impl OverseerBrain for DeterministicBrain {
             deliverable: None,
             memory_references,
             assumptions: vec![],
+            capabilities,
         })
     }
 
