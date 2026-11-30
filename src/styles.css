@@ -5451,8 +5451,11 @@ input[type="radio"] {
 }
 .parts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  gap: 14px;
+}
+.parts-grid.single-card {
+  grid-template-columns: minmax(0, 760px);
 }
 
 /* Kanban layout */
@@ -5628,8 +5631,12 @@ input[type="radio"] {
 .part-scope-text {
   margin: 0;
   font-size: 12.5px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .part-paths-row {
   display: flex;
@@ -5725,9 +5732,9 @@ input[type="radio"] {
 .part-summary-block {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   background: var(--bg-sunken);
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid var(--border);
 }
@@ -5736,6 +5743,59 @@ input[type="radio"] {
   font-size: 12.5px;
   line-height: 1.55;
   color: var(--text);
+}
+.part-summary-lead {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text);
+}
+.part-summary-bullets {
+  margin: 0;
+  padding-left: 17px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.part-expand-btn {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.part-expand-btn:hover {
+  text-decoration: underline;
+}
+.detail-md {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+}
+.detail-clarifications {
+  margin-top: 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-sunken);
+  font-size: 12px;
+}
+.detail-clarifications summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+}
+.detail-clarifications .detail-md {
+  margin-top: 8px;
+  font-size: 12.5px;
 }
 .part-approval-guide {
   display: flex;

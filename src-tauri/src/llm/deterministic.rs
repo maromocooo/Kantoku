@@ -179,8 +179,7 @@ impl OverseerBrain for DeterministicBrain {
                     title: format!("「{goal}」の共通設計とインターフェース定義"),
                     kind: Some(TaskKind::Design),
                     instructions: format!(
-                        "要望「{}」を満たす最小構成と各パーツ間のインターフェース・ファイル配置を定義する。{focus_line}{memory_line}",
-                        req.request.trim()
+                        "「{goal}」を満たす最小構成と、各パーツ間のインターフェース・ファイル配置を定義する。"
                     ),
                     expected_paths: vec![],
                     recommended_worker: Some(WorkerKind::Claude),

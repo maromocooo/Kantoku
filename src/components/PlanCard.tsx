@@ -4,6 +4,7 @@ import { planDetails, type ExecutionStrategy, type PartState, type Plan, type Pl
 import AgentBadge from "./AgentBadge";
 import CopyButton from "./CopyButton";
 import Markdown, { inline } from "./Markdown";
+import { humanPartScope } from "./partFormat";
 import { describeCommand, formatApproachMarkdown, type CommandKind } from "./planFormat";
 
 export const PLAN_STATUS_LABEL: Record<string, string> = {
@@ -346,12 +347,7 @@ export default function PlanCard({
                 <div className="plan-parts-grid">
                   {list.map((part) => {
                     const step = plan.steps.find((s) => s.id === part.step_id);
-                    const scope = step?.instructions
-                      ? step.instructions
-                          .replace(/[^。\n]*KANTOKU_(?:VERIFY|USAGE|SUMMARY|QUESTION|OPTIONS)[^。\n]*[。\n]?/g, "")
-                          .replace(/\s+/g, " ")
-                          .trim()
-                      : "";
+                    const scope = humanPartScope(step?.instructions);
                     return (
                       <div
                         key={part.part_key}

@@ -34,6 +34,8 @@ import {
   type Project,
 } from "../api";
 import AgentBadge from "../components/AgentBadge";
+import Markdown from "../components/Markdown";
+import { formatPartSummary, humanPartScope, splitPartInstructions } from "../components/partFormat";
 import { PLAN_STATUS_LABEL } from "../components/PlanCard";
 import { formatDuration } from "../components/VerificationLogModal";
 
@@ -76,18 +78,7 @@ export const TASK_KIND_LABEL: Record<string, string> = {
   boilerplate: "雛形",
 };
 
-/**
- * Strip internal Kantoku marker protocol sentences (`KANTOKU_VERIFY:` etc.)
- * from worker instructions so the card displays a crisp human-readable purpose.
- */
-export function humanPartScope(instructions?: string | null): string | null {
-  if (!instructions) return null;
-  const cleaned = instructions
-    .replace(/[^。\n]*KANTOKU_(?:VERIFY|USAGE|SUMMARY|QUESTION|OPTIONS)[^。\n]*[。\n]?/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned || null;
-}
+export { humanPartScope };
 
 function buildApprovalGuide(
   part: PartState,
@@ -581,7 +572,7 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                         {waveDone}/{list.length} 統合済み
                       </span>
                     </header>
-                    <div className="parts-grid">
+                    <div className={list.length === 1 ? "parts-grid single-card" : "parts-grid"}>
                       {list.map((part) => (
                         <PartCard
                           key={part.part_key}
@@ -708,6 +699,7 @@ function PartCard({
   onInspect: () => void;
 }) {
   const [revisingOpen, setRevisingOpen] = useState(false);
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [answerDraft, setAnswerDraft] = useState("");
   const meta = PART_STATUS_META[part.status] ?? { label: part.status, cls: "pending", group: "pending" };
@@ -720,6 +712,13 @@ function PartCard({
   const kindLabel = step?.kind ? TASK_KIND_LABEL[step.kind] ?? null : null;
   const scopeText = humanPartScope(step?.instructions);
   const expectedPaths = step?.expected_paths ?? [];
+  const formattedSummary = useMemo(() => (part.summary ? formatPartSummary(part.summary) : null), [part.summary]);
+  const visibleBullets = formattedSummary
+    ? summaryExpanded
+      ? formattedSummary.bullets
+      : formattedSummary.bullets.slice(0, 3)
+    : [];
+  const hiddenBulletCount = formattedSummary ? Math.max(0, formattedSummary.bullets.length - visibleBullets.length) : 0;
   const approvalGuide =
     part.status === "review_pending" ? buildApprovalGuide(part, dependents, remainingUnmerged) : null;
 
@@ -817,10 +816,30 @@ function PartCard({
         </div>
       )}
 
-      {(part.summary || part.changed_files.length > 0) && (
-        <div className="part-summary-block">
+      {(formattedSummary || part.changed_files.length > 0) && (
+        <div className="part-summary-block" data-testid="part-summary">
           <span className="part-section-label">実装・確認された内容</span>
-          {part.summary && <p className="part-summary">{part.summary}</p>}
+          {formattedSummary && (
+            <>
+              <p className="part-summary-lead">{formattedSummary.lead}</p>
+              {visibleBullets.length > 0 && (
+                <ul className="part-summary-bullets">
+                  {visibleBullets.map((b, idx) => (
+                    <li key={idx}>{b}</li>
+                  ))}
+                </ul>
+              )}
+              {(hiddenBulletCount > 0 || (summaryExpanded && formattedSummary.bullets.length > 3)) && (
+                <button
+                  type="button"
+                  className="part-expand-btn"
+                  onClick={() => setSummaryExpanded((v) => !v)}
+                >
+                  {summaryExpanded ? "折りたたむ" : `ほか ${hiddenBulletCount} 項目を表示`}
+                </button>
+              )}
+            </>
+          )}
           {part.changed_files.length > 0 && (
             <div className="part-paths-row" aria-label="変更されたファイル">
               {part.changed_files.slice(0, 4).map((f) => (
@@ -1017,6 +1036,8 @@ function PartDetailModal({
   const [feedback, setFeedback] = useState("");
   const resolvedStep = step ?? plan.steps.find((s) => s.id === part.step_id);
   const kindLabel = resolvedStep?.kind ? TASK_KIND_LABEL[resolvedStep.kind] ?? null : null;
+  const parsedInstructions = useMemo(() => splitPartInstructions(resolvedStep?.instructions), [resolvedStep?.instructions]);
+  const formattedSummary = useMemo(() => (part.summary ? formatPartSummary(part.summary) : null), [part.summary]);
   const approvalGuide =
     part.status === "review_pending" ? buildApprovalGuide(part, dependents, remainingUnmerged) : null;
 
@@ -1086,13 +1107,22 @@ function PartDetailModal({
             </div>
           )}
 
-          {(resolvedStep?.instructions ||
+          {(parsedInstructions.modalBody ||
+            parsedInstructions.clarifications ||
             (resolvedStep?.expected_paths?.length ?? 0) > 0 ||
             part.depends_on.length > 0 ||
             dependents.length > 0) && (
             <section className="detail-block">
               <h4>このパーツで作るもの・位置づけ</h4>
-              {resolvedStep?.instructions && <p className="detail-text">{resolvedStep.instructions}</p>}
+              {parsedInstructions.modalBody && (
+                <Markdown text={parsedInstructions.modalBody} className="detail-md" />
+              )}
+              {parsedInstructions.clarifications && (
+                <details className="detail-clarifications">
+                  <summary>設計前の確認質問への回答（折りたたみ）</summary>
+                  <Markdown text={parsedInstructions.clarifications} className="detail-md" />
+                </details>
+              )}
               {(resolvedStep?.expected_paths?.length ?? 0) > 0 && (
                 <div className="part-paths-row" aria-label="想定する対象ファイル範囲">
                   <span className="part-deps-label">対象範囲:</span>
@@ -1130,10 +1160,17 @@ function PartDetailModal({
             </section>
           )}
 
-          {part.summary && (
+          {formattedSummary && (
             <section className="detail-block">
               <h4>実装結果サマリー（作業エージェント報告）</h4>
-              <p className="detail-text">{part.summary}</p>
+              <p className="part-summary-lead">{formattedSummary.lead}</p>
+              {formattedSummary.bullets.length > 0 && (
+                <ul className="part-summary-bullets">
+                  {formattedSummary.bullets.map((b, idx) => (
+                    <li key={idx}>{b}</li>
+                  ))}
+                </ul>
+              )}
             </section>
           )}
 
