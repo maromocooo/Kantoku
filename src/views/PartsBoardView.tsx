@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -28,6 +30,7 @@ import {
   type PartState,
   type PartStatus,
   type Plan,
+  type PlanStep,
   type Project,
 } from "../api";
 import AgentBadge from "../components/AgentBadge";
@@ -59,6 +62,65 @@ export const PART_STATUS_META: Record<
   merged: { label: "統合済み", cls: "merged", group: "merged" },
   failed: { label: "失敗", cls: "failed", group: "failed" },
 };
+
+export const TASK_KIND_LABEL: Record<string, string> = {
+  design: "設計",
+  implement: "実装",
+  refactor: "リファクタ",
+  test: "テスト",
+  verify: "検証",
+  fix: "修正",
+  review: "レビュー",
+  docs: "ドキュメント",
+  research: "調査",
+  boilerplate: "雛形",
+};
+
+/**
+ * Strip internal Kantoku marker protocol sentences (`KANTOKU_VERIFY:` etc.)
+ * from worker instructions so the card displays a crisp human-readable purpose.
+ */
+export function humanPartScope(instructions?: string | null): string | null {
+  if (!instructions) return null;
+  const cleaned = instructions
+    .replace(/[^。\n]*KANTOKU_(?:VERIFY|USAGE|SUMMARY|QUESTION|OPTIONS)[^。\n]*[。\n]?/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || null;
+}
+
+function buildApprovalGuide(
+  part: PartState,
+  dependents: PartState[],
+  remainingUnmerged: number,
+): { headline: string; detail: string; impact: string } {
+  const passCount = part.verification_results.filter((r) => r.success).length;
+  const fileCount = part.changed_files.length;
+  const facts: string[] = [];
+  if (passCount > 0) facts.push(`単体テスト ✓${passCount} 件通過`);
+  if (fileCount > 0) facts.push(`${fileCount} ファイル変更`);
+  if (part.branch_name) facts.push(`ブランチ ${part.branch_name}`);
+  const detail =
+    facts.length > 0
+      ? `${facts.join("・")}。実装内容と受け入れ基準・差分に問題がないか確認してください。`
+      : "作業エージェントの実装が完了しました。内容と受け入れ基準・差分に問題がないか確認してください。";
+
+  let impact: string;
+  if (dependents.length > 0) {
+    const names = dependents.map((d) => `「${d.title}」(${d.part_key})`).join("、");
+    impact = `承認するとメインへ統合され、後続パーツ（${names}）の開発が自動で始まります。`;
+  } else if (remainingUnmerged <= 1) {
+    impact = "承認するとメインへ統合され、全パーツ統合後の総合検証＆Daihon シナリオテストへ進みます。";
+  } else {
+    impact = "承認するとメインへ統合されます（他パーツの統合完了後に総合検証＆シナリオテストへ進みます）。";
+  }
+
+  return {
+    headline: "承認のお願い：このパーツの変更をメインへ統合してよいですか？",
+    detail,
+    impact,
+  };
+}
 
 function isActiveStatus(s: PartStatus): boolean {
   return s === "running" || s === "verifying" || s === "merging" || s === "revising" || s === "approved";
@@ -175,6 +237,35 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
   }, [parts]);
 
   const mergedKeySet = useMemo(() => new Set(parts.filter((p) => p.status === "merged").map((p) => p.part_key)), [parts]);
+  const remainingUnmerged = counts.total - counts.merged;
+
+  const stepById = useMemo(() => {
+    const map = new Map<string, PlanStep>();
+    for (const s of plan?.steps ?? []) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [plan]);
+
+  const partTitleByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of parts) {
+      map.set(p.part_key, p.title);
+    }
+    return map;
+  }, [parts]);
+
+  const dependentsByKey = useMemo(() => {
+    const map = new Map<string, PartState[]>();
+    for (const p of parts) {
+      for (const dep of p.depends_on) {
+        const list = map.get(dep) ?? [];
+        list.push(p);
+        map.set(dep, list);
+      }
+    }
+    return map;
+  }, [parts]);
 
   const filteredParts = useMemo(() => {
     if (filter === "all") return parts;
@@ -495,6 +586,10 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                         <PartCard
                           key={part.part_key}
                           part={part}
+                          step={stepById.get(part.step_id)}
+                          dependents={dependentsByKey.get(part.part_key) ?? []}
+                          partTitleByKey={partTitleByKey}
+                          remainingUnmerged={remainingUnmerged}
                           mergedKeys={mergedKeySet}
                           busy={busyKey === part.part_key || bulkApproving}
                           onApprove={() => void handleApprove(part.part_key)}
@@ -542,6 +637,10 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                           <PartCard
                             key={part.part_key}
                             part={part}
+                            step={stepById.get(part.step_id)}
+                            dependents={dependentsByKey.get(part.part_key) ?? []}
+                            partTitleByKey={partTitleByKey}
+                            remainingUnmerged={remainingUnmerged}
                             mergedKeys={mergedKeySet}
                             busy={busyKey === part.part_key || bulkApproving}
                             onApprove={() => void handleApprove(part.part_key)}
@@ -568,6 +667,11 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
           api={api}
           plan={plan}
           part={inspectedPart}
+          step={stepById.get(inspectedPart.step_id)}
+          dependents={dependentsByKey.get(inspectedPart.part_key) ?? []}
+          partTitleByKey={partTitleByKey}
+          remainingUnmerged={remainingUnmerged}
+          mergedKeys={mergedKeySet}
           busy={busyKey === inspectedPart.part_key}
           onApprove={() => void handleApprove(inspectedPart.part_key)}
           onRevise={(fb) => void handleRevise(inspectedPart.part_key, fb)}
@@ -580,6 +684,10 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
 
 function PartCard({
   part,
+  step,
+  dependents,
+  partTitleByKey,
+  remainingUnmerged,
   mergedKeys,
   busy,
   onApprove,
@@ -588,6 +696,10 @@ function PartCard({
   onInspect,
 }: {
   part: PartState;
+  step?: PlanStep;
+  dependents: PartState[];
+  partTitleByKey: Map<string, string>;
+  remainingUnmerged: number;
   mergedKeys: Set<string>;
   busy: boolean;
   onApprove: () => void;
@@ -605,6 +717,11 @@ function PartCard({
   const elapsed = partElapsedLabel(part);
   const passCount = part.verification_results.filter((r) => r.success).length;
   const failCount = part.verification_results.length - passCount;
+  const kindLabel = step?.kind ? TASK_KIND_LABEL[step.kind] ?? null : null;
+  const scopeText = humanPartScope(step?.instructions);
+  const expectedPaths = step?.expected_paths ?? [];
+  const approvalGuide =
+    part.status === "review_pending" ? buildApprovalGuide(part, dependents, remainingUnmerged) : null;
 
   function submitFeedback() {
     if (!feedback.trim()) return;
@@ -623,6 +740,7 @@ function PartCard({
       <header className="part-card-head">
         <div className="part-card-ids">
           <code className="part-key-chip">{part.part_key}</code>
+          {kindLabel && <span className="part-kind-pill">{kindLabel}</span>}
           <span className={`part-status-pill pill-${meta.cls}`}>
             {isActiveStatus(part.status) && <Loader2 size={11} className="spin" aria-hidden="true" />}
             {part.status === "merged" && <GitMerge size={11} aria-hidden="true" />}
@@ -636,32 +754,94 @@ function PartCard({
 
       <h4 className="part-card-title">{part.title}</h4>
 
-      {part.depends_on.length > 0 && (
-        <div className="part-deps" aria-label="前提パーツ">
-          <span className="part-deps-label">依存:</span>
-          {part.depends_on.map((dep) => {
-            const ok = mergedKeys.has(dep);
-            return (
-              <span key={dep} className={`dep-chip ${ok ? "ok" : "wait"}`}>
-                {ok ? "✓" : "⏳"} {dep}
+      {(scopeText || (expectedPaths.length > 0 && part.changed_files.length === 0)) && (
+        <div className="part-scope-box" data-testid="part-scope">
+          <span className="part-section-label">このパーツで作るもの</span>
+          {scopeText && <p className="part-scope-text">{scopeText}</p>}
+          {expectedPaths.length > 0 && part.changed_files.length === 0 && (
+            <div className="part-paths-row" aria-label="対象ファイル範囲">
+              {expectedPaths.slice(0, 4).map((p) => (
+                <code key={p} className="part-path-chip" title={p}>
+                  {p}
+                </code>
+              ))}
+              {expectedPaths.length > 4 && (
+                <span className="muted small">+{expectedPaths.length - 4}</span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {(part.depends_on.length > 0 || dependents.length > 0) && (
+        <div className="part-relations">
+          {part.depends_on.length > 0 && (
+            <div className="part-deps" aria-label="前提パーツ">
+              <span className="part-deps-label">依存:</span>
+              {part.depends_on.map((dep) => {
+                const ok = mergedKeys.has(dep);
+                return (
+                  <span key={dep} className={`dep-chip ${ok ? "ok" : "wait"}`} title={partTitleByKey.get(dep) ?? dep}>
+                    {ok ? "✓" : "⏳"} {dep}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          {dependents.length > 0 && (
+            <div className="part-deps" aria-label="このパーツ完了後に開始する後続パーツ">
+              <span className="part-deps-label">
+                <ArrowRight size={10} aria-hidden="true" /> 後続:
               </span>
-            );
-          })}
+              {dependents.map((d) => (
+                <span key={d.part_key} className="dep-chip unlock" title={d.title}>
+                  {d.part_key}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {part.acceptance_criteria.length > 0 && (
-        <ul className="part-criteria">
-          {part.acceptance_criteria.slice(0, 3).map((c, idx) => (
-            <li key={idx}>{c}</li>
-          ))}
-          {part.acceptance_criteria.length > 3 && (
-            <li className="muted">ほか {part.acceptance_criteria.length - 3} 項目</li>
-          )}
-        </ul>
+        <div className="part-criteria-block">
+          <span className="part-section-label">受け入れ基準（OK条件）</span>
+          <ul className="part-criteria">
+            {part.acceptance_criteria.slice(0, 3).map((c, idx) => (
+              <li key={idx}>{c}</li>
+            ))}
+            {part.acceptance_criteria.length > 3 && (
+              <li className="muted">ほか {part.acceptance_criteria.length - 3} 項目</li>
+            )}
+          </ul>
+        </div>
       )}
 
-      {part.summary && <p className="part-summary">{part.summary}</p>}
+      {(part.summary || part.changed_files.length > 0) && (
+        <div className="part-summary-block">
+          <span className="part-section-label">実装・確認された内容</span>
+          {part.summary && <p className="part-summary">{part.summary}</p>}
+          {part.changed_files.length > 0 && (
+            <div className="part-paths-row" aria-label="変更されたファイル">
+              {part.changed_files.slice(0, 4).map((f) => (
+                <code
+                  key={f.path}
+                  className={`part-path-chip change-${f.change}`}
+                  title={`${f.change}: ${f.path}`}
+                >
+                  {f.path}
+                </code>
+              ))}
+              {part.changed_files.length > 4 && (
+                <button type="button" className="part-path-more" onClick={onInspect}>
+                  ほか {part.changed_files.length - 4} 件を見る
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {part.blocker_question && (
         <p className="part-feedback-note">
           <MessageSquare size={11} aria-hidden="true" /> 確認質問: {part.blocker_question}
@@ -721,6 +901,16 @@ function PartCard({
 
       {(part.status === "review_pending" || part.status === "failed") && (
         <div className="part-checkpoint-box" data-testid="part-checkpoint-actions">
+          {approvalGuide && (
+            <div className="part-approval-guide" data-testid="part-approval-guide">
+              <div className="part-approval-guide-head">
+                <Eye size={13} aria-hidden="true" />
+                <span>{approvalGuide.headline}</span>
+              </div>
+              <p>{approvalGuide.detail}</p>
+              <p className="part-approval-impact">{approvalGuide.impact}</p>
+            </div>
+          )}
           <div className="part-checkpoint-btns">
             {part.status === "review_pending" && (
               <button type="button" className="btn ok-btn sm" onClick={onApprove} disabled={busy}>
@@ -728,6 +918,10 @@ function PartCard({
                 OK（承認して統合）
               </button>
             )}
+            <button type="button" className="btn sm" onClick={onInspect} disabled={busy}>
+              <FileDiff size={12} aria-hidden="true" />
+              差分・詳細を確認
+            </button>
             <button
               type="button"
               className="btn ghost sm"
@@ -795,6 +989,11 @@ function PartDetailModal({
   api,
   plan,
   part,
+  step,
+  dependents,
+  partTitleByKey,
+  remainingUnmerged,
+  mergedKeys,
   busy,
   onApprove,
   onRevise,
@@ -803,6 +1002,11 @@ function PartDetailModal({
   api: KantokuApi;
   plan: Plan;
   part: PartState;
+  step?: PlanStep;
+  dependents: PartState[];
+  partTitleByKey: Map<string, string>;
+  remainingUnmerged: number;
+  mergedKeys: Set<string>;
   busy: boolean;
   onApprove: () => void;
   onRevise: (feedback: string) => void;
@@ -811,7 +1015,10 @@ function PartDetailModal({
   const [diff, setDiff] = useState<string | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(true);
   const [feedback, setFeedback] = useState("");
-  const step = plan.steps.find((s) => s.id === part.step_id);
+  const resolvedStep = step ?? plan.steps.find((s) => s.id === part.step_id);
+  const kindLabel = resolvedStep?.kind ? TASK_KIND_LABEL[resolvedStep.kind] ?? null : null;
+  const approvalGuide =
+    part.status === "review_pending" ? buildApprovalGuide(part, dependents, remainingUnmerged) : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -842,7 +1049,7 @@ function PartDetailModal({
 
   const meta = PART_STATUS_META[part.status] ?? { label: part.status, cls: "pending", group: "pending" };
 
-  return (
+  const modal = (
     <div
       className="modal-backdrop"
       role="dialog"
@@ -857,6 +1064,7 @@ function PartDetailModal({
         <header className="modal-head">
           <div className="part-detail-head-title">
             <code className="part-key-chip">{part.part_key}</code>
+            {kindLabel && <span className="part-kind-pill">{kindLabel}</span>}
             <h3>{part.title}</h3>
             <span className={`part-status-pill pill-${meta.cls}`}>{meta.label}</span>
             <AgentBadge agent={part.assigned_agent} />
@@ -867,16 +1075,78 @@ function PartDetailModal({
         </header>
 
         <div className="modal-body part-detail-body">
-          {step?.instructions && (
+          {approvalGuide && (
+            <div className="part-approval-guide" data-testid="modal-approval-guide">
+              <div className="part-approval-guide-head">
+                <Eye size={13} aria-hidden="true" />
+                <span>{approvalGuide.headline}</span>
+              </div>
+              <p>{approvalGuide.detail}</p>
+              <p className="part-approval-impact">{approvalGuide.impact}</p>
+            </div>
+          )}
+
+          {(resolvedStep?.instructions ||
+            (resolvedStep?.expected_paths?.length ?? 0) > 0 ||
+            part.depends_on.length > 0 ||
+            dependents.length > 0) && (
             <section className="detail-block">
-              <h4>作業指示</h4>
-              <p className="detail-text">{step.instructions}</p>
+              <h4>このパーツで作るもの・位置づけ</h4>
+              {resolvedStep?.instructions && <p className="detail-text">{resolvedStep.instructions}</p>}
+              {(resolvedStep?.expected_paths?.length ?? 0) > 0 && (
+                <div className="part-paths-row" aria-label="想定する対象ファイル範囲">
+                  <span className="part-deps-label">対象範囲:</span>
+                  {resolvedStep!.expected_paths!.map((p) => (
+                    <code key={p} className="part-path-chip">
+                      {p}
+                    </code>
+                  ))}
+                </div>
+              )}
+              {part.depends_on.length > 0 && (
+                <div className="part-deps" aria-label="前提パーツ">
+                  <span className="part-deps-label">前提パーツ:</span>
+                  {part.depends_on.map((dep) => {
+                    const ok = mergedKeys.has(dep);
+                    return (
+                      <span key={dep} className={`dep-chip ${ok ? "ok" : "wait"}`}>
+                        {ok ? "✓" : "⏳"} {dep}
+                        {partTitleByKey.get(dep) ? `（${partTitleByKey.get(dep)}）` : ""}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+              {dependents.length > 0 && (
+                <div className="part-deps" aria-label="後続パーツ">
+                  <span className="part-deps-label">統合後に解放される後続パーツ:</span>
+                  {dependents.map((d) => (
+                    <span key={d.part_key} className="dep-chip unlock">
+                      {d.part_key}（{d.title}）
+                    </span>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {part.summary && (
+            <section className="detail-block">
+              <h4>実装結果サマリー（作業エージェント報告）</h4>
+              <p className="detail-text">{part.summary}</p>
+            </section>
+          )}
+
+          {part.error && (
+            <section className="detail-block">
+              <h4>エラー詳細</h4>
+              <p className="part-error">{part.error}</p>
             </section>
           )}
 
           {part.acceptance_criteria.length > 0 && (
             <section className="detail-block">
-              <h4>受け入れ基準</h4>
+              <h4>受け入れ基準（OK条件）</h4>
               <ul className="part-criteria">
                 {part.acceptance_criteria.map((c, i) => (
                   <li key={i}>{c}</li>
@@ -985,4 +1255,6 @@ function PartDetailModal({
       </div>
     </div>
   );
+
+  return createPortal(modal, document.body);
 }

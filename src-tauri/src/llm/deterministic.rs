@@ -194,7 +194,9 @@ impl OverseerBrain for DeterministicBrain {
                 StepDraft {
                     title: format!("「{goal}」のコア実装パーツ"),
                     kind: Some(TaskKind::Implement),
-                    instructions: "設計に沿ってコア機能を実装し、単体テストで動作を確認する。起動・利用コマンドがあれば `KANTOKU_USAGE: <command>` を出力する。".into(),
+                    instructions: format!(
+                        "共通設計に沿って「{goal}」の中核機能を実装し、単体テストで動作を確認する。"
+                    ),
                     expected_paths: vec![],
                     recommended_worker: Some(WorkerKind::Claude),
                     part_key: Some("core-impl".into()),
@@ -205,7 +207,9 @@ impl OverseerBrain for DeterministicBrain {
                 StepDraft {
                     title: "使い方ドキュメントパーツ（README）".into(),
                     kind: Some(TaskKind::Docs),
-                    instructions: "README に概要・セットアップ・使い方の例を記載する。".into(),
+                    instructions: format!(
+                        "README とドキュメントに「{goal}」の概要・セットアップ・使い方の例をまとめる。"
+                    ),
                     expected_paths: vec!["README.md".into(), "docs/**".into()],
                     recommended_worker: Some(WorkerKind::Agy),
                     part_key: Some("docs-guide".into()),
@@ -216,7 +220,9 @@ impl OverseerBrain for DeterministicBrain {
                 StepDraft {
                     title: "結合テストパーツの追加と検証".into(),
                     kind: Some(TaskKind::Test),
-                    instructions: "全パーツ結合後の自動テストを追加して実行し、全て通ることを確認する。検証コマンドを `KANTOKU_VERIFY: <command>` 行で出力する。".into(),
+                    instructions: format!(
+                        "「{goal}」の全パーツ結合後の自動テストを追加・実行し、シナリオどおり動くことを確認する。"
+                    ),
                     expected_paths: vec!["tests/**".into()],
                     recommended_worker: Some(WorkerKind::Codex),
                     part_key: Some("integration-tests".into()),

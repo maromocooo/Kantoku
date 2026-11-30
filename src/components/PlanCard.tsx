@@ -344,34 +344,44 @@ export default function PlanCard({
                   </span>
                 </div>
                 <div className="plan-parts-grid">
-                  {list.map((part) => (
-                    <div
-                      key={part.part_key}
-                      className={`plan-part-tile status-${part.status}`}
-                      data-testid="plan-part-tile"
-                    >
-                      <div className="plan-part-tile-head">
-                        <code className="part-key-chip sm">{part.part_key}</code>
-                        <span className={`part-mini-status st-${part.status}`}>
-                          {PART_MINI_LABEL[part.status] ?? part.status}
-                        </span>
-                      </div>
-                      <div className="plan-part-tile-title">{inline(part.title)}</div>
-                      <div className="plan-part-tile-meta">
-                        <AgentBadge agent={part.assigned_agent} />
-                        {part.depends_on.length > 0 && (
-                          <span className="muted small" title={`前提パーツ: ${part.depends_on.join(", ")}`}>
-                            <GitBranch size={10} aria-hidden="true" /> 依存 {part.depends_on.length}
+                  {list.map((part) => {
+                    const step = plan.steps.find((s) => s.id === part.step_id);
+                    const scope = step?.instructions
+                      ? step.instructions
+                          .replace(/[^。\n]*KANTOKU_(?:VERIFY|USAGE|SUMMARY|QUESTION|OPTIONS)[^。\n]*[。\n]?/g, "")
+                          .replace(/\s+/g, " ")
+                          .trim()
+                      : "";
+                    return (
+                      <div
+                        key={part.part_key}
+                        className={`plan-part-tile status-${part.status}`}
+                        data-testid="plan-part-tile"
+                      >
+                        <div className="plan-part-tile-head">
+                          <code className="part-key-chip sm">{part.part_key}</code>
+                          <span className={`part-mini-status st-${part.status}`}>
+                            {PART_MINI_LABEL[part.status] ?? part.status}
                           </span>
-                        )}
-                        {part.verification_commands.length > 0 && (
-                          <span className="muted small" title={part.verification_commands.join(" / ")}>
-                            <ShieldCheck size={10} aria-hidden="true" /> 単体検証 {part.verification_commands.length}
-                          </span>
-                        )}
+                        </div>
+                        <div className="plan-part-tile-title">{inline(part.title)}</div>
+                        {scope && <p className="plan-part-tile-desc">{scope}</p>}
+                        <div className="plan-part-tile-meta">
+                          <AgentBadge agent={part.assigned_agent} />
+                          {part.depends_on.length > 0 && (
+                            <span className="muted small" title={`前提パーツ: ${part.depends_on.join(", ")}`}>
+                              <GitBranch size={10} aria-hidden="true" /> 依存 {part.depends_on.length}
+                            </span>
+                          )}
+                          {part.verification_commands.length > 0 && (
+                            <span className="muted small" title={part.verification_commands.join(" / ")}>
+                              <ShieldCheck size={10} aria-hidden="true" /> 単体検証 {part.verification_commands.length}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             ))}

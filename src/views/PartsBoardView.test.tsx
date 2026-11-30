@@ -76,6 +76,14 @@ function makeParallelPlan(partCount = 8): Plan {
       id: pt.step_id,
       position: i + 1,
       title: pt.title,
+      kind: pt.part_key === "foundation" ? "design" : pt.part_key === "integration" ? "test" : "implement",
+      instructions:
+        pt.part_key === "foundation"
+          ? "共通の型定義とディレクトリ構成を整える。"
+          : pt.part_key === "integration"
+            ? "全パーツを結合した統合テストを実行する。検証コマンドを `KANTOKU_VERIFY: pytest` 行で出力する。"
+            : `${pt.title} のコア処理と単体テストを実装する。`,
+      expected_paths: pt.part_key === "integration" ? ["tests/**"] : [`src/${pt.part_key}.py`],
       status: pt.status === "merged" ? "completed" : "pending",
       assigned_agent: pt.assigned_agent,
       routing_reason: null,
@@ -123,9 +131,15 @@ describe("PartsBoardView", () => {
       (el) => el.getAttribute("data-part-key") === "module-2",
     )!;
 
-    // Open diff detail modal.
-    await user.click(within(reviewCard).getByRole("button", { name: "詳細・差分" }));
+    // Open diff detail modal via the inline review button and verify portal + context.
+    await user.click(within(reviewCard).getByRole("button", { name: "差分・詳細を確認" }));
     const modal = await screen.findByTestId("part-detail-modal");
+    expect(modal.parentElement).toBe(document.body);
+    expect(within(modal).getByTestId("modal-approval-guide")).toHaveTextContent(
+      "承認のお願い：このパーツの変更をメインへ統合してよいですか？",
+    );
+    expect(modal).toHaveTextContent("実装結果サマリー（作業エージェント報告）");
+    expect(modal).toHaveTextContent("module-2 を実装して単体テストを通しました");
     await waitFor(() => expect(modal).toHaveTextContent("src/module-2.ts"));
     await user.click(within(modal).getByRole("button", { name: "閉じる" }));
 
@@ -188,6 +202,32 @@ describe("PartsBoardView", () => {
     await user.type(within(box).getByRole("textbox"), "JSON でお願いします");
     await user.click(within(box).getByRole("button", { name: "回答して作業を再開" }));
     expect(answerSpy).toHaveBeenCalledWith("q-part-2", [{ question_id: "q1", answer: "JSON でお願いします" }], false);
+  });
+
+  it("explains what each part builds, hides raw KANTOKU_* directives, and states what approval unlocks", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    api.data.plans.push(makeParallelPlan(5));
+
+    render(<PartsBoardView api={api} project={project} />);
+    const cards = await screen.findAllByTestId("part-card");
+
+    const reviewCard = cards.find((el) => el.getAttribute("data-part-key") === "module-2")!;
+    expect(reviewCard).toHaveTextContent("実装");
+    expect(within(reviewCard).getByTestId("part-scope")).toHaveTextContent("機能パーツ 2 のコア処理と単体テストを実装する。");
+    expect(reviewCard).toHaveTextContent("後続:");
+    expect(reviewCard).toHaveTextContent("integration");
+    expect(reviewCard).toHaveTextContent("src/module-2.py");
+    const guide = within(reviewCard).getByTestId("part-approval-guide");
+    expect(guide).toHaveTextContent("承認のお願い：このパーツの変更をメインへ統合してよいですか？");
+    expect(guide).toHaveTextContent("「全体統合」(integration)");
+
+    const integrationCard = cards.find((el) => el.getAttribute("data-part-key") === "integration")!;
+    expect(integrationCard).toHaveTextContent("テスト");
+    const scope = within(integrationCard).getByTestId("part-scope");
+    expect(scope).toHaveTextContent("全パーツを結合した統合テストを実行する。");
+    expect(scope).not.toHaveTextContent("KANTOKU_VERIFY");
+    expect(scope).toHaveTextContent("tests/**");
   });
 });
 

@@ -28,9 +28,14 @@ export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
   const secs = ms / 1000;
   if (secs < 60) return `${secs.toFixed(1)}s`;
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  return `${m}m ${s}s`;
+  const totalMins = Math.floor(secs / 60);
+  if (totalMins < 60) {
+    const s = Math.round(secs % 60);
+    return `${totalMins}m ${s}s`;
+  }
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  return `${h}h ${m}m`;
 }
 
 interface Props {
