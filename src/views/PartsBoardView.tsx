@@ -440,7 +440,10 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
     }
   }
 
-  const maxWorkers = details.max_parallel_workers ?? 3;
+  const configuredWorkers = details.max_parallel_workers ?? 3;
+  const effectiveWorkers = details.effective_parallel_workers ?? configuredWorkers;
+  const isFallbackSerial =
+    Boolean(details.parallel_fallback_reason) || effectiveWorkers < configuredWorkers;
   const liveWorkerCount = activeAgents.filter(
     (a) => a.role === "worker" && (!a.project_id || a.project_id === project.id),
   ).length;
@@ -548,9 +551,14 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                 <h3>{plan.goal}</h3>
               </div>
               <div className="parts-hero-badges">
-                <span className="meta-pill">
+                <span
+                  className={`meta-pill ${isFallbackSerial ? "fallback-warn" : ""}`}
+                  title={details.parallel_fallback_reason ?? undefined}
+                  data-testid="parallel-slots-pill"
+                >
                   <GitBranch size={12} aria-hidden="true" />
-                  並列枠 {Math.min(runningSlotCount, maxWorkers)} / {maxWorkers}
+                  並列枠 {Math.min(runningSlotCount, effectiveWorkers)} / {effectiveWorkers}
+                  {effectiveWorkers < configuredWorkers ? `（設定 ${configuredWorkers}）` : ""}
                 </span>
                 <span className={`meta-pill ${details.require_part_approval ? "checkpoint-on" : ""}`}>
                   <Eye size={12} aria-hidden="true" />
@@ -559,6 +567,13 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                 <span className={`status-pill pill-${plan.status}`}>{PLAN_STATUS_LABEL[plan.status] ?? plan.status}</span>
               </div>
             </div>
+
+            {details.parallel_fallback_reason && (
+              <div className="parts-fallback-banner" role="status" data-testid="parallel-fallback-banner">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{details.parallel_fallback_reason}</span>
+              </div>
+            )}
 
             <ol className="pipeline-stages" aria-label="開発フェーズ">
               <li className={`stage-item ${stage1Done ? "done" : "current"}`}>

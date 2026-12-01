@@ -370,3 +370,70 @@ fn update_plan_options_switches_strategy_and_concurrency_before_approval() {
         .unwrap();
     assert_eq!(PlanDetails::from_plan(&seq).execution_strategy, ExecutionStrategy::Sequential);
 }
+
+#[test]
+fn parallel_parts_auto_bootstraps_git_worktrees_on_non_git_directory() {
+    let e = E2e::new();
+    let non_git_root = tempfile::tempdir().unwrap();
+    assert!(!non_git_root.path().join(".git").exists());
+
+    let store = e.open_store();
+    let project = store
+        .lock()
+        .unwrap()
+        .upsert_project("fresh-folder", Some(&non_git_root.path().to_string_lossy()), None)
+        .unwrap();
+
+    // Two independent Wave-0 parts so they run concurrently once Git worktrees are bootstrapped.
+    let mut draft = parallel_draft();
+    draft.steps = draft
+        .steps
+        .into_iter()
+        .filter(|s| matches!(s.part_key.as_deref(), Some("part-alpha") | Some("part-beta")))
+        .map(|mut s| {
+            s.depends_on.clear();
+            s
+        })
+        .collect();
+    draft.verification_commands = vec!["sh tests/test_alpha.sh".into(), "sh tests/test_beta.sh".into()];
+    draft.usage_commands = vec![];
+
+    let sink = Arc::new(CollectingSink::new());
+    let mut cfg = e.config();
+    cfg.parallel_parts_mode = true;
+    cfg.max_parallel_workers = 2;
+    cfg.require_part_approval = false;
+    cfg.daihon_watch_after_plan = false;
+
+    let orch = Orchestrator::new(
+        store.clone(),
+        Arc::new(MockOverseerBrain::with_plan(draft)),
+        custom_workers(&e),
+        cfg,
+    )
+    .with_sink(sink.clone());
+
+    let plan = orch
+        .handle_message(&project.id, None, "新しいフォルダで並列開発して")
+        .unwrap()
+        .plan
+        .unwrap();
+    let outcome = orch.approve_and_run_plan(&plan.id).unwrap();
+    assert_eq!(outcome.plan.status, "completed", "{:?}", outcome.failure);
+
+    // Git repo was auto-initialized and full concurrency (2) was used with no fallback warning.
+    assert!(non_git_root.path().join(".git").exists());
+    let final_details = PlanDetails::from_plan(&outcome.plan);
+    assert_eq!(final_details.effective_parallel_workers, Some(2));
+    assert!(final_details.parallel_fallback_reason.is_none());
+    assert!(final_details.parts.iter().all(|p| p.status == PartStatus::Merged));
+    assert!(non_git_root.path().join("src/alpha.sh").is_file());
+    assert!(non_git_root.path().join("src/beta.sh").is_file());
+
+    // Workers genuinely executed inside isolated `.kantoku/worktrees/` directories.
+    let worker_log = std::fs::read_to_string(&e.log).unwrap();
+    assert!(
+        worker_log.contains(".kantoku/worktrees/"),
+        "expected isolated worktree paths in worker log:\n{worker_log}"
+    );
+}

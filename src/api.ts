@@ -247,6 +247,10 @@ export interface PlanDetails {
   execution_strategy?: ExecutionStrategy;
   /** Maximum worker agents running concurrently in parallel-parts mode. */
   max_parallel_workers?: number;
+  /** Actual concurrency used at runtime (may be capped to 1 when worktree isolation is unavailable). */
+  effective_parallel_workers?: number | null;
+  /** Human-readable explanation when runtime concurrency had to fall back below max_parallel_workers. */
+  parallel_fallback_reason?: string | null;
   /** Pause each part in `review_pending` after unit tests pass for user review. */
   require_part_approval?: boolean;
   /** Decomposed parts with live status, dependencies and per-part test results. */

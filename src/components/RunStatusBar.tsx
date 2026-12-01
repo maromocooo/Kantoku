@@ -61,7 +61,8 @@ export default function RunStatusBar({
   );
   const mergedParts = parts.filter((p) => p.status === "merged");
   const reviewParts = parts.filter((p) => p.status === "review_pending");
-  const maxWorkers = details.max_parallel_workers ?? 3;
+  const configuredWorkers = details.max_parallel_workers ?? 3;
+  const maxWorkers = details.effective_parallel_workers ?? configuredWorkers;
 
   const total = isParallel ? parts.length : plan.steps.length || 1;
   const done = isParallel ? mergedParts.length : plan.steps.filter((s) => s.status === "completed").length;
@@ -109,8 +110,9 @@ export default function RunStatusBar({
             ) : (
               <Loader2 size={14} className="spin" aria-hidden="true" />
             )}
-            <span className="run-step">
+            <span className="run-step" title={details.parallel_fallback_reason ?? undefined}>
               パーツ並列開発（稼働 {activeParts.length}/{maxWorkers}
+              {maxWorkers < configuredWorkers ? `・設定 ${configuredWorkers}` : ""}
               {reviewParts.length > 0 ? ` ・ 確認待ち ${reviewParts.length} 件` : ""}）
             </span>
             {onOpenPartsBoard && (

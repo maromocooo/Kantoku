@@ -401,4 +401,31 @@ describe("PartsBoardView — Phase 1 capabilities, VerifyPending timer & self-re
     expect(feed).toHaveTextContent("キーリピート間隔は OS 既定値をそのまま使う");
     expect(feed).toHaveTextContent("修飾キー単独押下は送らない仕様に調整した");
   });
+
+  it("displays effective concurrency and fallback reason banner when runtime concurrency is capped", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const base = makeParallelPlan(3);
+    const d = JSON.parse(base.details_json!);
+    d.max_parallel_workers = 10;
+    d.effective_parallel_workers = 1;
+    d.parallel_fallback_reason =
+      "Git worktree 隔離を準備できないため 1 並列で安全に実行中（初回コミット未作成）";
+    d.parts[0].status = "running";
+    d.parts[1].status = "pending";
+    d.parts[2].status = "pending";
+    base.details_json = JSON.stringify(d);
+    api.data.plans.push(base);
+
+    render(<PartsBoardView api={api} project={project} />);
+
+    const slotsPill = await screen.findByTestId("parallel-slots-pill");
+    expect(slotsPill).toHaveTextContent("並列枠 1 / 1（設定 10）");
+    expect(slotsPill).toHaveClass("fallback-warn");
+
+    const banner = screen.getByTestId("parallel-fallback-banner");
+    expect(banner).toHaveTextContent(
+      "Git worktree 隔離を準備できないため 1 並列で安全に実行中（初回コミット未作成）",
+    );
+  });
 });

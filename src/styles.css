@@ -5253,6 +5253,29 @@ input[type="radio"] {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 35%, transparent);
 }
+.meta-pill.fallback-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  font-weight: 600;
+}
+.parts-fallback-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.parts-fallback-banner svg {
+  color: var(--warn);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
 
 .pipeline-stages {
   list-style: none;

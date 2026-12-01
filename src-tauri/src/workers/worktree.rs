@@ -75,9 +75,108 @@ fn git_commit_cmd(dir: &Path, args: &[&str]) -> Result<Output, String> {
         .map_err(|e| format!("failed to invoke git commit {:?}: {e}", args))
 }
 
+/// Result of preparing `root` for isolated parallel `git worktree` execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeBootstrap {
+    /// Repository already had a Git history (`HEAD`); untouched.
+    AlreadyReady,
+    /// Ran `git init` and created a safe initial commit so parallel worktrees work immediately.
+    InitializedRepo,
+    /// Repository existed with an unborn `HEAD`; created an empty initial commit.
+    CreatedInitialCommit,
+}
+
 /// True when `root` is a git work tree with at least one commit (`HEAD`).
 pub fn is_worktree_supported(root: &Path) -> bool {
     is_git_repo(root) && git_stdout(root, &["rev-parse", "--verify", "HEAD"]).is_ok()
+}
+
+/// Ensure `root` can create isolated `git worktree`s for parallel part development.
+///
+/// - If `root` already has a Git repo and `HEAD`, does nothing.
+/// - If `root` is not a Git repo yet, runs `git init -b main` (falling back to
+///   `git init`), adds `.kantoku/` to `.git/info/exclude`, stages only safe
+///   Daihon starter files (`.gitignore`, `.daihon.toml`, `scenarios/`) if
+///   present, and creates an initial commit (`--allow-empty`).
+/// - If `root` is an empty Git repo with an unborn `HEAD`, creates an empty
+///   initial commit (`--only --allow-empty`) without touching staged/untracked
+///   user files.
+pub fn ensure_worktree_ready(root: &Path) -> Result<WorktreeBootstrap, String> {
+    if !root.is_dir() {
+        return Err(format!("作業ディレクトリが存在しません: {}", root.display()));
+    }
+    if is_worktree_supported(root) {
+        ensure_git_exclude(root);
+        return Ok(WorktreeBootstrap::AlreadyReady);
+    }
+
+    let was_repo = is_git_repo(root);
+    if !was_repo {
+        let init = git_out(root, &["init", "-b", "main"])?;
+        if !init.status.success() {
+            let fallback = git_out(root, &["init"])?;
+            if !fallback.status.success() {
+                return Err(format!(
+                    "git init に失敗しました: {}",
+                    String::from_utf8_lossy(&fallback.stderr).trim()
+                ));
+            }
+        }
+    }
+
+    ensure_git_exclude(root);
+
+    if !was_repo {
+        // Stage only Kantoku/Daihon starter metadata if present (never arbitrary user files or secrets).
+        let mut starter_paths: Vec<&str> = Vec::new();
+        for rel in [".gitignore", ".daihon.toml", "scenarios"] {
+            if root.join(rel).exists() {
+                starter_paths.push(rel);
+            }
+        }
+        if !starter_paths.is_empty() {
+            let mut add_args = vec!["add", "--"];
+            add_args.extend(starter_paths);
+            let _ = git_out(root, &add_args);
+        }
+        let commit = git_commit_cmd(
+            root,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "chore: initial commit for Kantoku parallel worktrees",
+            ],
+        )?;
+        if !commit.status.success() {
+            return Err(format!(
+                "初回コミットの作成に失敗しました: {} {}",
+                String::from_utf8_lossy(&commit.stdout).trim(),
+                String::from_utf8_lossy(&commit.stderr).trim()
+            ));
+        }
+        return Ok(WorktreeBootstrap::InitializedRepo);
+    }
+
+    // Existing repo with unborn HEAD: create an empty root commit without sweeping user index/files.
+    let commit = git_commit_cmd(
+        root,
+        &[
+            "commit",
+            "--only",
+            "--allow-empty",
+            "-m",
+            "chore: initial commit for Kantoku parallel worktrees",
+        ],
+    )?;
+    if !commit.status.success() {
+        return Err(format!(
+            "初回コミットの作成に失敗しました: {} {}",
+            String::from_utf8_lossy(&commit.stdout).trim(),
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    Ok(WorktreeBootstrap::CreatedInitialCommit)
 }
 
 /// Sanitize a part key into a safe git branch / directory segment.
@@ -501,5 +600,65 @@ mod tests {
         let wt = create_part_worktree(dir.path(), "p1", "ui").unwrap();
         assert!(!wt.isolated);
         assert_eq!(wt.path, dir.path());
+    }
+
+    #[test]
+    fn ensure_worktree_ready_initializes_non_git_dir_and_keeps_secrets_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".daihon.toml"), "scenarios = \"scenarios\"\n").unwrap();
+        std::fs::write(dir.path().join(".env"), "API_SECRET=do_not_commit\n").unwrap();
+
+        assert!(!is_worktree_supported(dir.path()));
+        let outcome = ensure_worktree_ready(dir.path()).unwrap();
+        assert_eq!(outcome, WorktreeBootstrap::InitializedRepo);
+        assert!(is_worktree_supported(dir.path()));
+
+        // Starter file was committed so worktrees see it, while secrets remain untracked.
+        let tracked = git_stdout(dir.path(), &["ls-files"]).unwrap();
+        assert!(tracked.lines().any(|l| l == ".daihon.toml"), "tracked={tracked}");
+        assert!(!tracked.lines().any(|l| l == ".env"), "secret must not be tracked: {tracked}");
+
+        // Parallel isolated worktrees now work immediately.
+        let wt = create_part_worktree(dir.path(), "plan-boot", "alpha").unwrap();
+        assert!(wt.isolated);
+        assert!(wt.path.join(".daihon.toml").is_file());
+        cleanup_part_worktree(dir.path(), &wt);
+    }
+
+    #[test]
+    fn ensure_worktree_ready_handles_unborn_head_without_sweeping_staged_files_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = Command::new("git").arg("-C").arg(dir.path()).args(["init", "-q"]).output().unwrap();
+        assert!(init.status.success());
+
+        // Stage a user file in the empty repo before Kantoku runs.
+        std::fs::write(dir.path().join("user_staged.txt"), "keep staged\n").unwrap();
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "user_staged.txt"])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        assert!(!is_worktree_supported(dir.path()));
+
+        let outcome = ensure_worktree_ready(dir.path()).unwrap();
+        assert_eq!(outcome, WorktreeBootstrap::CreatedInitialCommit);
+        assert!(is_worktree_supported(dir.path()));
+
+        // Root commit must be empty — user's staged file must NOT have been swept into HEAD.
+        let committed = git_stdout(dir.path(), &["ls-tree", "-r", "--name-only", "HEAD"]).unwrap();
+        assert!(committed.trim().is_empty(), "expected empty root commit, got: {committed}");
+        let staged_status = git_stdout(dir.path(), &["status", "--porcelain"]).unwrap();
+        assert!(
+            staged_status.contains("A  user_staged.txt"),
+            "user staged file should remain staged: {staged_status}"
+        );
+
+        // Calling a second time is a no-op (`AlreadyReady`, commit count unchanged).
+        let before = git_stdout(dir.path(), &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(ensure_worktree_ready(dir.path()).unwrap(), WorktreeBootstrap::AlreadyReady);
+        let after = git_stdout(dir.path(), &["rev-list", "--count", "HEAD"]).unwrap();
+        assert_eq!(before, after);
     }
 }

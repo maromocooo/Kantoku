@@ -57,6 +57,12 @@ pub struct PlanDetails {
     /// Minor assumptions the overseer made while drafting the plan (shown on PlanCard).
     #[serde(default)]
     pub assumptions: Vec<String>,
+    /// Actual concurrency active during execution (may be 1 if git worktree isolation failed).
+    #[serde(default)]
+    pub effective_parallel_workers: Option<usize>,
+    /// Human-readable reason when runtime concurrency had to fall back below `max_parallel_workers`.
+    #[serde(default)]
+    pub parallel_fallback_reason: Option<String>,
 }
 
 fn default_max_parallel_workers() -> usize {

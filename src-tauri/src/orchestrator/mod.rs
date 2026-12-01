@@ -1681,6 +1681,8 @@ impl Orchestrator {
             capabilities: plan_capabilities,
             progress_reports: Vec::new(),
             assumptions: draft.assumptions.clone(),
+            effective_parallel_workers: None,
+            parallel_fallback_reason: None,
         };
         let mut plan = self.db(|s| {
             for old in s.list_plans(project_id)? {

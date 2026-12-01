@@ -129,27 +129,45 @@ impl Orchestrator {
         resuming: bool,
     ) -> Result<std::result::Result<(), String>> {
         let details = PlanDetails::from_plan(plan);
-        let isolated_supported = worktree::is_worktree_supported(root);
         let configured_concurrency = details.max_parallel_workers.clamp(1, 16);
-        let max_concurrency = if isolated_supported {
-            configured_concurrency
-        } else {
-            self.logger.info(
-                "orchestrator",
-                "Git コミット履歴がないディレクトリのため、worktree 隔離ではなく同一ディレクトリで 1 パーツずつ安全に実行します",
-            );
-            1
-        };
+        let (max_concurrency, fallback_reason): (usize, Option<String>) =
+            match worktree::ensure_worktree_ready(root) {
+                Ok(worktree::WorktreeBootstrap::AlreadyReady) => (configured_concurrency, None),
+                Ok(worktree::WorktreeBootstrap::InitializedRepo) => {
+                    let msg = format!(
+                        "🌱 Git リポジトリが未初期化だったため自動で `git init` と初回コミットを作成しました（最大 {configured_concurrency} 並列の worktree 隔離を有効化）"
+                    );
+                    self.logger.info("orchestrator", &msg);
+                    let _ = self.post(session_id, "progress", &msg);
+                    (configured_concurrency, None)
+                }
+                Ok(worktree::WorktreeBootstrap::CreatedInitialCommit) => {
+                    let msg = format!(
+                        "🌱 初回コミット（HEAD）が未作成だったため空の初期コミットを作成しました（最大 {configured_concurrency} 並列の worktree 隔離を有効化）"
+                    );
+                    self.logger.info("orchestrator", &msg);
+                    let _ = self.post(session_id, "progress", &msg);
+                    (configured_concurrency, None)
+                }
+                Err(reason) => {
+                    let note = format!(
+                        "Git worktree 隔離を準備できないため 1 並列で安全に実行中（{reason}）"
+                    );
+                    self.logger.warn("orchestrator", &note);
+                    (1, Some(note))
+                }
+            };
         let require_approval = details.require_part_approval;
         let total_parts = details.parts.len();
 
-        if resuming {
-            // Sync with persisted step completion and reset interrupted
-            // active/failed parts back to Pending while keeping already
-            // Merged / ReviewPending / Approved parts untouched.
-            self.db(|s| {
-                let p = s.get_plan(&plan.id)?;
-                let mut d = PlanDetails::from_plan(&p);
+        // Persist effective concurrency / fallback reason (and reset interrupted parts on resume)
+        // so the Parts Board accurately reflects real runtime parallelism.
+        self.db(|s| {
+            let p = s.get_plan(&plan.id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            d.effective_parallel_workers = Some(max_concurrency);
+            d.parallel_fallback_reason = fallback_reason.clone();
+            if resuming {
                 for part in &mut d.parts {
                     let step_completed = p
                         .steps
@@ -166,16 +184,22 @@ impl Orchestrator {
                         part.error = None;
                     }
                 }
-                s.set_plan_details(&plan.id, &d.to_json())
-            })?;
-            let fresh = self.db(|s| s.get_plan(&plan.id))?;
-            self.emit(OrchestratorEvent::PlanUpdated { plan: fresh });
-        }
+            }
+            s.set_plan_details(&plan.id, &d.to_json())
+        })?;
+        let fresh = self.db(|s| s.get_plan(&plan.id))?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: fresh });
 
-        let start_msg = format!(
-            "🧩 パーツ並列開発を開始します（全 {total_parts} パーツ・最大並列数 {max_concurrency}・ユーザー確認: {}）",
-            if require_approval { "ON" } else { "OFF" }
-        );
+        let start_msg = match &fallback_reason {
+            Some(reason) => format!(
+                "🧩 パーツ開発を開始します（全 {total_parts} パーツ・実効並列数 1 / 設定 {configured_concurrency}・ユーザー確認: {}）\n> ⚠️ {reason}",
+                if require_approval { "ON" } else { "OFF" }
+            ),
+            None => format!(
+                "🧩 パーツ並列開発を開始します（全 {total_parts} パーツ・最大並列数 {max_concurrency}・ユーザー確認: {}）",
+                if require_approval { "ON" } else { "OFF" }
+            ),
+        };
         self.logger.info("orchestrator", &start_msg);
         self.post(session_id, "progress", &start_msg)?;
 
