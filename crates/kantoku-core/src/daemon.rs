@@ -32,7 +32,7 @@ use crate::process;
 use crate::runtime_log::RuntimeLogBuffer;
 use crate::settings::ExecutionMode;
 use crate::watch::host::{HostedWatchInfo, RunnerFactory, WatchHost, WatchSpec};
-use crate::watch::{DaihonCliWatchRunner, TickOutcome, WatchRunner};
+use crate::watch::TickOutcome;
 
 pub const LAUNCHD_LABEL: &str = "com.kantoku.daemon";
 pub const SOCKET_NAME: &str = "kantokud.sock";
@@ -452,8 +452,9 @@ impl ProgressSink for DaemonEventHub {
 pub struct DaemonOptions {
     pub db_path: PathBuf,
     pub state_dir: PathBuf,
-    /// Builds the runner of each hosted periodic watch. Default: the v1
-    /// `daihon watch` bridge using the `daihon_binary` setting.
+    /// Builds the runner of each hosted periodic watch. Default: the
+    /// daihon-core runner ([`crate::watch::CoreWatchRunner`]; the v1 bridge
+    /// for specs registered with `--runner daihon-cli`).
     pub watch_runner: Option<RunnerFactory>,
 }
 
@@ -477,23 +478,27 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
     serve_with(DaemonOptions::new(db_path, state_dir), shutdown)
 }
 
-/// Default runner factory for hosted watches: the v1 `daihon watch` bridge.
+/// Default runner factory for hosted watches: the daihon-core runner with
+/// the workers configured in the app's settings as the strong model (or the
+/// v1 `daihon watch` bridge for `--runner daihon-cli`, with the
+/// `daihon_binary` setting).
 fn default_watch_runner(state: Arc<AppState>) -> RunnerFactory {
     Arc::new(move |spec: &WatchSpec| {
         let settings = state.settings().ok();
-        let binary = spec
-            .daihon_bin
-            .clone()
-            .or_else(|| settings.as_ref().map(|s| s.daihon_binary.clone()))
-            .unwrap_or_else(|| "daihon".into());
-        let timeout = Duration::from_secs(settings.map(|s| s.workers.timeout_secs.max(60)).unwrap_or(900));
-        Arc::new(DaihonCliWatchRunner::new(binary).with_timeout(timeout)) as Arc<dyn WatchRunner>
+        let mut spec = spec.clone();
+        if spec.daihon_bin.is_none() {
+            spec.daihon_bin = settings.as_ref().map(|s| s.daihon_binary.clone());
+        }
+        let workers = settings.map(|s| s.workers).unwrap_or_default();
+        crate::watch::host::default_runner(&spec, &workers)
     })
 }
 
-/// After a hosted watch ran: log it, and when the v1 daihon bridge actually
-/// verified the repository, reconcile plan capabilities of projects rooted
-/// there and tell connected apps (same as the in-app `daihon watch`).
+/// After a hosted watch ran: log it, and when it actually verified the
+/// repository, reconcile plan capabilities of projects rooted there and tell
+/// connected apps (same as the in-app `daihon watch`). The daihon-core runner
+/// has written its results into the script, so the snapshot is read from the
+/// files (through daihon-core); the v1 bridge keeps asking the `daihon` CLI.
 fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec, outcome: &TickOutcome) {
     let sink: Arc<dyn ProgressSink> = hub.clone();
     let logger = state.runtime_logger(sink.clone());
@@ -501,15 +506,21 @@ fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec,
     let TickOutcome::Ran { report } = outcome else {
         return;
     };
-    if report.runner != crate::watch::runner::DAIHON_CLI_RUNNER || !report.verdict.completed() {
+    if !report.verdict.completed() {
         return;
     }
-    let binary = spec
-        .daihon_bin
-        .clone()
-        .or_else(|| state.settings().ok().map(|s| s.daihon_binary))
-        .unwrap_or_else(|| "daihon".into());
-    if let Ok(fresh) = crate::daihon::DaihonClient::new(&spec.root).with_binary(binary).snapshot() {
+    let client = crate::daihon::DaihonClient::new(&spec.root);
+    let client = if report.runner == crate::watch::runner::DAIHON_CLI_RUNNER {
+        let binary = spec
+            .daihon_bin
+            .clone()
+            .or_else(|| state.settings().ok().map(|s| s.daihon_binary))
+            .unwrap_or_else(|| "daihon".into());
+        client.with_binary(binary)
+    } else {
+        client.with_mode(crate::daihon::SnapshotMode::FilesOnly)
+    };
+    if let Ok(fresh) = client.snapshot() {
         let brief = crate::orchestrator::brief_from_snapshot(&fresh);
         sink.emit(&OrchestratorEvent::DaihonChecked {
             plan_id: String::new(),

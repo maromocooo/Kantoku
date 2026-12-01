@@ -1,0 +1,959 @@
+//! The real watch ([`CoreWatchRunner`]): read the Daihon script with
+//! `daihon-core`, verify the `[auto]` checks of the scenarios that can be
+//! worked on, and record each result with its evidence in the script's state
+//! (`state/` for v2; the check markers in the scenario file for v1).
+//!
+//! Three tiers, cheapest first (design memo 5.4):
+//!
+//! 1. **Script, no model.** `state/scripts/<scenario>/<check>.sh` written for
+//!    the current definition (`script_is_current`) is re-run: exit 0 =
+//!    passed, 77 = cannot run here (state unchanged), anything else = failed
+//!    (with the exit code and a one-line reason). Recorded `by: script`. A
+//!    script for an older definition is not used (`stale_script`).
+//! 2. **Judge** (`kantoku-judge`, `<root>/.kantoku/judge.toml`): does the log
+//!    match the expectation after a script passed; does an already passed
+//!    check without a script need re-verification given the changed files.
+//!    `decide` turns answers into actions: revert widely, promote carefully.
+//!    Every judgement is in the judge log.
+//! 3. **Strong model** ([`super::strong::StrongModel`]): first verification
+//!    (no script), regeneration of a stale script, a judge that is not sure,
+//!    and diagnosis of a failure. Kantoku runs the script it leaves and
+//!    records the script's result; checks that cannot be scripted are
+//!    recorded `by: model` with the model's summary.
+//!
+//! With `--no-model` neither judge models nor the strong model are called:
+//! scripts are re-run and the built-in heuristic judge decides; checks that
+//! need a model are reported as `needs_model` and left unchanged.
+//!
+//! `[manual]` checks are never passed by the watch (people only). The watch
+//! writes only to the script's `state/` and to `.kantoku/`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use daihon_core::{By, Check, CheckRecord, CheckStatus, Evidence, Project, RecordState, Status, Version};
+use kantoku_judge::{
+    decide, judge_or_unknown, Action, CheckRef, Context, Expectation, Judge, JudgeConfig, JudgeKind, Question,
+    QuestionKind, ScriptResult, Thresholds,
+};
+use serde::{Deserialize, Serialize};
+
+use super::runner::{CheckOutcome, CheckResult, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest};
+use super::strong::{StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
+use super::{WatchRunner, WatchVerdict};
+use crate::process::{self, CommandSpec};
+
+/// Name recorded in reports for this runner.
+pub const CORE_RUNNER: &str = "daihon-core";
+/// Exit code of a script meaning "cannot run in this environment".
+pub const EXIT_UNRUNNABLE: i32 = 77;
+/// Longest log excerpt kept in the evidence (spec: about 2000 characters).
+const LOG_LIMIT: usize = 2000;
+
+/// The daihon-core watch runner.
+pub struct CoreWatchRunner {
+    no_model: bool,
+    strong: Option<Arc<dyn StrongModel>>,
+    judge: Option<(Arc<dyn Judge>, bool, Thresholds)>,
+    script_timeout: Duration,
+    escalate_unrunnable: bool,
+}
+
+impl Default for CoreWatchRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoreWatchRunner {
+    pub fn new() -> Self {
+        Self {
+            no_model: false,
+            strong: None,
+            judge: None,
+            script_timeout: Duration::from_secs(300),
+            escalate_unrunnable: false,
+        }
+    }
+
+    /// `--no-model`: call neither judge models nor the strong model.
+    pub fn no_model(mut self, on: bool) -> Self {
+        self.no_model = on;
+        self
+    }
+
+    /// Tier 3. Without one, checks that need it are `needs_model`.
+    pub fn with_strong(mut self, strong: Arc<dyn StrongModel>) -> Self {
+        self.strong = Some(strong);
+        self
+    }
+
+    /// Use this judge instead of the one configured in `.kantoku/judge.toml`.
+    /// `is_model` says whether its calls count as model calls.
+    pub fn with_judge(mut self, judge: Arc<dyn Judge>, is_model: bool, thresholds: Thresholds) -> Self {
+        self.judge = Some((judge, is_model, thresholds));
+        self
+    }
+
+    pub fn with_script_timeout(mut self, timeout: Duration) -> Self {
+        self.script_timeout = timeout;
+        self
+    }
+
+    /// Hand checks whose script exits 77 to the strong model (default off:
+    /// the strong model usually cannot run them here either, and it costs).
+    pub fn escalate_unrunnable(mut self, on: bool) -> Self {
+        self.escalate_unrunnable = on;
+        self
+    }
+
+    fn strong_allowed(&self) -> Option<&Arc<dyn StrongModel>> {
+        if self.no_model {
+            None
+        } else {
+            self.strong.as_ref()
+        }
+    }
+
+    /// The judge for this run: the injected one, or `.kantoku/judge.toml`
+    /// (a command judge is a model; with `--no-model` it is replaced by the
+    /// heuristic judge).
+    fn judge_for(&self, root: &Path, notes: &mut Vec<String>) -> (Arc<dyn Judge>, bool, Thresholds) {
+        if let Some((j, is_model, t)) = &self.judge {
+            if self.no_model && *is_model {
+                return (heuristic_judge(&JudgeConfig::default()), false, t.clone());
+            }
+            return (j.clone(), *is_model, t.clone());
+        }
+        let mut cfg = match JudgeConfig::load_for_root(root) {
+            Ok(c) => c,
+            Err(e) => {
+                notes.push(format!("判定モデルの設定を読めないため、決め打ちの判定を使います: {e}"));
+                let mut c = JudgeConfig::default();
+                c.resolve_paths(root);
+                c
+            }
+        };
+        let is_model = |c: &JudgeConfig| {
+            c.kind == JudgeKind::Command || c.shadow.as_ref().is_some_and(|s| s.kind == JudgeKind::Command)
+        };
+        if self.no_model && is_model(&cfg) {
+            cfg.kind = JudgeKind::Heuristic;
+            cfg.command = None;
+            cfg.shadow = None;
+        }
+        match kantoku_judge::build_judge(&cfg) {
+            Ok(j) => {
+                let model = is_model(&cfg);
+                (Arc::from(j), model, cfg.thresholds.clone())
+            }
+            Err(e) => {
+                notes.push(format!("判定モデルを組み立てられないため、決め打ちの判定を使います: {e}"));
+                (heuristic_judge(&cfg), false, cfg.thresholds.clone())
+            }
+        }
+    }
+}
+
+fn heuristic_judge(cfg: &JudgeConfig) -> Arc<dyn Judge> {
+    Arc::new(kantoku_judge::HeuristicJudge::new(cfg.heuristic.clone()))
+}
+
+impl WatchRunner for CoreWatchRunner {
+    fn name(&self) -> &str {
+        CORE_RUNNER
+    }
+
+    fn run_once(&self, req: &WatchRequest<'_>) -> RunnerOutput {
+        match self.run(req) {
+            Ok(out) => out,
+            Err(e) => RunnerOutput::new(WatchVerdict::Error, e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One run
+// ---------------------------------------------------------------------------
+
+struct Run<'a> {
+    runner: &'a CoreWatchRunner,
+    root: &'a Path,
+    state_dir: &'a Path,
+    progress: &'a (dyn Fn(&str) + Sync),
+    judge: Arc<dyn Judge>,
+    judge_is_model: bool,
+    thresholds: Thresholds,
+    changed_files: Vec<String>,
+    summary: VerifySummary,
+}
+
+/// Small per-repository memory of the runner (`.kantoku/watch/verify.json`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct VerifyMemory {
+    /// `HEAD` at the end of the last completed run (for "changed files").
+    #[serde(default)]
+    last_head: Option<String>,
+}
+
+fn memory_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("watch").join("verify.json")
+}
+
+impl CoreWatchRunner {
+    fn run(&self, req: &WatchRequest<'_>) -> Result<RunnerOutput, String> {
+        let Some(mut project) = crate::daihon::script::open_project(req.root).map_err(|e| e.to_string())? else {
+            return Ok(RunnerOutput::new(
+                WatchVerdict::NotConnected,
+                "台本が見つかりません（daihon/spec.md も scenarios/*.md もありません）",
+            ));
+        };
+        let mut notes = Vec::new();
+        let (judge, judge_is_model, thresholds) = self.judge_for(req.root, &mut notes);
+        let memory: VerifyMemory = std::fs::read_to_string(memory_path(req.state_dir))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let changed_files = changed_files(req.root, memory.last_head.as_deref(), &project.script.state_dir());
+        let mut run = Run {
+            runner: self,
+            root: req.root,
+            state_dir: req.state_dir,
+            progress: req.progress,
+            judge,
+            judge_is_model,
+            thresholds,
+            changed_files,
+            summary: VerifySummary {
+                script_version: match project.script.version {
+                    Version::V1 => "v1".into(),
+                    Version::V2 => "v2".into(),
+                },
+                no_model: self.no_model,
+                format_errors: project.report.errors(),
+                ..Default::default()
+            },
+        };
+        let targets = run.select(&project, req.scenario)?;
+        for sid in targets {
+            run.verify_scenario(&mut project, &sid);
+        }
+        let head = git(req.root, &["rev-parse", "HEAD"]);
+        if head.is_some() {
+            let _ = std::fs::create_dir_all(req.state_dir.join("watch"));
+            let _ = std::fs::write(
+                memory_path(req.state_dir),
+                serde_json::to_string_pretty(&VerifyMemory { last_head: head }).unwrap_or_default() + "\n",
+            );
+        }
+
+        let s = run.summary;
+        let failed = s.count(CheckResult::Failed) + s.count(CheckResult::Error);
+        let verdict = if failed > 0 { WatchVerdict::Failed } else { WatchVerdict::Passed };
+        let mut headline = s.headline();
+        if s.checks.is_empty() {
+            headline = format!("確かめる [auto] のチェックがありませんでした（{headline}）");
+        }
+        if s.format_errors > 0 {
+            headline.push_str(&format!("。台本に形式エラーが {} 件あります（daihon validate）", s.format_errors));
+        }
+        let mut details: Vec<String> = s
+            .checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}/{}: {}{}",
+                    c.scenario,
+                    c.check,
+                    c.result.label_ja(),
+                    c.summary.as_deref().map(|x| format!(" — {x}")).unwrap_or_default()
+                )
+            })
+            .collect();
+        details.extend(s.not_verified.iter().map(|n| format!("{}: 確かめていない — {}", n.scenario, n.reason)));
+        details.extend(notes);
+        let mut out = RunnerOutput::new(verdict, headline).with_details(details.join("\n"));
+        out.verify = Some(s);
+        Ok(out)
+    }
+}
+
+impl Run<'_> {
+    fn note(&self, line: &str) {
+        (self.progress)(line);
+    }
+
+    /// Scenarios to verify (in list order). A scenario named with
+    /// `--scenario` that cannot be worked on is reported, not verified.
+    fn select(&mut self, project: &Project, only: Option<&str>) -> Result<Vec<String>, String> {
+        let report = daihon_core::status_report(&project.script);
+        if let Some(id) = only {
+            if project.script.scenario(id).is_none() {
+                return Err(format!("シナリオ `{id}` は台本にありません"));
+            }
+        }
+        let mut out = Vec::new();
+        for view in &report.scenarios {
+            if only.is_some_and(|id| id != view.id) {
+                continue;
+            }
+            let reason = if view.status == Status::Declined {
+                Some("見送りのシナリオ".to_string())
+            } else if view.status == Status::Undetailed {
+                Some("詳細（scenarios/<id>.md）がない".to_string())
+            } else if !view.blocked_by.is_empty() {
+                Some(format!(
+                    "依存が満たされていない: {}",
+                    view.blocked_by.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")
+                ))
+            } else {
+                None
+            };
+            match reason {
+                Some(reason) => self.summary.not_verified.push(ScenarioNote {
+                    scenario: view.id.clone(),
+                    reason,
+                }),
+                None => out.push(view.id.clone()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn verify_scenario(&mut self, project: &mut Project, sid: &str) {
+        let Some(entry) = project.script.scenario(sid) else { return };
+        let checks: Vec<(String, Check)> = entry
+            .detail
+            .iter()
+            .flat_map(|d| d.steps.iter().flat_map(|st| st.checks.iter().map(move |c| (st.title.clone(), c.clone()))))
+            .filter(|(_, c)| c.mode.counts_as_auto())
+            .collect();
+        let context = daihon_core::worker_context(&project.script, sid)
+            .map(|c| c.render_markdown())
+            .unwrap_or_default();
+        for (step_title, check) in checks {
+            self.note(&format!("{sid}/{}: 確かめています", check.id));
+            let outcome = self.verify_check(project, sid, &step_title, &check, &context);
+            self.note(&format!(
+                "{sid}/{}: {}{}",
+                check.id,
+                outcome.result.label_ja(),
+                outcome.summary.as_deref().map(|s| format!(" — {s}")).unwrap_or_default()
+            ));
+            self.summary.checks.push(outcome);
+        }
+    }
+
+    fn outcome(&self, sid: &str, check: &Check, result: CheckResult, via: &str) -> CheckOutcome {
+        CheckOutcome {
+            scenario: sid.to_string(),
+            check: check.id.clone(),
+            result,
+            via: via.to_string(),
+            recorded_by: None,
+            exit_code: None,
+            summary: None,
+            script: None,
+            diagnosis: None,
+        }
+    }
+
+    fn verify_check(
+        &mut self,
+        project: &mut Project,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+    ) -> CheckOutcome {
+        let rel = project.script_path(sid, &check.id);
+        let abs = project.abs(&rel);
+        let record = project
+            .script
+            .state
+            .scenarios
+            .get(sid)
+            .and_then(|s| s.checks.get(&check.id))
+            .and_then(|c| c.result.clone());
+        let status = daihon_core::derive::check_status(check, record.as_ref());
+
+        // Tier 1: a script for the current definition.
+        if abs.is_file() && project.script_is_current(sid, &check.id) {
+            return self.rerun(project, sid, step_title, check, context, &rel, record.as_ref());
+        }
+        let strong = self.runner.strong_allowed().cloned();
+        if abs.is_file() {
+            // Written for an older definition: never used.
+            return match strong {
+                Some(m) => self.ask_strong(project, &m, StrongPurpose::Regenerate, sid, step_title, check, context),
+                None => {
+                    let mut o = self.outcome(sid, check, CheckResult::StaleScript, "none");
+                    o.script = Some(rel);
+                    o.summary = Some("チェックの定義が変わったため、古い再実行用スクリプトは使わない（作り直しが要る）".into());
+                    o
+                }
+            };
+        }
+        // No script.
+        if self.runner.no_model {
+            let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "none");
+            o.summary = Some("再実行用スクリプトがない（初回の検証に強いモデルが要る）".into());
+            return o;
+        }
+        if status == CheckStatus::Passed {
+            // Tier 2: does a passed check without a script need re-verifying?
+            let q = Question::new(QuestionKind::NeedsReverify, check.text.clone())
+                .with_id(format!("{sid}/{}", check.id))
+                .with_context(Context {
+                    check_id: Some(check.id.clone()),
+                    check_title: Some(check.text.clone()),
+                    changed_files: self.changed_files.clone(),
+                    checks: vec![CheckRef {
+                        id: check.id.clone(),
+                        title: check.text.clone(),
+                        related_paths: related_paths(&check.text),
+                    }],
+                    ..Default::default()
+                });
+            let v = self.ask_judge(&q);
+            let d = decide(QuestionKind::NeedsReverify, &v.answer, ScriptResult::Absent, &self.thresholds);
+            match d.action {
+                Action::Keep | Action::PromoteToPassed => {
+                    let mut o = self.outcome(sid, check, CheckResult::Kept, "judge");
+                    o.summary = Some(format!("確かめ直さない（判定: {}）", d.reason));
+                    return o;
+                }
+                Action::RevertToPending | Action::Escalate => {
+                    if strong.is_none() {
+                        if d.action == Action::RevertToPending {
+                            let rec = CheckRecord::new(RecordState::Pending, By::Judge)
+                                .actor(v.judge.clone())
+                                .summary(format!("確かめ直しが要る（判定: {}）", d.reason));
+                            let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "judge");
+                            o.summary = Some(format!("検証待ちに戻した。確かめ直すには強いモデルが要る（{}）", d.reason));
+                            if self.record(project, sid, check, rec, &mut o) {
+                                o.recorded_by = Some("judge".into());
+                            }
+                            return o;
+                        }
+                        let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "judge");
+                        o.summary = Some(format!("判定が決められず、強いモデルが要る（{}）", d.reason));
+                        return o;
+                    }
+                }
+            }
+        }
+        match strong {
+            Some(m) => self.ask_strong(project, &m, StrongPurpose::FirstVerify, sid, step_title, check, context),
+            None => {
+                let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "none");
+                o.summary = Some("再実行用スクリプトがなく、強いモデルが設定されていない".into());
+                o
+            }
+        }
+    }
+
+    fn ask_judge(&mut self, q: &Question) -> kantoku_judge::Verdict {
+        self.summary.judge_calls += 1;
+        if self.judge_is_model {
+            self.summary.model_calls += 1;
+        }
+        judge_or_unknown(self.judge.as_ref(), q)
+    }
+
+    fn record(&self, project: &mut Project, sid: &str, check: &Check, rec: CheckRecord, o: &mut CheckOutcome) -> bool {
+        match project.record_check(sid, &check.id, rec) {
+            Ok(()) => true,
+            Err(e) => {
+                o.result = CheckResult::Error;
+                o.summary = Some(format!("状態に記録できませんでした: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Tier 1 (+ tier 2 on a pass, tier 3 diagnosis on a failure).
+    #[allow(clippy::too_many_arguments)]
+    fn rerun(
+        &mut self,
+        project: &mut Project,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        rel: &str,
+        previous: Option<&daihon_core::Record>,
+    ) -> CheckOutcome {
+        let run = run_script(&project.abs(rel), self.root, self.runner.script_timeout);
+        let mut o = self.outcome(sid, check, CheckResult::Error, "script");
+        o.script = Some(rel.to_string());
+        o.exit_code = run.exit_code;
+        if let Some(e) = run.error {
+            o.summary = Some(e);
+            return o;
+        }
+        match run.exit_code {
+            Some(0) => {
+                let q = Question::new(QuestionKind::LogMatches, check.text.clone())
+                    .with_id(format!("{sid}/{}", check.id))
+                    .with_context(Context {
+                        check_id: Some(check.id.clone()),
+                        check_title: Some(check.text.clone()),
+                        expected: Some(Expectation {
+                            description: Some(check.expect.clone()),
+                            exit_code: Some(0),
+                            ..Default::default()
+                        }),
+                        log: Some(run.log.clone()),
+                        exit_code: Some(0),
+                        ..Default::default()
+                    });
+                let v = self.ask_judge(&q);
+                let d = decide(QuestionKind::LogMatches, &v.answer, ScriptResult::Passed, &self.thresholds);
+                match d.action {
+                    Action::PromoteToPassed | Action::Keep => {
+                        let rec = CheckRecord::new(RecordState::Passed, By::Script).evidence(Evidence {
+                            script: Some(rel.to_string()),
+                            exit_code: Some(0),
+                            log: excerpt(&run.log),
+                            ..Default::default()
+                        });
+                        o.result = CheckResult::Passed;
+                        if self.record(project, sid, check, rec, &mut o) {
+                            o.recorded_by = Some("script".into());
+                        }
+                        o
+                    }
+                    Action::Escalate => match self.runner.strong_allowed().cloned() {
+                        Some(m) => self.ask_strong(project, &m, StrongPurpose::Escalated, sid, step_title, check, context),
+                        None => {
+                            o.result = CheckResult::NeedsModel;
+                            o.via = "judge".into();
+                            o.summary = Some(format!("スクリプトは通ったが判定が弱く、強いモデルが要る（{}）", d.reason));
+                            o
+                        }
+                    },
+                    Action::RevertToPending => {
+                        let rec = CheckRecord::new(RecordState::Pending, By::Judge)
+                            .actor(v.judge.clone())
+                            .evidence(Evidence {
+                                summary: Some(format!("スクリプトは通ったが、ログが期待と合わない（{}）", d.reason)),
+                                probability: v.answer.probability(),
+                                log: excerpt(&run.log),
+                                script: Some(rel.to_string()),
+                                exit_code: Some(0),
+                                ..Default::default()
+                            });
+                        o.via = "judge".into();
+                        o.result = CheckResult::NeedsModel;
+                        o.summary = Some(format!("ログが期待と合わないため検証待ちに戻した（{}）", d.reason));
+                        if self.record(project, sid, check, rec, &mut o) {
+                            o.recorded_by = Some("judge".into());
+                        }
+                        o
+                    }
+                }
+            }
+            Some(EXIT_UNRUNNABLE) => {
+                o.result = CheckResult::Skipped;
+                o.summary = Some(format!(
+                    "この環境では実行できない（終了コード 77）{}",
+                    reason_line(&run.log).map(|l| format!(": {l}")).unwrap_or_default()
+                ));
+                if self.runner.escalate_unrunnable {
+                    if let Some(m) = self.runner.strong_allowed().cloned() {
+                        return self.ask_strong(project, &m, StrongPurpose::Escalated, sid, step_title, check, context);
+                    }
+                }
+                o
+            }
+            code => {
+                let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "なし（シグナル）".into());
+                let reason = format!(
+                    "再実行用スクリプトが終了コード {code_text} で落ちた: {}",
+                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                );
+                let rec = CheckRecord::new(RecordState::Failed, By::Script).evidence(Evidence {
+                    summary: Some(reason.clone()),
+                    script: Some(rel.to_string()),
+                    exit_code: code.map(i64::from),
+                    log: excerpt(&run.log),
+                    ..Default::default()
+                });
+                o.result = CheckResult::Failed;
+                o.summary = Some(reason);
+                // Diagnose only a new failure (not the same one as last time).
+                let same_as_before = previous.is_some_and(|r| {
+                    r.state == RecordState::Failed && r.by == By::Script && r.evidence.exit_code == code.map(i64::from)
+                });
+                if self.record(project, sid, check, rec, &mut o) {
+                    o.recorded_by = Some("script".into());
+                }
+                if !same_as_before {
+                    if let Some(m) = self.runner.strong_allowed().cloned() {
+                        let req = self.strong_request(project, StrongPurpose::Diagnose, sid, step_title, check, context, Some(run.log));
+                        self.summary.strong_calls += 1;
+                        self.summary.model_calls += 1;
+                        o.diagnosis = Some(match m.verify(&req) {
+                            Ok(r) => r.summary,
+                            Err(e) => format!("診断できませんでした: {e}"),
+                        });
+                    }
+                }
+                o
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn strong_request(
+        &self,
+        project: &Project,
+        purpose: StrongPurpose,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        previous_log: Option<String>,
+    ) -> StrongRequest {
+        StrongRequest {
+            purpose,
+            root: self.root.to_path_buf(),
+            scenario: sid.to_string(),
+            check: check.id.clone(),
+            step_title: step_title.to_string(),
+            text: check.text.clone(),
+            operation: check.operation.clone(),
+            expect: check.expect.clone(),
+            def_hash: check.def_hash.clone(),
+            draft_path: self.state_dir.join("verify").join("drafts").join(sid).join(format!("{}.sh", check.id)),
+            header: script_header(sid, &check.id, &check.def_hash),
+            context: context.to_string(),
+            previous_log: previous_log.map(|l| excerpt(&l).unwrap_or_default()),
+        }
+        .with_project_dir(project)
+    }
+
+    /// Tier 3: the strong model follows the steps; Kantoku runs the script it
+    /// leaves and records that result.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_strong(
+        &mut self,
+        project: &mut Project,
+        model: &Arc<dyn StrongModel>,
+        purpose: StrongPurpose,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+    ) -> CheckOutcome {
+        let req = self.strong_request(project, purpose, sid, step_title, check, context, None);
+        self.summary.strong_calls += 1;
+        self.summary.model_calls += 1;
+        self.note(&format!("{sid}/{}: 強いモデル（{}）に確かめさせています", check.id, model.name()));
+        let mut o = self.outcome(sid, check, CheckResult::Error, "model");
+        let reply: StrongReply = match model.verify(&req) {
+            Ok(r) => r,
+            Err(e) => {
+                o.summary = Some(format!("強いモデルで確かめられませんでした: {e}"));
+                return o;
+            }
+        };
+        if let Some(body) = reply.script.as_deref().filter(|b| !b.trim().is_empty()) {
+            let rel = project.script_path(sid, &check.id);
+            let abs = project.abs(&rel);
+            if let Err(e) = write_script(&abs, &with_header(body, sid, &check.id, &check.def_hash)) {
+                o.summary = Some(format!("再実行用スクリプトを書けませんでした: {e}"));
+                return o;
+            }
+            o.script = Some(rel.clone());
+            // Kantoku runs the script itself before recording anything.
+            let run = run_script(&abs, self.root, self.runner.script_timeout);
+            o.exit_code = run.exit_code;
+            if let Some(e) = run.error {
+                o.summary = Some(e);
+                return o;
+            }
+            o.via = "script".into();
+            let (state, result, summary) = match run.exit_code {
+                Some(0) => (Some(RecordState::Passed), CheckResult::Passed, reply.summary.clone()),
+                Some(EXIT_UNRUNNABLE) => (
+                    None,
+                    CheckResult::Skipped,
+                    format!("強いモデルが書いたスクリプトが、この環境では実行できない（77）: {}", reply.summary),
+                ),
+                code => (
+                    Some(RecordState::Failed),
+                    CheckResult::Failed,
+                    format!(
+                        "再実行用スクリプトが終了コード {} で落ちた: {}（強いモデルの所見: {}）",
+                        code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+                        reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into()),
+                        reply.summary
+                    ),
+                ),
+            };
+            o.result = result;
+            o.summary = Some(summary.clone());
+            if let Some(state) = state {
+                let rec = CheckRecord::new(state, By::Script).actor(reply.actor.clone()).evidence(Evidence {
+                    summary: Some(summary),
+                    script: Some(rel),
+                    exit_code: run.exit_code.map(i64::from),
+                    log: excerpt(&run.log),
+                    ..Default::default()
+                });
+                if self.record(project, sid, check, rec, &mut o) {
+                    o.recorded_by = Some("script".into());
+                }
+            }
+            return o;
+        }
+        // No script: record the model's own observation.
+        let state = match reply.verdict {
+            StrongVerdict::Passed => Some((RecordState::Passed, CheckResult::Passed)),
+            StrongVerdict::Failed => Some((RecordState::Failed, CheckResult::Failed)),
+            StrongVerdict::Cannot => None,
+        };
+        o.summary = Some(reply.summary.clone());
+        match state {
+            None => {
+                o.result = CheckResult::Skipped;
+                o
+            }
+            Some((st, result)) => {
+                o.result = result;
+                let rec = CheckRecord::new(st, By::Model).actor(reply.actor.clone()).summary(reply.summary);
+                if self.record(project, sid, check, rec, &mut o) {
+                    o.recorded_by = Some("model".into());
+                }
+                o
+            }
+        }
+    }
+}
+
+trait WithProjectDir {
+    fn with_project_dir(self, project: &Project) -> Self;
+}
+
+impl WithProjectDir for StrongRequest {
+    /// Point the context at the script directory too (for the model).
+    fn with_project_dir(mut self, project: &Project) -> Self {
+        self.context = format!("（台本ディレクトリ: {}）\n\n{}", project.script.dir, self.context);
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+// ---------------------------------------------------------------------------
+
+/// The two header lines a re-run script must carry (scenario-format 18.6).
+pub fn script_header(sid: &str, cid: &str, def_hash: &str) -> String {
+    format!("# daihon-check: {sid}/{cid}\n# def-hash: {def_hash}")
+}
+
+/// Make sure `body` carries the header lines for this definition within its
+/// first 10 lines (replacing stale ones, inserting after the shebang).
+pub fn with_header(body: &str, sid: &str, cid: &str, def_hash: &str) -> String {
+    let lines: Vec<&str> = body
+        .lines()
+        .filter(|l| !l.starts_with("# daihon-check:") && !l.starts_with("# def-hash:"))
+        .collect();
+    let mut out = Vec::new();
+    let mut rest = lines.as_slice();
+    if let Some(first) = rest.first().filter(|l| l.starts_with("#!")) {
+        out.push(first.to_string());
+        rest = &rest[1..];
+    } else {
+        out.push("#!/usr/bin/env bash".to_string());
+    }
+    out.push(script_header(sid, cid, def_hash));
+    out.extend(rest.iter().map(|l| l.to_string()));
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+fn write_script(path: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("sh.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+struct ScriptRun {
+    exit_code: Option<i32>,
+    log: String,
+    error: Option<String>,
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Run a re-run script with the repository root as the working directory
+/// and the watcher's own environment (its `PATH` as it is: what the script
+/// can find is what this environment has).
+fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
+    let mut spec = if is_executable(path) {
+        CommandSpec::new(path.to_string_lossy().into_owned())
+    } else {
+        CommandSpec::new("bash").arg(path.to_string_lossy().into_owned())
+    };
+    spec = spec.cwd(root).env("PATH", std::env::var("PATH").unwrap_or_default());
+    match process::run_with_progress(&spec, timeout, None, &mut |_| {}) {
+        Ok(out) if out.timed_out => ScriptRun {
+            exit_code: None,
+            log: format!("{}\n{}", out.stdout, out.stderr),
+            error: Some(format!("再実行用スクリプトが {} 秒で終わりませんでした", timeout.as_secs())),
+        },
+        Ok(out) => {
+            let mut log = out.stdout.trim_end().to_string();
+            if !out.stderr.trim().is_empty() {
+                if !log.is_empty() {
+                    log.push('\n');
+                }
+                log.push_str(out.stderr.trim_end());
+            }
+            ScriptRun {
+                exit_code: out.exit_code,
+                log,
+                error: None,
+            }
+        }
+        Err(e) => ScriptRun {
+            exit_code: None,
+            log: String::new(),
+            error: Some(format!("再実行用スクリプトを起動できませんでした: {e}")),
+        },
+    }
+}
+
+/// The last non-empty output line (the reason of a failure).
+fn reason_line(log: &str) -> Option<String> {
+    log.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(200).collect())
+}
+
+/// The tail of a log, at most [`LOG_LIMIT`] characters (`None` when empty).
+fn excerpt(log: &str) -> Option<String> {
+    let t = log.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let n = t.chars().count();
+    Some(if n <= LOG_LIMIT {
+        t.to_string()
+    } else {
+        format!("…{}", t.chars().skip(n - LOG_LIMIT).collect::<String>())
+    })
+}
+
+/// Path-like words inside the inline code of a check (`src/a.rs`, `Cargo.toml`).
+fn related_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, part) in text.split('`').enumerate() {
+        if i % 2 == 0 {
+            continue;
+        }
+        for word in part.split_whitespace() {
+            let w = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
+            let looks_like_path = (w.contains('/') || w.rsplit_once('.').is_some_and(|(a, b)| !a.is_empty() && b.len() <= 5 && b.chars().all(|c| c.is_ascii_alphanumeric())))
+                && !w.starts_with('-')
+                && !w.contains("://")
+                && !w.contains('=');
+            if looks_like_path && !out.iter().any(|x| x == w) {
+                out.push(w.trim_start_matches("./").to_string());
+            }
+        }
+    }
+    out
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Files changed since `last_head` (committed, uncommitted and untracked),
+/// without the script's `state/` and `.kantoku/`.
+fn changed_files(root: &Path, last_head: Option<&str>, state_rel: &str) -> Vec<String> {
+    let Some(head) = last_head else { return Vec::new() };
+    let mut files: Vec<String> = Vec::new();
+    for args in [
+        vec!["diff", "--name-only", head, "--", "."],
+        vec!["ls-files", "--others", "--exclude-standard", "--", "."],
+    ] {
+        if let Some(text) = git(root, &args) {
+            files.extend(text.lines().map(str::to_string));
+        }
+    }
+    files.retain(|f| !Path::new(f).starts_with(state_rel) && !Path::new(f).starts_with(super::STATE_DIR_NAME));
+    files.sort();
+    files.dedup();
+    files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_is_inserted_after_the_shebang_and_stale_lines_replaced() {
+        let s = with_header("#!/bin/sh\n# def-hash: sha256:old\necho hi\n", "a", "s1-c1", "sha256:new");
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines[0], "#!/bin/sh");
+        assert_eq!(lines[1], "# daihon-check: a/s1-c1");
+        assert_eq!(lines[2], "# def-hash: sha256:new");
+        assert_eq!(lines[3], "echo hi");
+        assert!(with_header("echo x", "a", "b", "h").starts_with("#!/usr/bin/env bash\n"));
+    }
+
+    #[test]
+    fn related_paths_come_from_inline_code() {
+        assert_eq!(
+            related_paths("`cargo test -p x` と `src/lib.rs` と `Cargo.toml` → `ok` と出る"),
+            vec!["src/lib.rs", "Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn reason_and_excerpt() {
+        assert_eq!(reason_line("a\nb\n\n").as_deref(), Some("b"));
+        assert_eq!(reason_line("  \n"), None);
+        assert_eq!(excerpt(""), None);
+        let long = "x".repeat(LOG_LIMIT + 10);
+        assert_eq!(excerpt(&long).unwrap().chars().count(), LOG_LIMIT + 1);
+    }
+}

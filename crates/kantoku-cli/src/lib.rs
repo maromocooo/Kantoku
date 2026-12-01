@@ -7,10 +7,16 @@
 //! ```text
 //! kantoku daemon run|start|stop|status [--db PATH] [--state-dir DIR]
 //! kantoku daemon install|uninstall      (macOS launchd)
-//! kantoku watch --root REPO [--once | --interval 15m] [--scenario ID] [--force]
+//! kantoku watch --root REPO [--once | --interval 15m] [--scenario ID] [--force] [--no-model] [--json]
 //! kantoku watch --root REPO --stop [--scenario ID]
 //! kantoku status --root REPO [--json]
 //! ```
+//!
+//! The watch reads the repository's Daihon script with `daihon-core` and
+//! verifies the `[auto]` checks in three tiers (re-run script → judge model →
+//! strong model); see `kantoku_core::watch::verify`. `--no-model` calls no
+//! model at all. The strong model is an agent CLI chosen with
+//! `KANTOKU_STRONG_MODEL` (`claude` (default) | `codex` | `agy` | `none`).
 //!
 //! `kantoku watch` needs only the repository: no database, no project
 //! registration, no app. Its state lives in `<REPO>/.kantoku/`. With
@@ -27,9 +33,11 @@ use kantoku_core::daemon::{self, DaemonClient, DaemonLaunch, DaemonStatus, Launc
 use kantoku_core::settings::ExecutionMode;
 use kantoku_core::watch::host::WatchSpec;
 use kantoku_core::watch::{
-    self, format_interval, DaihonCliWatchRunner, ScheduleOwner, TickOutcome, WatchRunner, WatchStatus,
+    self, format_interval, ScheduleOwner, TickOutcome, WatchRunner, WatchStatus,
     WatchTarget, WatchVerdict, Watcher,
 };
+
+pub use kantoku_core::watch::host::{default_runner, RunnerKind};
 
 /// Exit code: success.
 pub const EXIT_OK: i32 = 0;
@@ -45,8 +53,12 @@ pub const EXIT_NOT_CONNECTED: i32 = 4;
 /// How the CLI was asked to run the watch (passed to [`RunnerFactory`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerConfig {
-    /// `--daihon-bin` (default `daihon`).
+    /// `--daihon-bin` (default `daihon`), for `--runner daihon-cli`.
     pub daihon_bin: String,
+    /// `--runner` (default: the daihon-core runner).
+    pub runner: RunnerKind,
+    /// `--no-model`.
+    pub no_model: bool,
 }
 
 /// Builds the [`WatchRunner`] for `kantoku watch` (tests inject mocks).
@@ -55,7 +67,8 @@ pub type RunnerFactory = Arc<dyn Fn(&RunnerConfig) -> Arc<dyn WatchRunner> + Sen
 /// Dependencies the CLI can be given (tests swap them out).
 #[derive(Clone, Default)]
 pub struct CliDeps {
-    /// `None` = the v1 `daihon watch` bridge ([`DaihonCliWatchRunner`]).
+    /// `None` = [`default_runner`]: the daihon-core runner (strong model from
+    /// `KANTOKU_STRONG_MODEL`), or the v1 bridge with `--runner daihon-cli`.
     pub runner_factory: Option<RunnerFactory>,
 }
 
@@ -69,7 +82,18 @@ impl CliDeps {
     fn runner(&self, cfg: &RunnerConfig) -> Arc<dyn WatchRunner> {
         match &self.runner_factory {
             Some(f) => f(cfg),
-            None => Arc::new(DaihonCliWatchRunner::new(cfg.daihon_bin.clone())),
+            None => default_runner(
+                &WatchSpec {
+                    root: PathBuf::new(),
+                    scenario: None,
+                    interval_secs: 0,
+                    skip_unchanged: true,
+                    daihon_bin: Some(cfg.daihon_bin.clone()),
+                    no_model: cfg.no_model,
+                    runner: Some(cfg.runner),
+                },
+                &kantoku_core::settings::WorkerSettings::default(),
+            ),
         }
     }
 }
@@ -123,8 +147,8 @@ struct WatchArgs {
     /// Run one watch and exit (the default).
     #[arg(long, conflicts_with_all = ["interval", "stop"])]
     once: bool,
-    /// Watch periodically, e.g. 30s, 15m, 1h. A running daemon takes it over
-    /// unless --foreground is given.
+    /// Watch periodically, e.g. 1m, 15m, 1h (at least 1m). A running daemon
+    /// takes it over unless --foreground is given.
     #[arg(long, value_name = "DURATION", conflicts_with = "stop")]
     interval: Option<String>,
     /// Limit the watch to one scenario.
@@ -139,7 +163,16 @@ struct WatchArgs {
     /// Stop the periodic watch of this repository (daemon or foreground).
     #[arg(long)]
     stop: bool,
-    /// `daihon` executable used by the v1 bridge runner.
+    /// Call no model (neither the judge model nor the strong model): re-run
+    /// scripts and decide with the built-in heuristic only; checks that need
+    /// a model are reported as `needs_model` and left unchanged.
+    #[arg(long)]
+    no_model: bool,
+    /// Which watch to run: `core` (daihon-core, the default) or `daihon-cli`
+    /// (the old v1 `daihon watch` bridge).
+    #[arg(long, value_name = "KIND", default_value = "core")]
+    runner: RunnerKind,
+    /// `daihon` executable used by `--runner daihon-cli`.
     #[arg(long, value_name = "PATH", default_value = "daihon")]
     daihon_bin: String,
     /// Print results as JSON.
@@ -285,6 +318,19 @@ fn run_daemon(action: DaemonCommand, out: &mut dyn Write, err: &mut dyn Write) -
         }
         DaemonCommand::Start { paths, json } => {
             let (db, state_dir) = paths.resolve();
+            if let Some((_, pid)) = live_daemon(&state_dir) {
+                // One daemon per state dir: never start a second one.
+                let status = daemon::inspect_status_with(&state_dir, mode, &paths.launchd());
+                if *json {
+                    let mut v = serde_json::to_value(&status).unwrap_or_default();
+                    v["already_running"] = serde_json::json!(true);
+                    let _ = writeln!(out, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                } else {
+                    let _ = writeln!(out, "デーモンはすでに動いています (pid {pid})。2 本目は起動しません。");
+                    print_daemon_status(&status, out);
+                }
+                return EXIT_OK;
+            }
             current_launch()
                 .and_then(|launch| daemon::start_daemon_with(&launch, &db, &state_dir, mode, &paths.launchd()))
                 .map(|s| (s, *json))
@@ -400,16 +446,47 @@ fn exit_for(outcome: &TickOutcome) -> i32 {
     }
 }
 
+/// `kantoku watch --json`: the tick outcome plus, at the top level,
+/// `skipped_run` (the code was unchanged, nothing ran), `model_calls` and the
+/// per-check results `checks` (`passed`・`failed`・`skipped`・`needs_model`・
+/// `stale_script`・`kept`・`error`).
+pub fn outcome_json(outcome: &TickOutcome) -> serde_json::Value {
+    let mut v = serde_json::to_value(outcome).unwrap_or_default();
+    v["skipped_run"] = serde_json::json!(!matches!(outcome, TickOutcome::Ran { .. }));
+    let verify = match outcome {
+        TickOutcome::Ran { report } => report.verify.as_ref(),
+        _ => None,
+    };
+    v["model_calls"] = serde_json::json!(verify.map(|s| s.model_calls).unwrap_or(0));
+    v["checks"] = serde_json::to_value(verify.map(|s| s.checks.clone()).unwrap_or_default()).unwrap_or_default();
+    v
+}
+
 fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
     if json {
-        let _ = writeln!(out, "{}", serde_json::to_string(outcome).unwrap_or_default());
+        let _ = writeln!(out, "{}", serde_json::to_string(&outcome_json(outcome)).unwrap_or_default());
         return;
     }
     let now = chrono_now();
     match outcome {
         TickOutcome::Ran { report } => {
             let _ = writeln!(out, "[{now}] {}（{}）: {}", report.verdict.label_ja(), report.runner, report.summary);
-            if report.verdict == WatchVerdict::Failed {
+            if let Some(v) = &report.verify {
+                for c in &v.checks {
+                    let _ = writeln!(
+                        out,
+                        "    {}/{}: {}{}{}",
+                        c.scenario,
+                        c.check,
+                        c.result.label_ja(),
+                        c.summary.as_deref().map(|s| format!(" — {s}")).unwrap_or_default(),
+                        c.diagnosis.as_deref().map(|s| format!("（診断: {s}）")).unwrap_or_default()
+                    );
+                }
+                for n in &v.not_verified {
+                    let _ = writeln!(out, "    {}: 確かめていない — {}", n.scenario, n.reason);
+                }
+            } else if report.verdict == WatchVerdict::Failed {
                 if let Some(d) = &report.details {
                     for line in d.lines() {
                         let _ = writeln!(out, "    {line}");
@@ -440,6 +517,8 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
 
     let runner = deps.runner(&RunnerConfig {
         daihon_bin: args.daihon_bin.clone(),
+        runner: args.runner,
+        no_model: args.no_model,
     });
     let watcher = Watcher::new(target.clone(), runner).skip_unchanged(!args.force);
     let stderr_lock = Mutex::new(());
@@ -461,7 +540,7 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
             }
         };
     };
-    let interval = match watch::parse_interval(raw_interval) {
+    let interval = match watch::parse_watch_interval(raw_interval) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(err, "kantoku watch: {e}");
@@ -477,6 +556,8 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
                 interval_secs: interval.as_secs(),
                 skip_unchanged: !args.force,
                 daihon_bin: (args.daihon_bin != "daihon").then(|| args.daihon_bin.clone()),
+                no_model: args.no_model,
+                runner: (args.runner != RunnerKind::Core).then_some(args.runner),
             };
             return match client.watch_add(spec) {
                 Ok(info) => {
@@ -485,9 +566,11 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
                     } else {
                         let _ = writeln!(
                             out,
-                            "デーモン（pid {pid}）が定期見張りを引き受けました: {} を {} ごと。\n  状況: kantoku status --root {}\n  停止: kantoku watch --root {} --stop",
+                            "デーモン（pid {pid}）が定期見張りを引き受けました: {} を {} ごと{}。\n  次に走る時刻: {}\n  状況: kantoku status --root {}\n  停止: kantoku watch --root {} --stop",
                             root.display(),
                             format_interval(interval),
+                            if args.no_model { "（モデルなし）" } else { "" },
+                            info.next_run_at.as_deref().unwrap_or("まもなく"),
                             root.display(),
                             root.display()
                         );
@@ -562,19 +645,94 @@ fn stop_watch(target: &WatchTarget, daemon_state: &Path, out: &mut dyn Write, er
     EXIT_OK
 }
 
+/// The periodic watches of one repository, from its scheduler files and the
+/// daemon's list: is one registered, its interval, the next and last run.
+pub fn periodic_json(st: &WatchStatus, hosted: &[kantoku_core::watch::host::HostedWatchInfo]) -> serde_json::Value {
+    let root = Path::new(&st.root);
+    let same_root = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == root;
+    let mut watches = Vec::new();
+    let mut seen_keys = Vec::new();
+    for t in &st.targets {
+        let daemon_spec = hosted
+            .iter()
+            .find(|h| same_root(&h.spec.root) && h.spec.target().key() == t.key);
+        if t.schedule.is_none() && daemon_spec.is_none() {
+            continue;
+        }
+        seen_keys.push(t.key.clone());
+        let interval_secs = t
+            .schedule
+            .as_ref()
+            .map(|s| s.interval_secs)
+            .or(daemon_spec.map(|h| h.spec.interval_secs))
+            .unwrap_or(0);
+        let owner = match (&t.schedule, daemon_spec) {
+            (Some(s), _) => serde_json::to_value(s.owner).unwrap_or_default(),
+            (None, Some(_)) => serde_json::json!("daemon"),
+            (None, None) => serde_json::Value::Null,
+        };
+        watches.push(serde_json::json!({
+            "key": t.key,
+            "scenario": t.scenario,
+            "owner": owner,
+            "pid": t.schedule.as_ref().map(|s| s.pid),
+            "active": t.schedule.is_some(),
+            "interval": format_interval(std::time::Duration::from_secs(interval_secs)),
+            "interval_secs": interval_secs,
+            "no_model": daemon_spec.map(|h| h.spec.no_model),
+            "next_run_at": t.schedule.as_ref().and_then(|s| s.next_run_at.clone())
+                .or_else(|| daemon_spec.and_then(|h| h.next_run_at.clone())),
+            "last_run_at": t.last_tick_at,
+            "last_run_by": t.last_tick_by,
+            "last_run_outcome": t.last_tick_outcome,
+            "error": daemon_spec.and_then(|h| h.error.clone()),
+        }));
+    }
+    // Registered with the daemon but never ticked here yet.
+    for h in hosted.iter().filter(|h| same_root(&h.spec.root)) {
+        let key = h.spec.target().key();
+        if seen_keys.contains(&key) {
+            continue;
+        }
+        watches.push(serde_json::json!({
+            "key": key,
+            "scenario": h.spec.scenario,
+            "owner": "daemon",
+            "pid": null,
+            "active": h.active,
+            "interval": format_interval(std::time::Duration::from_secs(h.spec.interval_secs)),
+            "interval_secs": h.spec.interval_secs,
+            "no_model": h.spec.no_model,
+            "next_run_at": h.next_run_at,
+            "last_run_at": h.last_tick_at,
+            "last_run_by": h.last_tick_at.as_ref().map(|_| "daemon"),
+            "last_run_outcome": null,
+            "error": h.error,
+        }));
+    }
+    serde_json::json!({ "registered": !watches.is_empty(), "watches": watches })
+}
+
 fn run_status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(root) = resolve_root(&args.root, err) else {
         return EXIT_USAGE;
     };
     let st = watch::status(&root);
-    let daemon_pid = live_daemon(&args.daemon.state_dir()).map(|(_, pid)| pid);
+    let daemon = live_daemon(&args.daemon.state_dir());
+    let daemon_pid = daemon.as_ref().map(|(_, pid)| *pid);
+    let hosted = daemon.and_then(|(c, _)| c.watch_list().ok()).unwrap_or_default();
+    let periodic = periodic_json(&st, &hosted);
     if args.json {
         let mut v = serde_json::to_value(&st).unwrap_or_default();
         v["daemon_pid"] = serde_json::json!(daemon_pid);
+        v["periodic"] = periodic;
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         return EXIT_OK;
     }
     print_status(&st, daemon_pid, out);
+    if periodic["registered"] == false {
+        let _ = writeln!(out, "  定期の見張り: 登録されていません");
+    }
     EXIT_OK
 }
 
@@ -619,6 +777,17 @@ fn print_status(st: &WatchStatus, daemon_pid: Option<u32>, out: &mut dyn Write) 
             None => "不明（完了した見張りがまだありません）",
         };
         let _ = writeln!(out, "    前回からのコード変更: {changed}");
+        if let Some(at) = &t.last_tick_at {
+            let _ = writeln!(
+                out,
+                "    最後に走った: {at}（{}、{}）",
+                t.last_tick_by.map(|b| b.label_ja()).unwrap_or("不明"),
+                match t.last_tick_outcome.as_deref() {
+                    Some("skipped_unchanged") => "コードが変わっていないため飛ばした",
+                    _ => "見張りを実行",
+                }
+            );
+        }
         let _ = writeln!(
             out,
             "    実行 {} 回 / 飛ばし {} 回{}",

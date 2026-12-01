@@ -16,7 +16,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{format_interval, ScheduleOwner, TickOutcome, WatchRunner, WatchTarget, Watcher};
+use super::{
+    format_interval, AgentCliStrongModel, CoreWatchRunner, DaihonCliWatchRunner, ScheduleOwner, StrongModel,
+    TickOutcome, WatchRunner, WatchTarget, Watcher,
+};
+use crate::settings::WorkerSettings;
+use crate::workers::WorkerKind;
 
 pub const WATCHES_FILE: &str = "watches.json";
 
@@ -33,10 +38,73 @@ pub struct WatchSpec {
     /// `daihon_binary` setting).
     #[serde(default)]
     pub daihon_bin: Option<String>,
+    /// `--no-model`: call no model (older `watches.json` files lack it).
+    #[serde(default)]
+    pub no_model: bool,
+    /// Which runner (`None` = the daihon-core runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<RunnerKind>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Which [`WatchRunner`] carries out a watch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunnerKind {
+    /// [`CoreWatchRunner`]: the Daihon script through daihon-core, 3 tiers.
+    #[default]
+    Core,
+    /// [`DaihonCliWatchRunner`]: the old v1 `daihon watch` CLI.
+    DaihonCli,
+}
+
+impl std::str::FromStr for RunnerKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "core" | "daihon-core" => Ok(RunnerKind::Core),
+            "daihon-cli" | "v1" => Ok(RunnerKind::DaihonCli),
+            other => Err(format!("unknown runner `{other}` (core | daihon-cli)")),
+        }
+    }
+}
+
+/// Environment variable choosing the strong model of the daihon-core runner:
+/// `claude` (default), `codex`, `agy`, or `none` (no tier 3).
+pub const STRONG_MODEL_ENV: &str = "KANTOKU_STRONG_MODEL";
+
+/// The strong model named by [`STRONG_MODEL_ENV`] (agent CLIs from `workers`).
+pub fn strong_model_from_env(workers: &WorkerSettings) -> Option<Arc<dyn StrongModel>> {
+    let kind = match std::env::var(STRONG_MODEL_ENV).unwrap_or_default().trim() {
+        "" | "claude" => WorkerKind::Claude,
+        "codex" => WorkerKind::Codex,
+        "agy" => WorkerKind::Agy,
+        _ => return None, // "none" or anything unknown: no strong model
+    };
+    AgentCliStrongModel::from_settings(workers, kind).map(|m| Arc::new(m) as Arc<dyn StrongModel>)
+}
+
+/// The runner for `spec`: the daihon-core runner (honouring `no_model`, with
+/// the strong model from [`strong_model_from_env`]) or the v1 bridge.
+pub fn default_runner(spec: &WatchSpec, workers: &WorkerSettings) -> Arc<dyn WatchRunner> {
+    match spec.runner.unwrap_or_default() {
+        RunnerKind::DaihonCli => Arc::new(
+            DaihonCliWatchRunner::new(spec.daihon_bin.clone().unwrap_or_else(|| "daihon".into()))
+                .with_timeout(Duration::from_secs(workers.timeout_secs.max(60))),
+        ),
+        RunnerKind::Core => {
+            let mut r = CoreWatchRunner::new().no_model(spec.no_model);
+            if !spec.no_model {
+                if let Some(m) = strong_model_from_env(workers) {
+                    r = r.with_strong(m);
+                }
+            }
+            Arc::new(r)
+        }
+    }
 }
 
 impl WatchSpec {
@@ -208,7 +276,8 @@ impl WatchHost {
             error: None,
             last_tick_at: None,
             last_outcome: None,
-            next_run_at: None,
+            // The first tick runs right away.
+            next_run_at: guard.info().next_run_at.clone(),
         }));
         let handle = {
             let stop = stop.clone();
@@ -273,17 +342,32 @@ impl WatchHost {
             interval_secs: 1,
             skip_unchanged: true,
             daihon_bin: None,
+            no_model: false,
+            runner: None,
         };
         let id = probe.id();
         let removed = {
             let mut map = self.hosted.lock().map_err(|_| "watch host lock poisoned".to_string())?;
-            match map.remove(&id) {
-                Some(h) => {
-                    h.stop.store(true, Ordering::SeqCst);
-                    true
+            map.remove(&id)
+        };
+        let removed = match removed {
+            Some(mut h) => {
+                h.stop.store(true, Ordering::SeqCst);
+                // Give an idle loop a moment to end, so its scheduler lock
+                // is released when we answer (a running watch finishes on
+                // its own afterwards).
+                if let Some(handle) = h.handle.take() {
+                    let started = Instant::now();
+                    while !handle.is_finished() && started.elapsed() < Duration::from_secs(3) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
                 }
-                None => false,
+                true
             }
+            None => false,
         };
         let before = self.persisted();
         let after: Vec<WatchSpec> = before.iter().filter(|s| s.id() != id).cloned().collect();
@@ -371,6 +455,8 @@ mod tests {
             interval_secs: 3600,
             skip_unchanged: true,
             daihon_bin: None,
+            no_model: false,
+            runner: None,
         };
 
         let host = WatchHost::new(&daemon_state, factory.clone(), Arc::new(AtomicBool::new(false)))
