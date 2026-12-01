@@ -7,7 +7,7 @@
 //! (0.9), below the default `promote_without_script` (0.95): on its own it
 //! can revert checks but never promote one without a passing script.
 
-use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -408,7 +408,7 @@ where
         })
         .filter(|(_, n)| *n > 0)
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1)); // stable
+    out.sort_by_key(|a| std::cmp::Reverse(a.1)); // stable
     out
 }
 
@@ -466,19 +466,14 @@ fn glob_regex(pattern: &str) -> Option<Regex> {
 /// Normalize an error message for "same error again" comparison: lowercase,
 /// numbers and hex ids replaced, whitespace collapsed.
 pub fn normalize_error(s: &str) -> String {
-    thread_local! {
-        static CACHE: HashMap<&'static str, Regex> = HashMap::from([
-            ("hex", Regex::new(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,}\b").expect("hex regex")),
-            ("num", Regex::new(r"\d+").expect("num regex")),
-            ("ws", Regex::new(r"\s+").expect("ws regex")),
-        ]);
-    }
-    CACHE.with(|c| {
-        let s = s.to_lowercase();
-        let s = c["hex"].replace_all(&s, "#");
-        let s = c["num"].replace_all(&s, "#");
-        c["ws"].replace_all(s.trim(), " ").into_owned()
-    })
+    static HEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,}\b").expect("hex regex"));
+    static NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("num regex"));
+    static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("ws regex"));
+    let s = s.to_lowercase();
+    let s = HEX.replace_all(&s, "#");
+    let s = NUM.replace_all(&s, "#");
+    WS.replace_all(s.trim(), " ").into_owned()
 }
 
 fn short(s: &str, max: usize) -> String {
