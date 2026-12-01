@@ -1,5 +1,5 @@
 //! Reader of `.daihon/NEXT_TASK.md`, the hand-off note written by the v1
-//! `daihon watch` CLI.
+//! `daihon watch` CLI (older Daihon versions; still shown when present).
 //!
 //! This is *not* the Daihon script format (scenarios, state): that is read
 //! only through Daihon's shared crate `daihon-core` (see [`super::script`]).

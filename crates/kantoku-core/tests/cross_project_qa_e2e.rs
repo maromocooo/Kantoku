@@ -15,8 +15,7 @@ use kantoku_core::settings::{BrainSettings, CliKind};
 use kantoku_core::workers::WorkerSet;
 
 fn orch(store: Arc<Mutex<MemoryStore>>, brain: Arc<dyn OverseerBrain>, state: &std::path::Path) -> Orchestrator {
-    let mut config = OrchestratorConfig::new(state);
-    config.daihon_binary = "/nonexistent/daihon".into();
+    let config = OrchestratorConfig::new(state);
     Orchestrator::new(store, brain, WorkerSet::new(), config)
 }
 

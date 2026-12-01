@@ -1,14 +1,9 @@
-//! Daihon bridge: CLI client (against a mock `daihon`) and file fallback.
+//! Daihon bridge: snapshots read through daihon-core (no `daihon` command).
 
 mod common;
 
-use std::time::Duration;
-
-use common::{copy_dir, daihon_fixture, fixtures, write_script};
-use kantoku_core::daihon::{
-    CheckMode, CheckState, DaihonClient, DaihonError, ScenarioKind, SnapshotMode, SnapshotSource,
-    WatchOptions,
-};
+use common::daihon_fixture;
+use kantoku_core::daihon::{CheckMode, CheckState, DaihonClient, ScenarioKind, SnapshotMode, SnapshotSource};
 
 #[test]
 fn file_fallback_reads_scenarios_togaki_steps_runs_and_drift() {
@@ -100,135 +95,6 @@ fn file_fallback_honours_custom_dirs_from_daihon_toml() {
     assert_eq!(snap.top_priority_open().unwrap().id, "onboarding-dark-mode");
 }
 
-fn mock_daihon(dir: &std::path::Path, root: &std::path::Path, extra: &str) -> std::path::PathBuf {
-    let bin = dir.join("daihon");
-    let log = dir.join("args.log");
-    let status_json = fixtures().join("daihon/alpha-status.json");
-    write_script(
-        &bin,
-        &format!(
-            r#"echo "$@" >> "{log}"
-{extra}
-case "$*" in
-  *"status --json"*) cat "{status}" ;;
-  *" watch"*)
-    cat > "{root}/.daihon/runs/20261126-000000-000-onboarding.json" <<'JSON'
-{{"run_id":"20261126-000000-000","scenario_id":"onboarding","new_status":"passed","finished_at":"2026-11-26T00:00:00+09:00"}}
-JSON
-    echo "watch finished" ;;
-  *) echo "unknown command" >&2; exit 2 ;;
-esac"#,
-            log = log.display(),
-            status = status_json.display(),
-            root = root.display(),
-        ),
-    );
-    bin
-}
-
-#[test]
-fn cli_snapshot_uses_status_json_and_merges_step_detail_from_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("alpha");
-    copy_dir(&daihon_fixture("alpha"), &root);
-    let bin = mock_daihon(tmp.path(), &root, "");
-
-    let snap = DaihonClient::new(&root)
-        .with_binary(&bin)
-        .with_mode(SnapshotMode::CliOnly)
-        .snapshot()
-        .unwrap();
-    assert_eq!(snap.source, SnapshotSource::Cli);
-    assert!(snap.cli_error.is_none());
-    let main = snap.scenario("onboarding").unwrap();
-    // CLI is authoritative for computed fields (4 vs 3 in the run file)...
-    assert_eq!(main.drift.as_ref().unwrap().consecutive_same_stop, 4);
-    assert_eq!(snap.drift_warnings[0].consecutive_same_stop, 4);
-    // ...while steps / checks / summary come from the scenario file.
-    assert_eq!(main.steps.len(), 3);
-    assert!(main.summary.is_some());
-    assert_eq!(
-        snap.scenario("onboarding-offline").unwrap().blocked_by_parent.as_deref(),
-        Some("onboarding")
-    );
-
-    let args = std::fs::read_to_string(tmp.path().join("args.log")).unwrap();
-    assert_eq!(args.trim(), format!("--workdir {} status --json", root.display()));
-}
-
-#[test]
-fn cli_failure_falls_back_to_files_in_auto_mode() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bin = tmp.path().join("daihon");
-    write_script(&bin, "echo 'boom' >&2\nexit 3");
-    let client = DaihonClient::new(daihon_fixture("alpha")).with_binary(&bin);
-
-    let snap = client.snapshot().unwrap();
-    assert_eq!(snap.source, SnapshotSource::Files);
-    assert!(snap.cli_error.as_deref().unwrap().contains("boom"));
-    assert_eq!(snap.scenarios.len(), 3);
-
-    let err = client.with_mode(SnapshotMode::CliOnly).snapshot().unwrap_err();
-    assert!(matches!(err, DaihonError::CommandFailed { code: Some(3), .. }), "{err:?}");
-}
-
-#[test]
-fn cli_invalid_json_falls_back_to_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bin = tmp.path().join("daihon");
-    write_script(&bin, "echo 'not json'");
-    let client = DaihonClient::new(daihon_fixture("alpha")).with_binary(&bin);
-    let snap = client.snapshot().unwrap();
-    assert_eq!(snap.source, SnapshotSource::Files);
-    assert!(matches!(
-        client.with_mode(SnapshotMode::CliOnly).snapshot(),
-        Err(DaihonError::Parse(_))
-    ));
-}
-
-#[test]
-fn watch_passes_options_and_collects_new_runs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("alpha");
-    copy_dir(&daihon_fixture("alpha"), &root);
-    let bin = mock_daihon(tmp.path(), &root, "");
-
-    let outcome = DaihonClient::new(&root)
-        .with_binary(&bin)
-        .watch(&WatchOptions {
-            scenario: Some("onboarding".into()),
-            dry_run_notify: true,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(outcome.success);
-    assert_eq!(outcome.exit_code, Some(0));
-    assert!(outcome.stdout.contains("watch finished"));
-    assert_eq!(outcome.new_runs.len(), 1);
-    assert_eq!(outcome.new_runs[0].run_id, "20261126-000000-000");
-    assert_eq!(outcome.new_runs[0].new_status.as_deref(), Some("passed"));
-
-    let args = std::fs::read_to_string(tmp.path().join("args.log")).unwrap();
-    assert_eq!(
-        args.trim(),
-        format!("--workdir {} watch --scenario onboarding --dry-run-notify", root.display())
-    );
-}
-
-#[test]
-fn watch_times_out_instead_of_hanging() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("alpha");
-    copy_dir(&daihon_fixture("alpha"), &root);
-    let bin = mock_daihon(tmp.path(), &root, "sleep 5");
-    let err = DaihonClient::new(&root)
-        .with_binary(&bin)
-        .with_timeouts(Duration::from_millis(300), Duration::from_millis(300))
-        .watch(&WatchOptions::default())
-        .unwrap_err();
-    assert!(matches!(err, DaihonError::Timeout { .. }), "{err:?}");
-}
-
 #[test]
 fn snapshot_serializes_for_the_ui() {
     let snap = DaihonClient::new(daihon_fixture("alpha"))
@@ -241,4 +107,77 @@ fn snapshot_serializes_for_the_ui() {
     assert_eq!(json["drift_warnings"][0]["consecutive_same_stop"], 3);
     let back: kantoku_core::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(back, snap);
+}
+
+/// Daihon's v2 example (a copy of `examples/v2`): what the app's
+/// "Daihon＆作業状況" view needs — the line, priority, personas, progress,
+/// the grounds of each check, dependencies still waited for and the declined
+/// scenarios with their reasons.
+#[test]
+fn v2_snapshot_carries_personas_evidence_dependencies_and_declined() {
+    let snap = DaihonClient::new(daihon_fixture("v2-example")).snapshot().unwrap();
+    assert_eq!(snap.script_version.as_deref(), Some("v2"));
+    assert!(snap.personas.iter().any(|p| p.id == "solo-dev" && !p.name.is_empty()), "{:?}", snap.personas);
+
+    let start = snap.scenario("session-start").unwrap();
+    assert_eq!(start.title, "作業セッションを作り、一覧で確かめる");
+    assert_eq!(start.priority, "P0");
+    assert_eq!(start.personas, ["solo-dev"]);
+    assert_eq!(start.group.as_deref(), Some("セッション"));
+    assert_eq!(start.total_checks, 4);
+    assert_eq!(start.passed_checks, 3);
+    let c1 = start.steps[0].checks.iter().find(|c| c.id == "s1-c1").unwrap();
+    let ev = c1.evidence.as_ref().expect("evidence of s1-c1");
+    assert_eq!(ev.by, "script");
+    assert_eq!(ev.state, "passed");
+    assert_eq!(ev.exit_code, Some(0));
+    assert_eq!(ev.script.as_deref(), Some("daihon/state/scripts/session-start/s1-c1.sh"));
+    assert!(ev.at.is_some());
+    let judged = start.steps[1].checks.iter().find(|c| c.id == "s2-c1").unwrap();
+    assert_eq!(judged.evidence.as_ref().unwrap().by, "judge");
+    assert!(start.steps[0].checks.iter().find(|c| c.id == "s1-c3").unwrap().evidence.is_none());
+
+    let handoff = snap.scenario("session-handoff").unwrap();
+    assert_eq!(handoff.personas, ["two-machine-dev"]);
+    assert_eq!(handoff.blocked_by, ["session-start"]);
+
+    let cloud = snap.declined.iter().find(|d| d.id == "cloud-sync").expect("declined scenario");
+    assert!(cloud.reason.as_deref().unwrap().contains("外部サービス"), "{cloud:?}");
+    assert!(snap.scenario("cloud-sync").is_none(), "declined scenarios are not in the main list");
+
+    // Serialized for the UI and read back (older snapshots without the new
+    // fields still deserialize).
+    let json = serde_json::to_value(&snap).unwrap();
+    let start_json = json["scenarios"].as_array().unwrap().iter().find(|s| s["id"] == "session-start").unwrap();
+    assert_eq!(start_json["personas"][0], "solo-dev");
+    assert_eq!(start_json["steps"][0]["checks"][0]["evidence"]["by"], "script");
+    let back: kantoku_core::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
+    assert_eq!(back, snap);
+}
+
+/// The app's manual-check buttons record `by: human` through daihon-core.
+#[test]
+fn manual_checks_of_a_v2_script_are_recorded_by_a_human() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("v2");
+    common::copy_dir(&daihon_fixture("v2-example"), &root);
+    let client = DaihonClient::new(&root);
+    let snap = client.snapshot().unwrap();
+    let check = snap.scenario("done-notify").unwrap().steps[1].checks.iter().find(|c| c.id == "s2-c2").unwrap().clone();
+    assert_eq!(check.mode, CheckMode::Manual);
+
+    let marked = client.mark_check("done-notify", "s2-c2", false, Some("通知センターで文字が小さすぎた")).unwrap();
+    assert!(!marked.passed);
+    let st: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("daihon/state/scenarios/done-notify.json")).unwrap(),
+    )
+    .unwrap();
+    let r = &st["checks"]["s2-c2"]["result"];
+    assert_eq!(r["by"], "human", "{st:#}");
+    assert_eq!(r["state"], "failed");
+    assert_eq!(r["evidence"]["summary"], "通知センターで文字が小さすぎた");
+    let after = client.snapshot().unwrap();
+    let c = after.scenario("done-notify").unwrap().steps[1].checks.iter().find(|c| c.id == "s2-c2").unwrap().clone();
+    assert_eq!(c.state, CheckState::Failed);
+    assert_eq!(c.evidence.unwrap().by, "human");
 }

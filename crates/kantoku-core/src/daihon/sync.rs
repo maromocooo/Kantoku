@@ -1,8 +1,9 @@
-//! Approved plan → Daihon scenario, without `daihon register`.
+//! Approved plan → Daihon scenario, without the `daihon` command.
 //!
 //! When the user approves a Kantoku plan, [`DaihonClient::sync_approved_plan`]
-//! makes sure the project is Daihon-initialised and writes the plan as a
-//! scenario file in Daihon's v1 storage format:
+//! makes sure the project has a (v1) Daihon setup and writes the plan as a
+//! scenario file in Daihon's v1 storage format (rendered and checked with
+//! daihon-core's scaffold and validator):
 //!
 //! * the first plan of a project becomes the root scenario (`P0`);
 //! * later plans become togaki (`kind: togaki`, `P1`) under the top root
@@ -13,6 +14,10 @@
 //!
 //! Existing files are never modified: new files are opened with
 //! `create_new(true)`, and an existing `.daihon.toml` is never rewritten.
+//!
+//! A v2 script (`daihon/`) is never written to: its contents belong to Sakka.
+//! A plan is linked to an existing v2 scenario when one matches, and is
+//! otherwise left unregistered (write the scenario with `sakka`).
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -24,10 +29,7 @@ use daihon_core::scaffold::{append_v1_steps, render_v1_scenario, NewV1Scenario};
 use daihon_core::Mode;
 
 use super::script::{core_err, fm_string, v1_front_matter};
-use super::{
-    configured_dirs, io_err, order_scenarios, read_scenarios, DaihonClient, DaihonError, Result, ScenarioState,
-    SnapshotMode,
-};
+use super::{configured_dirs, io_err, order_scenarios, read_scenarios, DaihonClient, DaihonError, Result, ScenarioState};
 use crate::memory::Plan;
 use crate::orchestrator::PlanDetails;
 
@@ -83,8 +85,8 @@ pub struct DaihonSyncResult {
     /// `ensure_initialized` set the project up during this sync.
     pub initialized: bool,
     pub outcome: SyncOutcome,
-    /// `Some(true)` when `daihon validate` passed on the new file, `None`
-    /// when validation was not run (files-only mode or CLI unavailable).
+    /// `Some(true)` when daihon-core's format check passed on the new file,
+    /// `None` when no file was written.
     pub validated: Option<bool>,
 }
 
@@ -116,27 +118,7 @@ impl DaihonClient {
             return Ok(true);
         }
 
-        if self.mode != SnapshotMode::FilesOnly {
-            let cli = self.run_cli(
-                &["init", "--developer", "claude", "--watcher", "codex"],
-                self.status_timeout,
-            );
-            match cli {
-                Ok(out) if out.code == Some(0) => {}
-                Ok(out) if self.mode == SnapshotMode::CliOnly => {
-                    return Err(DaihonError::CommandFailed {
-                        command: "init".into(),
-                        code: out.code,
-                        stderr: out.stderr,
-                    })
-                }
-                Err(e) if self.mode == SnapshotMode::CliOnly => return Err(e),
-                _ => {} // Auto: fall back to the Rust implementation below.
-            }
-        }
-
-        // Fallback (also completes a partial CLI init). Every step is a no-op
-        // when its target already exists.
+        // Every step is a no-op when its target already exists.
         if !config.exists() {
             write_new_file(&config, DEFAULT_CONFIG)?;
         }
@@ -148,6 +130,9 @@ impl DaihonClient {
 
     /// Register an approved plan as a Daihon scenario (or togaki).
     pub fn sync_approved_plan(&self, plan: &Plan, details: &PlanDetails) -> Result<DaihonSyncResult> {
+        if super::script::is_v2(&self.project_root) {
+            return self.link_v2_scenario(plan, details);
+        }
         let initialized = self.ensure_initialized()?;
         let (dir, _) = configured_dirs(&self.project_root);
         let files = scan_scenario_files(&dir)?;
@@ -226,21 +211,53 @@ impl DaihonClient {
         })
     }
 
-    /// `daihon validate <path>`; `Ok(None)` when the CLI is not used / missing.
+    /// A v2 script is Sakka's: link the plan to the scenario it targets when
+    /// there is one, never write a file.
+    fn link_v2_scenario(&self, plan: &Plan, details: &PlanDetails) -> Result<DaihonSyncResult> {
+        let scenarios = order_scenarios(read_scenarios(&self.project_root)?);
+        let exists = |id: &String| scenarios.iter().any(|s| &s.id == id);
+        let target = details
+            .capabilities
+            .iter()
+            .find(|c| c.origin == crate::orchestrator::capabilities::CapabilityOrigin::Daihon)
+            .and_then(|c| c.daihon_scenario_id.clone())
+            .filter(exists)
+            .or_else(|| details.target_scenario_id.clone().filter(exists))
+            .or_else(|| {
+                // A scenario named in the plan, whatever its status.
+                [plan.request.as_deref(), Some(plan.goal.as_str()), plan.summary.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|text| scenarios.iter().find(|s| text.contains(s.id.as_str())))
+                    .map(|s| s.id.clone())
+            })
+            .or_else(|| infer_target_scenario_for_plan(plan, &scenarios));
+        let Some(s) = target.and_then(|id| scenarios.iter().find(|s| s.id == id)) else {
+            return Err(DaihonError::Parse(
+                "v2 の台本（daihon/）には Kantoku からシナリオを足しません。sakka でシナリオを書いてください".into(),
+            ));
+        };
+        let path = s.path.clone().unwrap_or_default();
+        Ok(DaihonSyncResult {
+            scenario_id: s.id.clone(),
+            relative_path: self.relative(Path::new(&path)),
+            scenario_path: path,
+            is_togaki: false,
+            parent_id: None,
+            priority: s.priority.clone(),
+            initialized: false,
+            outcome: SyncOutcome::ReusedExisting,
+            validated: None,
+        })
+    }
+
+    /// daihon-core's (v1) format check of a file Kantoku just wrote.
     fn validate_new_file(&self, path: &Path) -> Result<Option<bool>> {
-        if self.mode == SnapshotMode::FilesOnly {
-            return Ok(None);
-        }
-        let path_str = path.to_string_lossy().into_owned();
-        match self.run_cli(&["validate", &path_str], self.status_timeout) {
-            Ok(out) if out.code == Some(0) => Ok(Some(true)),
-            Ok(out) => Err(DaihonError::CommandFailed {
-                command: format!("validate {path_str}"),
-                code: out.code,
-                stderr: if out.stderr.trim().is_empty() { out.stdout } else { out.stderr },
-            }),
-            Err(DaihonError::Spawn { .. }) if self.mode == SnapshotMode::Auto => Ok(None),
-            Err(e) => Err(e),
+        match daihon_core::model::validate_file(path) {
+            Ok(_) => Ok(Some(true)),
+            Err(issues) => Err(DaihonError::Invalid(
+                issues.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" / "),
+            )),
         }
     }
 
@@ -662,8 +679,9 @@ fn append_approved_capabilities_to_empty_scenario(
     std::fs::write(path, updated).map_err(io_err(path))
 }
 
-/// `.daihon.toml` written when the `daihon` CLI is unavailable (mirrors
-/// `daihon init --developer claude --watcher codex`).
+/// `.daihon.toml` Kantoku writes for a project without a script (the v1
+/// layout its scenario files use; the `[agents]` / `[watcher]` tables are only
+/// read by older `daihon` versions).
 const DEFAULT_CONFIG: &str = r#"# シナリオ駆動の開発ハーネス設定ファイル（Kantoku が自動作成）
 scenarios_dir = "scenarios"
 state_dir = ".daihon"
@@ -794,7 +812,7 @@ mod tests {
     #[test]
     fn files_only_init_and_sync_without_cli() {
         let dir = tempfile::tempdir().unwrap();
-        let client = DaihonClient::new(dir.path()).with_mode(SnapshotMode::FilesOnly);
+        let client = DaihonClient::new(dir.path());
         assert!(client.ensure_initialized().unwrap());
         assert!(!client.ensure_initialized().unwrap());
         let config_before = std::fs::read(dir.path().join(".daihon.toml")).unwrap();
@@ -802,6 +820,7 @@ mod tests {
         let p1 = plan("plan-one", "Build todo app", "todo アプリを作って", &["作る"]);
         let r1 = client.sync_approved_plan(&p1, &PlanDetails::default()).unwrap();
         assert_eq!(r1.outcome, SyncOutcome::Created);
+        assert_eq!(r1.validated, Some(true), "daihon-core checked the new file");
         assert!(!r1.is_togaki);
         assert!(r1.relative_path.starts_with("scenarios/01-"));
         let again = client.sync_approved_plan(&p1, &PlanDetails::default()).unwrap();
@@ -863,10 +882,38 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_script_is_linked_but_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("daihon");
+        std::fs::create_dir_all(d.join("personas")).unwrap();
+        std::fs::write(d.join("spec.md"), "---\ndaihon: 2\nproject: demo\n---\n\n# デモ\n\n## 目的\n試す。\n").unwrap();
+        std::fs::write(
+            d.join("personas/dev.md"),
+            "---\nid: dev\nname: 開発者\n---\n\n## 人物像\n一人。\n\n## 目的\n作る。\n\n## 前提知識\nCLI。\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("scenarios.md"), "# シナリオ一覧\n\n## シナリオ\n- `hello` [P0] @dev: あいさつする\n").unwrap();
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+        let client = DaihonClient::new(dir.path());
+
+        let named = plan("p-1", "`hello` を通す", "hello を直して", &["直す"]);
+        let r = client.sync_approved_plan(&named, &PlanDetails::default()).unwrap();
+        assert_eq!(r.outcome, SyncOutcome::ReusedExisting);
+        assert_eq!(r.scenario_id, "hello");
+
+        let fresh = plan("p-2", "別の機能", "新しい機能が欲しい", &["作る"]);
+        let err = client.sync_approved_plan(&fresh, &PlanDetails::default()).unwrap_err();
+        assert!(err.to_string().contains("sakka"), "{err}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before, "nothing was created");
+        assert!(!dir.path().join(".daihon.toml").exists());
+        assert!(!dir.path().join("scenarios").exists());
+    }
+
+    #[test]
     fn existing_config_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".daihon.toml"), "scenarios_dir = \"specs\"\n").unwrap();
-        let client = DaihonClient::new(dir.path()).with_binary("/nonexistent/daihon");
+        let client = DaihonClient::new(dir.path());
         assert!(client.ensure_initialized().unwrap(), "creates the missing scenarios dir");
         assert!(dir.path().join("specs").is_dir());
         assert_eq!(

@@ -4416,6 +4416,32 @@ input[type="radio"] {
   color: var(--danger);
 }
 
+.check-evidence {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.persona-chip {
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.declined-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.declined-reason {
+  display: block;
+}
+
 .run-list,
 .plan-history {
   list-style: none;

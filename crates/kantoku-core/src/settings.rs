@@ -164,7 +164,7 @@ pub struct NotifySettings {
     pub on_question: bool,
     /// Notify when a parallel part finishes unit tests and awaits user review.
     pub on_part_review: bool,
-    /// Forward `DAIHON_NTFY_TOPIC` and disable `--dry-run-notify` on `daihon watch`.
+    /// Notify when Kantoku's own watch turns a scenario to `passed`.
     pub on_daihon_pass: bool,
 }
 
@@ -209,11 +209,12 @@ pub struct KantokuSettings {
     pub workers: WorkerSettings,
     /// Where autonomous plan runs execute (`in_app` vs `daemon`).
     pub execution_mode: ExecutionMode,
-    pub daihon_binary: String,
-    /// Run `daihon watch` (separate watcher agent) after all steps finish.
+    /// Run Kantoku's own watch (the daihon-core runner) after all steps
+    /// finish. (Settings saved by older versions may still carry a
+    /// `daihon_binary` key; it is ignored — Kantoku no longer runs `daihon`.)
     pub daihon_watch_after_plan: bool,
     /// On plan approval, initialise Daihon if needed and register the plan as
-    /// a scenario / togaki automatically (no separate `daihon register`).
+    /// a scenario / togaki automatically (v1 scripts only; never the `daihon` command).
     pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub verify_timeout_secs: u64,
@@ -240,7 +241,6 @@ impl Default for KantokuSettings {
             brain: BrainSettings::default(),
             workers: WorkerSettings::default(),
             execution_mode: ExecutionMode::InApp,
-            daihon_binary: "daihon".into(),
             daihon_watch_after_plan: false,
             daihon_auto_sync: true,
             max_course_corrections: 2,
@@ -400,7 +400,6 @@ mod tests {
             ("claude", "claude-opus-5-5", "high")
         );
         assert_eq!(s.brain.cli_permission_mode, "plan");
-        assert_eq!(s.daihon_binary, "daihon");
         assert!(s.daihon_auto_sync, "auto-sync to Daihon is on by default");
     }
 
@@ -430,7 +429,8 @@ mod tests {
             let s = s
                 .apply_patch(&json!({
                     "brain": {"provider": "anthropic_api", "anthropic_api_key": "sk-test", "cli_kind": "agy"},
-                    "daihon_binary": "/opt/daihon"
+                    "daihon_binary": "/opt/daihon",
+                    "max_course_corrections": 5
                 }))
                 .unwrap();
             s.save(&store).unwrap();
@@ -441,7 +441,11 @@ mod tests {
         assert_eq!(s.brain.cli_kind, CliKind::Agy);
         assert_eq!(s.brain.anthropic_api_key.as_deref(), Some("sk-test"));
         assert_eq!(s.brain.cli_model, "claude-opus-5-5", "untouched fields survive");
-        assert_eq!(s.daihon_binary, "/opt/daihon");
+        assert_eq!(s.max_course_corrections, 5);
+        assert!(
+            !serde_json::to_string(&s).unwrap().contains("daihon_binary"),
+            "the old daihon_binary key is accepted but no longer kept"
+        );
 
         // The masked value from the UI does not overwrite the real key.
         let view = s.view_with_env(&|_| None);

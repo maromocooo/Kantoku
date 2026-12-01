@@ -92,7 +92,7 @@ fn watch_once_runs_without_a_database_and_skips_unchanged_code() {
     let deps = CliDeps::with_runner({
         let m = mock.clone();
         Arc::new(move |cfg: &RunnerConfig| {
-            assert_eq!(cfg.daihon_bin, "daihon");
+            assert!(!cfg.no_model);
             m.clone() as Arc<dyn WatchRunner>
         })
     });
@@ -146,10 +146,11 @@ fn watch_once_runs_without_a_database_and_skips_unchanged_code() {
     assert!(find_db_files(dir.path()).is_empty(), "no database is created");
 }
 
-/// The real binary without `daihon`: a clear "not connected" result, exit 4,
-/// recorded in the repository state, still no database.
+/// The real binary on a repository without a Daihon script: a clear "not
+/// connected" result, exit 4, recorded in the repository state, still no
+/// database (and no `daihon` executable is needed).
 #[test]
-fn watch_once_without_daihon_reports_not_connected() {
+fn watch_once_without_a_script_reports_not_connected() {
     let sb = Sandbox::new();
     let repo = temp_repo(sb.dir.path());
     let out = sb.run(&[
@@ -157,19 +158,16 @@ fn watch_once_without_daihon_reports_not_connected() {
         "--root",
         repo.to_str().unwrap(),
         "--once",
-        "--runner",
-        "daihon-cli",
-        "--daihon-bin",
-        "/nonexistent/daihon",
+        "--no-model",
     ]);
     assert_eq!(out.status.code(), Some(EXIT_NOT_CONNECTED), "{}{}", stdout(&out), stderr(&out));
-    assert!(stdout(&out).contains("見張りの本体は未接続です"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("台本が見つかりません"), "{}", stdout(&out));
 
     let st = sb.run(&["status", "--root", repo.to_str().unwrap(), "--json"]);
     assert!(st.status.success());
     let v: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(v["targets"][0]["last_report"]["verdict"], "not_connected");
-    assert_eq!(v["targets"][0]["last_report"]["runner"], "daihon-cli");
+    assert_eq!(v["targets"][0]["last_report"]["runner"], "daihon-core");
     assert_eq!(v["targets"][0]["changed_since_last_run"], serde_json::Value::Null);
     assert!(!sb.db.exists(), "watch does not create the database");
 }
@@ -206,10 +204,7 @@ fn foreground_interval_loop_runs_until_stopped() {
             repo_s,
             "--interval",
             "1m",
-            "--runner",
-            "daihon-cli",
-            "--daihon-bin",
-            "/nonexistent/daihon",
+            "--no-model",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -268,10 +263,6 @@ fn interval_watch_is_taken_over_by_a_running_daemon() {
         "--interval",
         "1h",
         "--no-model",
-        "--runner",
-        "daihon-cli",
-        "--daihon-bin",
-        "/nonexistent/daihon",
     ]);
     assert!(add.status.success(), "{}", stderr(&add));
     assert!(stdout(&add).contains(&format!("デーモン（pid {pid}）が定期見張りを引き受けました")), "{}", stdout(&add));

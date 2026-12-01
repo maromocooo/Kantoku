@@ -333,8 +333,9 @@ fn s3_autonomous_multi_step_run_keeps_persistent_context() {
 // Step 4: Daihon 連携と脇道逸脱時の自動軌道修正
 // ---------------------------------------------------------------------------
 
-/// s4-c1: Daihon status (CLI), NEXT_TASK-equivalent stop step and watch are
-/// fed into planning, worker instructions and the final report.
+/// s4-c1: Daihon status (read through daihon-core), the stop step and
+/// Kantoku's own watch are fed into planning, worker instructions and the
+/// final report — without any `daihon` command.
 #[test]
 fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
     let e = E2e::new();
@@ -343,7 +344,7 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
     let brain = mock_brain();
     let mut config = e.config();
     config.daihon_watch_after_plan = true;
-    let orch = Orchestrator::new(store.clone(), brain.clone(), e.cli_workers(), config);
+    let orch = Orchestrator::new(store.clone(), brain.clone(), e.cli_workers(), config).with_watch_runner(e.watch_runner());
 
     let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
     // The planner saw Daihon's current stop.
@@ -351,7 +352,7 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
     assert_eq!(seen.scenario_id.as_deref(), Some("greet-cli"));
     assert_eq!(seen.stopped_step, Some(1));
     assert_eq!(seen.failed_check.as_deref(), Some("s1-c1"));
-    assert_eq!(seen.source, "cli");
+    assert_eq!(seen.source, "files");
     let plan_msg = store.lock().unwrap().list_project_messages(&project.id).unwrap().last().unwrap().content.clone();
     assert!(plan_msg.contains("Daihon の本筋") && plan_msg.contains("greet-cli"));
 
@@ -361,13 +362,11 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
         assert!(prompt.contains("## Daihon の現在地"));
         assert!(prompt.contains("`greet-cli`") && prompt.contains("s1-c1"));
     }
-    // Commands issued to daihon: status per cycle, watch at the end.
-    let log = e.daihon_log();
-    assert!(log.matches("status --json").count() >= 4, "{log}");
-    assert!(log.contains("watch --scenario greet-cli"), "{log}");
+    // Kantoku's own watch ran at the end (no `daihon` command exists in this test).
+    assert!(e.watch_log().contains("watch scenario=greet-cli"), "{}", e.watch_log());
     let events = store.lock().unwrap().list_events(&plan.id).unwrap();
     assert!(events.iter().filter(|ev| ev.kind == "daihon_snapshot").count() >= 4);
-    assert!(events.iter().any(|ev| ev.kind == "daihon_snapshot" && ev.summary.contains("Daihon（cli）")));
+    assert!(events.iter().any(|ev| ev.kind == "daihon_snapshot" && ev.summary.contains("Daihon（files）")));
     let report = outcome.report.unwrap();
     assert!(report.daihon_watch.as_deref().unwrap().contains("greet-cli: failed → passed"));
     assert!(report.markdown.contains("Daihon 見張り"));
@@ -385,7 +384,7 @@ fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
     let mut config = e.config();
     config.daihon_watch_after_plan = true;
     config.max_daihon_fix_rounds = 2;
-    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), config);
+    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), config).with_watch_runner(e.watch_runner());
 
     let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
     let outcome = orch.approve_and_run_plan(&plan.id).unwrap();
@@ -397,8 +396,8 @@ fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
     assert!(fix_step.title.contains("s1-c1"), "{}", fix_step.title);
     assert_eq!(fix_step.assigned_agent.as_deref(), Some("claude"));
 
-    let log = e.daihon_log();
-    assert_eq!(log.matches("watch --scenario greet-cli").count(), 2, "{log}");
+    let log = e.watch_log();
+    assert_eq!(log.matches("watch scenario=greet-cli").count(), 2, "{log}");
     let report = outcome.report.unwrap();
     assert!(
         report.daihon_watch.as_deref().unwrap().contains("greet-cli: failed → passed"),
@@ -407,9 +406,11 @@ fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
     );
 }
 
-/// s4-c2: an off-track change that also raises a Daihon `[DRIFT]` warning is
-/// detected, a course correction is issued automatically, and the next cycle
-/// returns to the main line. The chat only gets a concise summary.
+/// s4-c2: an off-track change is detected, a course correction is issued
+/// automatically, and the next cycle returns to the main line. The chat only
+/// gets a concise summary. (Daihon's `[DRIFT]` used to come from
+/// `daihon status --json`; it is now only read from old `.daihon/runs` files,
+/// see `daihon_bridge.rs`.)
 #[test]
 fn s4_c2_off_track_drift_is_detected_and_corrected_next_cycle() {
     let e = E2e::new();
@@ -427,7 +428,6 @@ fn s4_c2_off_track_drift_is_detected_and_corrected_next_cycle() {
     assert_eq!(cc.step_position, 2);
     let kinds: Vec<_> = cc.deviations.iter().map(|d| d.kind).collect();
     assert!(kinds.contains(&DeviationKind::OffTrackChanges), "{kinds:?}");
-    assert!(kinds.contains(&DeviationKind::DaihonDrift), "{kinds:?}");
     assert_eq!(cc.offending_files, ["unrelated/side_quest.txt"]);
     assert!(cc.instruction.contains("【軌道修正】"));
     assert!(cc.instruction.contains("unrelated/side_quest.txt"));

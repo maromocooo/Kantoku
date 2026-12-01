@@ -134,3 +134,38 @@ pub fn seed(store: &MemoryStore) -> Seeded {
         kantoku_session,
     }
 }
+
+/// A watch runner made of a closure (tests stand in for the daihon-core
+/// runner with it).
+pub struct FnRunner<F>(pub F);
+
+impl<F> kantoku_core::watch::WatchRunner for FnRunner<F>
+where
+    F: Fn(&kantoku_core::watch::WatchRequest<'_>) -> kantoku_core::watch::RunnerOutput + Send + Sync,
+{
+    fn name(&self) -> &str {
+        "fn-mock"
+    }
+
+    fn run_once(&self, req: &kantoku_core::watch::WatchRequest<'_>) -> kantoku_core::watch::RunnerOutput {
+        (self.0)(req)
+    }
+}
+
+/// Record a check result the way the watch does (`by: script`, through daihon-core).
+pub fn record_script_check(root: &Path, scenario: &str, check: &str, passed: bool) {
+    use kantoku_core::daihon::daihon_core::{By, CheckRecord, Evidence, Project, RecordState};
+    let mut ev = Evidence {
+        script: Some("test.sh".into()),
+        exit_code: Some(if passed { 0 } else { 1 }),
+        ..Default::default()
+    };
+    if !passed {
+        ev.summary = Some("落ちた".into());
+    }
+    let state = if passed { RecordState::Passed } else { RecordState::Failed };
+    Project::open(root)
+        .unwrap()
+        .record_check(scenario, check, CheckRecord::new(state, By::Script).evidence(ev))
+        .unwrap();
+}

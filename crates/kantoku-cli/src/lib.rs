@@ -41,7 +41,7 @@ use kantoku_core::watch::{
     WatchTarget, WatchVerdict, Watcher,
 };
 
-pub use kantoku_core::watch::host::{default_runner, RunnerKind};
+pub use kantoku_core::watch::host::default_runner;
 
 mod agents;
 mod extra;
@@ -63,10 +63,6 @@ pub const EXIT_REFUSED: i32 = 5;
 /// How the CLI was asked to run the watch (passed to [`RunnerFactory`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerConfig {
-    /// `--daihon-bin` (default `daihon`), for `--runner daihon-cli`.
-    pub daihon_bin: String,
-    /// `--runner` (default: the daihon-core runner).
-    pub runner: RunnerKind,
     /// `--no-model`.
     pub no_model: bool,
     /// `--rehearse`: Yakusha rehearses after the checks (default runner only).
@@ -96,7 +92,7 @@ pub type ConfirmFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct CliDeps {
     /// `None` = [`default_runner`]: the daihon-core runner (strong model from
-    /// `KANTOKU_STRONG_MODEL`), or the v1 bridge with `--runner daihon-cli`.
+    /// `KANTOKU_STRONG_MODEL`).
     pub runner_factory: Option<RunnerFactory>,
     /// `None` = the agent CLIs from the default worker settings
     /// (`KANTOKU_STRONG_MODEL` for [`AgentRole::Strong`]).
@@ -163,9 +159,7 @@ impl CliDeps {
                     scenario: None,
                     interval_secs: 0,
                     skip_unchanged: true,
-                    daihon_bin: Some(cfg.daihon_bin.clone()),
                     no_model: cfg.no_model,
-                    runner: Some(cfg.runner),
                     rehearse: cfg.rehearse,
                 },
                 &kantoku_core::settings::WorkerSettings::default(),
@@ -251,13 +245,6 @@ struct WatchArgs {
     /// `<ROOT>/.kantoku/rehearse.json` says (off).
     #[arg(long, conflicts_with = "no_model")]
     rehearse: bool,
-    /// Which watch to run: `core` (daihon-core, the default) or `daihon-cli`
-    /// (the old v1 `daihon watch` bridge).
-    #[arg(long, value_name = "KIND", default_value = "core")]
-    runner: RunnerKind,
-    /// `daihon` executable used by `--runner daihon-cli`.
-    #[arg(long, value_name = "PATH", default_value = "daihon")]
-    daihon_bin: String,
     /// Print results as JSON.
     #[arg(long)]
     json: bool,
@@ -600,8 +587,6 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
     }
 
     let runner = deps.runner(&RunnerConfig {
-        daihon_bin: args.daihon_bin.clone(),
-        runner: args.runner,
         no_model: args.no_model,
         rehearse: args.rehearse,
     });
@@ -640,9 +625,7 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
                 scenario: target.scenario.clone(),
                 interval_secs: interval.as_secs(),
                 skip_unchanged: !args.force,
-                daihon_bin: (args.daihon_bin != "daihon").then(|| args.daihon_bin.clone()),
                 no_model: args.no_model,
-                runner: (args.runner != RunnerKind::Core).then_some(args.runner),
                 rehearse: args.rehearse,
             };
             return match client.watch_add(spec) {

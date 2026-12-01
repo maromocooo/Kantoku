@@ -1,0 +1,76 @@
+{
+  "daihon": 2,
+  "scenario": "session-handoff",
+  "checks": {
+    "s1-c1": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:20:00+09:00",
+        "def_hash": "sha256:fae6b159e5651dd4b09a0da28352b6d655b01fe21f66e03d6c2439e5c0b79919",
+        "evidence": {
+          "script": "daihon/state/scripts/session-handoff/s1-c1.sh",
+          "exit_code": 0
+        }
+      }
+    },
+    "s1-c2": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:20:00+09:00",
+        "def_hash": "sha256:8ade1ddf7dae568d8390fd4233e4b9a8913bb9320201a7176f186912cc60d360",
+        "evidence": {
+          "script": "daihon/state/scripts/session-handoff/s1-c2.sh",
+          "exit_code": 0,
+          "log": "name: demo\ntarget: laptop\nstatus: handed_off"
+        }
+      }
+    },
+    "s2-c1": {
+      "result": {
+        "state": "failed",
+        "by": "model",
+        "actor": "claude",
+        "at": "2026-12-02T03:00:00+09:00",
+        "def_hash": "sha256:86a83e6cf68d9f802d6bb096599f2689ac7661f0922d267f9e93d2844fbc45f7",
+        "evidence": {
+          "summary": "実機の 2 台では SAMPLE_CLI_HOME がホームの下にあり、push しても引き継ぎの記録がもう 1 台に届かない",
+          "env": "real",
+          "device": "検証用の 2 台（desk と laptop）",
+          "log": "$ sample-cli resume demo\nsession not found: demo\n(exit 1)"
+        }
+      },
+      "history": [
+        {
+          "state": "passed",
+          "by": "script",
+          "at": "2026-12-02T01:25:00+09:00",
+          "def_hash": "sha256:86a83e6cf68d9f802d6bb096599f2689ac7661f0922d267f9e93d2844fbc45f7",
+          "evidence": {
+            "script": "daihon/state/scripts/session-handoff/s2-c1.sh",
+            "exit_code": 0,
+            "env": "virtual"
+          }
+        }
+      ]
+    }
+  },
+  "virtual_gaps": [
+    {
+      "at": "2026-12-02T03:00:00+09:00",
+      "virtual": {
+        "check": "s2-c1",
+        "by": "script",
+        "at": "2026-12-02T01:25:00+09:00"
+      },
+      "real": {
+        "check": "s2-c1",
+        "by": "model",
+        "at": "2026-12-02T03:00:00+09:00",
+        "summary": "仮想では作業コピーの中に SAMPLE_CLI_HOME を置いていたので届いたが、実機の既定の置き場所はリポジトリの外だった"
+      },
+      "finding": "f-20261202-session-handoff-1"
+    }
+  ]
+}

@@ -40,7 +40,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::active_agents::{ActiveAgent, ActiveAgentRegistry, ActiveAgentSpec, AgentRole};
-use crate::daihon::{infer_target_scenario, DaihonClient, DaihonSnapshot, DaihonSyncResult, SnapshotMode, WatchOptions};
+use crate::daihon::{infer_target_scenario, DaihonClient, DaihonSnapshot, DaihonSyncResult, SnapshotMode};
 use crate::llm::{
     BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, ManualGuideRequest,
     MemorySnippet, OverseerBrain, PlanRequest, QaProjectGroup, QaRequest, ReportRequest, ReviewRequest,
@@ -54,7 +54,8 @@ use crate::memory::{
 use crate::notify::NtfyClient;
 use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, KantokuSettings, NotifySettings, DAIHON_NTFY_TOPIC_ENV};
+use crate::settings::{KantokuSettings, NotifySettings};
+use crate::watch::{CoreWatchRunner, WatchRunner};
 use crate::workers::{
     run_worker_with_logger, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
     WorkerSet, WorkerTask,
@@ -112,7 +113,6 @@ pub type Result<T> = std::result::Result<T, OrchestratorError>;
 pub struct OrchestratorConfig {
     /// Where context dumps are written (`<state_dir>/contexts/<plan>.json`).
     pub state_dir: PathBuf,
-    pub daihon_binary: String,
     pub daihon_mode: SnapshotMode,
     pub daihon_watch_after_plan: bool,
     /// On approval, initialise Daihon if needed and register the plan as a
@@ -121,7 +121,7 @@ pub struct OrchestratorConfig {
     pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub max_fix_rounds: u32,
-    /// Autonomous `daihon watch` → fix stopped `[auto]` check → re-watch rounds.
+    /// Autonomous watch → fix stopped `[auto]` check → re-watch rounds.
     pub max_daihon_fix_rounds: u32,
     pub worker_timeout: Duration,
     pub verify_timeout: Duration,
@@ -148,7 +148,6 @@ impl OrchestratorConfig {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
-            daihon_binary: "daihon".into(),
             daihon_mode: SnapshotMode::Auto,
             daihon_watch_after_plan: false,
             daihon_auto_sync: false,
@@ -170,7 +169,6 @@ impl OrchestratorConfig {
 
     pub fn from_settings(s: &KantokuSettings, state_dir: impl Into<PathBuf>) -> Self {
         Self {
-            daihon_binary: s.daihon_binary.clone(),
             daihon_watch_after_plan: s.daihon_watch_after_plan,
             daihon_auto_sync: s.daihon_auto_sync,
             max_course_corrections: s.max_course_corrections,
@@ -405,8 +403,11 @@ pub struct Orchestrator {
     active_agents: Arc<ActiveAgentRegistry>,
     extra_active_agents: Vec<ActiveAgent>,
     part_signal: Arc<PartDecisionSignal>,
-    /// Serializes immediate background `daihon watch` verification requests per orchestrator.
+    /// Serializes immediate background watch verification requests per orchestrator.
     verify_watch_lock: Arc<Mutex<()>>,
+    /// Runs the watch after a plan and the immediate verification (the
+    /// daihon-core runner; see [`Self::with_watch_runner`]).
+    watch_runner: Arc<dyn WatchRunner>,
 }
 
 const RECALL_LIMIT: usize = 6;
@@ -430,7 +431,17 @@ impl Orchestrator {
             extra_active_agents: Vec::new(),
             part_signal: Arc::new(PartDecisionSignal::new()),
             verify_watch_lock: Arc::new(Mutex::new(())),
+            // Without an injected runner no model is called: re-run scripts
+            // and the built-in judge only. `AppState` passes the configured one.
+            watch_runner: Arc::new(CoreWatchRunner::new().no_model(true)),
         }
+    }
+
+    /// The runner of the watches this orchestrator runs itself (the same
+    /// daihon-core runner as `kantoku watch`; tests inject mocks).
+    pub fn with_watch_runner(mut self, runner: Arc<dyn WatchRunner>) -> Self {
+        self.watch_runner = runner;
+        self
     }
 
     pub(super) fn worker_router(&self) -> WorkerRouter {
@@ -585,9 +596,6 @@ impl Orchestrator {
 
     fn daihon_client(&self, root: &Path) -> DaihonClient {
         DaihonClient::new(root)
-            .with_binary(&self.config.daihon_binary)
-            .with_mode(self.config.daihon_mode)
-            .with_timeouts(Duration::from_secs(20), self.config.worker_timeout)
     }
 
     /// Daihon snapshot of a project root (None if it cannot be read).
@@ -1988,7 +1996,7 @@ impl Orchestrator {
     }
 
     /// Record the user's manual verification result (`passed` / `failed` +
-    /// optional reason) for a capability item. Updates Daihon via `daihon check`
+    /// optional reason) for a capability item. Records it through daihon-core (`by: human`)
     /// (keeping Daihon as the single source of truth), refreshes the plan's
     /// capability statuses, and emits `PlanUpdated`.
     pub fn mark_manual_capability(
@@ -2044,22 +2052,8 @@ impl Orchestrator {
         })?;
 
         let now = Utc::now().to_rfc3339();
-        let mut env = Vec::new();
-        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
-        if daihon_notify_active {
-            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
-                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
         self.daihon_client(&root)
-            .mark_check(
-                &scenario_id,
-                daihon_check_id,
-                passed,
-                reason,
-                !daihon_notify_active,
-                &env,
-            )
+            .mark_check(&scenario_id, daihon_check_id, passed, reason)
             .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
 
         let snap = self.daihon_snapshot(&root);
@@ -2118,15 +2112,8 @@ impl Orchestrator {
             OrchestratorError::InvalidState("このプロジェクトにはリポジトリのパスが設定されていません".into())
         })?;
         let now = Utc::now().to_rfc3339();
-        let mut env = Vec::new();
-        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
-        if daihon_notify_active {
-            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
-                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
         self.daihon_client(&root)
-            .mark_check(scenario_id, check_id, passed, reason, !daihon_notify_active, &env)
+            .mark_check(scenario_id, check_id, passed, reason)
             .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
 
         let snap = self
@@ -2247,7 +2234,7 @@ impl Orchestrator {
         Ok(updated)
     }
 
-    /// Immediately dispatch a non-blocking `daihon watch` request as soon as
+    /// Immediately dispatch a non-blocking watch (in this process) as soon as
     /// one or more capabilities enter `VerifyPending` (without waiting for the
     /// rest of the plan to finish).
     pub(super) fn request_immediate_daihon_verification(
@@ -2308,72 +2295,43 @@ impl Orchestrator {
             let logger = self.logger.clone();
             let active_agents = self.active_agents.clone();
             let watch_lock = self.verify_watch_lock.clone();
-            let config = self.config.clone();
             let root_buf = root.to_path_buf();
             let plan_id_owned = plan_id.to_string();
             let project_id = plan.project_id.clone();
             let cap_ids = capability_ids;
+            let watch_runner = self.watch_runner.clone();
+            let notify = self.config.notify.clone();
+            let project_label = project_name.clone().unwrap_or_else(|| root_buf.display().to_string());
 
             std::thread::spawn(move || {
                 let _lock = watch_lock.lock();
-                let watch_started_at = Utc::now().to_rfc3339();
                 let _guard = active_agents.register(ActiveAgentSpec {
                     role: AgentRole::Daihon,
-                    agent: "daihon".into(),
-                    log_source: "daihon".into(),
+                    agent: "kantoku-watch".into(),
+                    log_source: "watch".into(),
                     project_id: Some(project_id.clone()),
                     project_name,
-                    task: format!("Daihon 即時検証（{}）", cap_ids.join(", ")),
+                    task: format!("即時検証（{}）", cap_ids.join(", ")),
                 });
-                let client = DaihonClient::new(&root_buf)
-                    .with_binary(&config.daihon_binary)
-                    .with_mode(config.daihon_mode)
-                    .with_timeouts(Duration::from_secs(20), config.worker_timeout);
-                let mut watch_env = Vec::new();
-                let notify_active = config.notify.enabled && config.notify.on_daihon_pass;
-                if notify_active {
-                    if let Some(topic) = config.notify.resolve_topic(&system_env) {
-                        watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+                let progress_logger = logger.clone();
+                let progress = move |line: &str| {
+                    if !line.trim().is_empty() {
+                        progress_logger.info("watch", line.trim().to_string());
                     }
+                };
+                let run = crate::watch::inproc::run(&root_buf, scenario_id.as_deref(), watch_runner, true, &progress);
+                let run = match run {
+                    Ok(r) => r,
+                    Err(e) => {
+                        logger.warn("watch", format!("即時検証を実行できませんでした（{}）: {e}", cap_ids.join(", ")));
+                        return;
+                    }
+                };
+                logger.info("watch", format!("即時検証（{}）: {}", cap_ids.join(", "), run.outcome.note()));
+                if let Some(Err(e)) = crate::watch::inproc::notify_passes(&notify, &project_label, &run.outcome) {
+                    logger.warn("watch", e);
                 }
-                let watch_res = client.watch_with_progress(
-                    &WatchOptions {
-                        scenario: scenario_id.clone(),
-                        dry_run_notify: !notify_active,
-                        env: watch_env,
-                    },
-                    &mut |p| match p {
-                        crate::process::ProcessProgress::Heartbeat { elapsed } => {
-                            logger.log(
-                                LogLevel::Info,
-                                "daihon",
-                                format!("Daihon 即時検証中（{}・{} 経過）", cap_ids.join(", "), secs(elapsed)),
-                                Some(elapsed),
-                            );
-                        }
-                        crate::process::ProcessProgress::Stdout { line, elapsed } => {
-                            if !line.trim().is_empty() {
-                                logger.log(LogLevel::Info, "daihon", line.trim(), Some(elapsed));
-                            }
-                        }
-                        crate::process::ProcessProgress::Stderr { line, elapsed } => {
-                            if !line.trim().is_empty() {
-                                logger.log(LogLevel::Info, "daihon", format!("stderr: {}", line.trim()), Some(elapsed));
-                            }
-                        }
-                    },
-                );
-                match &watch_res {
-                    Ok(o) => logger.info(
-                        "daihon",
-                        format!("Daihon 即時検証完了（{}）: exit {:?}", cap_ids.join(", "), o.exit_code),
-                    ),
-                    Err(e) => logger.warn(
-                        "daihon",
-                        format!("Daihon 即時検証を実行できませんでした（{}）: {e}", cap_ids.join(", ")),
-                    ),
-                }
-                let Ok(snap) = client.snapshot() else {
+                let Some(snap) = run.snapshot else {
                     return;
                 };
                 let now = Utc::now().to_rfc3339();
@@ -2388,7 +2346,7 @@ impl Orchestrator {
                         .clone()
                         .or_else(|| d.target_scenario_id.clone())
                         .or_else(|| scenario_id.clone());
-                    let watch_ts = watch_res.is_ok().then_some(watch_started_at.as_str());
+                    let watch_ts = run.outcome.completed.then_some(run.outcome.started_at.as_str());
                     capabilities::recompute_capability_statuses(
                         &mut d.capabilities,
                         &d.parts,
@@ -3305,109 +3263,65 @@ impl Orchestrator {
         Ok((results, skipped, manual_usage))
     }
 
+    /// The watch after a plan (the daihon-core runner, in this process; see
+    /// [`crate::watch::inproc`]). Returns the line for the report and the
+    /// script after the run (`None` when the watch did not examine the code).
     fn daihon_watch(&self, plan: &Plan, root: &Path, focus: Option<&str>) -> Result<(String, Option<DaihonSnapshot>)> {
-        let watch_started_at = Utc::now().to_rfc3339();
         let started = std::time::Instant::now();
         let project_name = self.db(|s| s.get_project(&plan.project_id)).ok().map(|p| p.name);
-        let _daihon_guard = self.active_agents.register(ActiveAgentSpec {
+        let _watch_guard = self.active_agents.register(ActiveAgentSpec {
             role: AgentRole::Daihon,
-            agent: "daihon".into(),
-            log_source: "daihon".into(),
+            agent: "kantoku-watch".into(),
+            log_source: "watch".into(),
             project_id: Some(plan.project_id.clone()),
-            project_name,
-            task: format!(
-                "Daihon 見張り{}",
-                focus.map(|f| format!("（{f}）")).unwrap_or_default()
-            ),
+            project_name: project_name.clone(),
+            task: format!("見張り{}", focus.map(|f| format!("（{f}）")).unwrap_or_default()),
         });
         self.logger.info(
-            "daihon",
+            "watch",
             format!(
-                "daihon watch 実行中…{}（タイムアウト {}s）",
-                focus.map(|f| format!("（対象: {f}）")).unwrap_or_default(),
-                self.config.worker_timeout.as_secs()
+                "見張りを実行中…{}",
+                focus.map(|f| format!("（対象: {f}）")).unwrap_or_default()
             ),
         );
         let logger = self.logger.clone();
-        let mut watch_env = Vec::new();
-        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
-        if daihon_notify_active {
-            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
-                watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+        let progress = move |line: &str| {
+            if !line.trim().is_empty() {
+                logger.info("watch", line.trim().to_string());
+            }
+        };
+        let run = crate::watch::inproc::run(root, focus, self.watch_runner.clone(), true, &progress);
+        let took = started.elapsed();
+        let (note, outcome, snap) = match run {
+            Ok(r) => {
+                let note = r.outcome.note();
+                (note, Some(r.outcome), r.snapshot)
+            }
+            Err(e) => (format!("見張りを実行できませんでした: {e}"), None, None),
+        };
+        let completed = outcome.as_ref().is_some_and(|o| o.completed);
+        self.logger.log(
+            if completed { LogLevel::Info } else { LogLevel::Warn },
+            "watch",
+            format!("{note}（{}）", secs(took)),
+            Some(took),
+        );
+        if let Some(o) = &outcome {
+            let label = project_name.unwrap_or_else(|| root.display().to_string());
+            if let Some(Err(e)) = crate::watch::inproc::notify_passes(&self.config.notify, &label, o) {
+                self.logger.warn("watch", e);
             }
         }
-        let outcome = self.daihon_client(root).watch_with_progress(
-            &WatchOptions {
-                scenario: focus.map(str::to_string),
-                dry_run_notify: !daihon_notify_active,
-                env: watch_env,
-            },
-            &mut |p| match p {
-                crate::process::ProcessProgress::Heartbeat { elapsed } => {
-                    logger.log(
-                        LogLevel::Info,
-                        "daihon",
-                        format!("daihon watch 実行中…（{} 経過）", secs(elapsed)),
-                        Some(elapsed),
-                    );
-                }
-                crate::process::ProcessProgress::Stdout { line, elapsed } => {
-                    if !line.trim().is_empty() {
-                        logger.log(LogLevel::Info, "daihon", line.trim(), Some(elapsed));
-                    }
-                }
-                crate::process::ProcessProgress::Stderr { line, elapsed } => {
-                    if !line.trim().is_empty() {
-                        logger.log(LogLevel::Info, "daihon", format!("stderr: {}", line.trim()), Some(elapsed));
-                    }
-                }
-            },
-        );
-        let took = started.elapsed();
-        match &outcome {
-            Ok(o) => self.logger.log(
-                if o.exit_code == Some(0) { LogLevel::Info } else { LogLevel::Warn },
-                "daihon",
-                format!("daihon watch 完了: exit {:?}（{}）", o.exit_code, secs(took)),
-                Some(took),
-            ),
-            Err(e) => self.logger.log(LogLevel::Error, "daihon", format!("daihon watch エラー: {e}"), Some(took)),
-        };
-        let watch_ok = outcome.is_ok();
-        let note = match outcome {
-            Ok(o) => {
-                let runs: Vec<String> = o
-                    .new_runs
-                    .iter()
-                    .map(|r| {
-                        format!(
-                            "{}: {} → {}{}",
-                            r.scenario_id,
-                            r.previous_status.as_deref().unwrap_or("?"),
-                            r.new_status.as_deref().unwrap_or("?"),
-                            r.stopped_check.as_deref().map(|c| format!("（停止 {c}）")).unwrap_or_default()
-                        )
-                    })
-                    .collect();
-                format!(
-                    "`daihon watch` exit {:?}{}",
-                    o.exit_code,
-                    if runs.is_empty() { String::new() } else { format!(" — {}", runs.join(" / ")) }
-                )
-            }
-            Err(e) => format!("`daihon watch` を実行できませんでした: {e}"),
-        };
-        let snap = self.daihon_snapshot(root);
         if let Some(s) = &snap {
             let _ = self.record_daihon(plan, s);
-            let _ = self.refresh_capabilities_from_daihon(
-                &plan.id,
-                s,
-                watch_ok.then_some(watch_started_at.as_str()),
-            );
+            let verified_at = outcome
+                .as_ref()
+                .filter(|o| o.completed)
+                .map(|o| o.started_at.as_str());
+            let _ = self.refresh_capabilities_from_daihon(&plan.id, s, verified_at);
         }
         self.log_event(&plan.project_id, Some(&plan.id), None, "daihon_watch", &note, None)?;
-        Ok((note, if watch_ok { snap } else { None }))
+        Ok((note, if completed { snap } else { None }))
     }
 
     /// When a user gives a short continuation request (e.g. "続きを進めて",
@@ -3603,7 +3517,7 @@ struct DaihonAutoStop {
     reason: Option<String>,
 }
 
-/// Find the first failing `[auto]` check after `daihon watch` so the
+/// Find the first failing `[auto]` check after the watch so the
 /// orchestrator can autonomously implement missing features and re-watch.
 /// Manual (`[manual]`) checks never trigger auto-fix loops.
 fn daihon_stopped_auto_check(snap: &DaihonSnapshot, focus: Option<&str>) -> Option<DaihonAutoStop> {
@@ -3922,8 +3836,15 @@ mod autonomy_tests {
                         state: CheckState::Failed,
                         description: "CLI が動く".into(),
                         reason: Some("未実装".into()),
+                        evidence: None,
+                        stale: false,
                     }],
                 }],
+                personas: vec![],
+                blocked_by: vec![],
+                group: None,
+                passed_checks: 0,
+                total_checks: 1,
             }],
             next_task: None,
             latest_runs: vec![],
@@ -3931,6 +3852,9 @@ mod autonomy_tests {
             stale_scenarios: vec![],
             cli_error: None,
             captured_at: "2026-11-27T00:00:00Z".into(),
+            script_version: None,
+            declined: vec![],
+            personas: vec![],
         }
     }
 

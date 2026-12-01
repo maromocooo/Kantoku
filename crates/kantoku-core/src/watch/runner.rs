@@ -2,18 +2,14 @@
 //!
 //! The framework around it ([`super::Watcher`]: scheduling, locking,
 //! skip-if-unchanged, state and status) does not care how a watch is done.
-//! The default runner is [`super::verify::CoreWatchRunner`], built on
-//! Daihon's shared `daihon-core` crate (script re-run → judge model → strong
-//! model). [`DaihonCliWatchRunner`], the bridge to the v1 `daihon watch` CLI,
-//! stays selectable (`--runner daihon-cli`).
+//! The runner is [`super::verify::CoreWatchRunner`], built on Daihon's
+//! shared `daihon-core` crate (script re-run → judge model → strong model);
+//! tests swap in mocks. (The old bridge to the v1 `daihon watch` command is
+//! gone: Kantoku never runs the `daihon` executable.)
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-
-use crate::daihon::{DaihonClient, SnapshotMode, WatchOptions};
-use crate::process::{self, ProcessProgress};
 
 /// The result class of one watch run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +55,7 @@ pub struct RunnerOutput {
     #[serde(default)]
     pub exit_code: Option<i32>,
     /// Per-check results of the daihon-core runner (`None` for runners that
-    /// do not verify check by check, such as the v1 CLI bridge).
+    /// do not verify check by check).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifySummary>,
 }
@@ -233,129 +229,7 @@ pub struct WatchRequest<'a> {
 /// Runs the watch once. Implementations must be safe to call from the
 /// daemon's scheduler threads.
 pub trait WatchRunner: Send + Sync {
-    /// Short identifier recorded in reports (e.g. `daihon-cli`).
+    /// Short identifier recorded in reports (e.g. `daihon-core`).
     fn name(&self) -> &str;
     fn run_once(&self, req: &WatchRequest<'_>) -> RunnerOutput;
-}
-
-/// Bridge to the v1 `daihon watch` CLI (what the desktop app runs today).
-/// Notifications are suppressed (`--dry-run-notify`).
-#[derive(Debug, Clone)]
-pub struct DaihonCliWatchRunner {
-    binary: String,
-    watch_timeout: Duration,
-    path_env: Option<String>,
-}
-
-pub const DAIHON_CLI_RUNNER: &str = "daihon-cli";
-
-impl DaihonCliWatchRunner {
-    pub fn new(binary: impl Into<String>) -> Self {
-        Self {
-            binary: binary.into(),
-            watch_timeout: Duration::from_secs(900),
-            path_env: None,
-        }
-    }
-
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.watch_timeout = timeout;
-        self
-    }
-
-    /// Search `path_env` instead of the enriched runtime PATH (tests).
-    pub fn with_path_env(mut self, path_env: impl Into<String>) -> Self {
-        self.path_env = Some(path_env.into());
-        self
-    }
-
-    /// The `daihon` executable, if it can be found.
-    pub fn resolve(&self) -> Option<PathBuf> {
-        let path_env = self.path_env.as_deref().unwrap_or_else(|| process::runtime_path());
-        let p = process::resolve_program(&self.binary, path_env);
-        p.is_file().then_some(p)
-    }
-}
-
-/// The message used when no watch implementation is available.
-pub fn not_connected_message(detail: &str) -> String {
-    format!(
-        "見張りの本体は未接続です（{detail}）。次の段で Daihon の共通クレート daihon-core を使った見張りに差し替えます。"
-    )
-}
-
-impl WatchRunner for DaihonCliWatchRunner {
-    fn name(&self) -> &str {
-        DAIHON_CLI_RUNNER
-    }
-
-    fn run_once(&self, req: &WatchRequest<'_>) -> RunnerOutput {
-        let Some(binary) = self.resolve() else {
-            return RunnerOutput::new(
-                WatchVerdict::NotConnected,
-                not_connected_message(&format!("`{}` コマンドが見つかりません", self.binary)),
-            );
-        };
-        let client = DaihonClient::new(req.root)
-            .with_binary(&binary)
-            .with_timeouts(Duration::from_secs(20), self.watch_timeout);
-        (req.progress)(&format!("daihon watch を実行します（{}）", binary.display()));
-        let outcome = client.watch_with_progress(
-            &WatchOptions {
-                scenario: req.scenario.map(str::to_string),
-                dry_run_notify: true,
-                env: Vec::new(),
-            },
-            &mut |p| match p {
-                ProcessProgress::Heartbeat { elapsed } => {
-                    (req.progress)(&format!("daihon watch 実行中…（{}秒経過）", elapsed.as_secs()))
-                }
-                ProcessProgress::Stdout { line, .. } | ProcessProgress::Stderr { line, .. } => {
-                    if !line.trim().is_empty() {
-                        (req.progress)(line.trim());
-                    }
-                }
-            },
-        );
-        match outcome {
-            Ok(o) => {
-                let headline = client
-                    .clone()
-                    .with_mode(SnapshotMode::FilesOnly)
-                    .snapshot()
-                    .map(|snap| crate::orchestrator::brief_from_snapshot(&snap).headline())
-                    .unwrap_or_else(|_| format!("daihon watch exit {:?}", o.exit_code));
-                let verdict = if o.success {
-                    WatchVerdict::Passed
-                } else {
-                    WatchVerdict::Failed
-                };
-                let tail = process::tail_lines(&format!("{}\n{}", o.stdout, o.stderr), 20);
-                let mut out = RunnerOutput::new(verdict, headline).with_details(tail);
-                out.exit_code = o.exit_code;
-                out
-            }
-            Err(e) => RunnerOutput::new(WatchVerdict::Error, format!("daihon watch を実行できませんでした: {e}")),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_daihon_is_reported_as_not_connected() {
-        let dir = tempfile::tempdir().unwrap();
-        let runner = DaihonCliWatchRunner::new("daihon").with_path_env(dir.path().to_string_lossy());
-        let out = runner.run_once(&WatchRequest {
-            root: dir.path(),
-            scenario: None,
-            state_dir: &dir.path().join(".kantoku"),
-            progress: &|_| {},
-        });
-        assert_eq!(out.verdict, WatchVerdict::NotConnected);
-        assert!(out.summary.contains("見張りの本体は未接続"), "{}", out.summary);
-        assert!(!out.verdict.completed());
-    }
 }

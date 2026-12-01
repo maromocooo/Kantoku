@@ -34,7 +34,34 @@ const STATUS_LABEL: Record<string, string> = {
   failed: "FAIL",
   pending: "未検証",
   ready_for_manual: "手動確認待ち",
+  in_progress: "作業中",
+  undetailed: "詳細なし",
 };
+
+/** Who recorded a check result (`by` of daihon-core's record). */
+const BY_LABEL: Record<string, string> = {
+  script: "スクリプトの再実行",
+  judge: "判定モデル",
+  model: "強いモデル",
+  yakusha: "Yakusha の通し稽古",
+  human: "人",
+  legacy: "v1 からの引き継ぎ",
+};
+
+/** One line: who recorded the result and on what grounds. */
+function evidenceLine(c: CheckItem): string | null {
+  const ev = c.evidence;
+  if (!ev) return null;
+  const parts = [`${BY_LABEL[ev.by] ?? ev.by}${ev.actor ? `（${ev.actor}）` : ""}`];
+  if (ev.at) parts.push(formatDate(ev.at));
+  if (ev.script) parts.push(ev.script);
+  if (ev.exit_code !== null && ev.exit_code !== undefined) parts.push(`exit ${ev.exit_code}`);
+  if (ev.probability) parts.push(`確率 ${ev.probability}`);
+  if (ev.env) parts.push(ev.device ? `${ev.env}・${ev.device}` : ev.env);
+  const head = parts.join(" · ");
+  const why = ev.summary && ev.summary !== c.reason ? ` — ${ev.summary}` : "";
+  return `${head}${why}${c.stale ? "（定義が変わったため古い記録）" : ""}`;
+}
 
 function checkMark(c: CheckItem): string {
   switch (c.state) {
@@ -51,8 +78,31 @@ function scenarioPill(s: ScenarioState): { text: string; cls: string } {
   if (s.drift?.is_drifting) return { text: "DRIFT", cls: "drift" };
   if (s.status === "passed") return { text: "PASS", cls: "pass" };
   if (s.status === "failed") return { text: "FAIL", cls: "fail" };
+  if ((s.blocked_by?.length ?? 0) > 0) return { text: "依存待ち", cls: "wait" };
   if (s.blocked_by_parent) return { text: "親待", cls: "wait" };
   return { text: STATUS_LABEL[s.status] ?? s.status, cls: "pending" };
+}
+
+const VERDICT_LABEL: Record<string, string> = {
+  passed: "合格",
+  failed: "不合格",
+  not_connected: "未接続",
+  error: "エラー",
+};
+
+const CHECK_RESULT_LABEL: Record<string, string> = {
+  passed: "通った",
+  failed: "落ちた",
+  skipped: "この環境では実行できない",
+  needs_model: "モデル待ち",
+  stale_script: "スクリプトの作り直しが要る",
+  kept: "据え置き",
+  error: "エラー",
+};
+
+function statusText(status: string | null): string {
+  if (!status) return "?";
+  return STATUS_LABEL[status] ?? status;
 }
 
 function duration(ms: number | null | undefined): string {
@@ -152,6 +202,8 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
   const next = snapshot?.next_task;
   const staleCount = snapshot?.stale_scenarios?.length ?? 0;
   const autoWatching = activeAgents.some((a) => a.role === "daihon" && (!a.project_id || a.project_id === project.id));
+  const personaNames: Record<string, string> = Object.fromEntries((snapshot?.personas ?? []).map((p) => [p.id, p.name]));
+  const declined = snapshot?.declined ?? [];
 
   return (
     <section className="daihon-view" aria-label="Daihon と作業状況">
@@ -160,7 +212,8 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {root ? <code>{root}</code> : <span className="muted">このプロジェクトにはリポジトリのパスが設定されていません</span>}
           {snapshot && (
             <span className="muted">
-              取得元: {snapshot.source === "cli" ? "daihon CLI" : ".daihon / scenarios ファイル"} · {formatDate(snapshot.captured_at)}
+              {snapshot.script_version ? `台本 ${snapshot.script_version}` : "台本なし"} · 台本のファイルから読み取り（daihon-core） ·{" "}
+              {formatDate(snapshot.captured_at)}
             </span>
           )}
         </div>
@@ -169,7 +222,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
         </button>
         <button type="button" className="btn primary" onClick={runWatch} disabled={!root || watching}>
           {watching ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-          今すぐ daihon watch
+          今すぐ見張りを走らせる
         </button>
       </div>
 
@@ -199,7 +252,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {autoWatching && <Loader2 size={15} className="spin" aria-hidden="true" />}
           <span>
             {autoWatching
-              ? `シナリオの更新を検知したため、裏で最新の見張り（daihon watch）を自動実行しています…（完了すると自動で反映されます）`
+              ? `シナリオの更新を検知したため、裏で見張りを自動で走らせています…（終わると自動で反映されます）`
               : `未検証または更新済みのシナリオが ${staleCount} 件あります。見張りを実行すると最新のチェック結果が反映されます。`}
           </span>
         </div>
@@ -223,11 +276,33 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
       )}
 
       {watch && (
-        <details className="watch-output card" open>
+        <details className="watch-output card" open data-testid="watch-outcome">
           <summary>
-            daihon watch の結果: {watch.success ? "成功" : "失敗"}（exit {watch.exit_code ?? "-"}）
+            見張りの結果: {watch.verdict ? VERDICT_LABEL[watch.verdict] ?? watch.verdict : "飛ばした"}
           </summary>
-          <pre>{[watch.stdout, watch.stderr].filter(Boolean).join("\n") || "（出力なし）"}</pre>
+          <p>{watch.summary}</p>
+          {watch.changes.length > 0 && (
+            <ul className="watch-changes">
+              {watch.changes.map((c) => (
+                <li key={c.scenario_id}>
+                  {c.title}（<code>{c.scenario_id}</code>）: {statusText(c.from)} → {statusText(c.to)}
+                </li>
+              ))}
+            </ul>
+          )}
+          {(watch.report?.verify?.checks.length ?? 0) > 0 && (
+            <ul className="watch-checks">
+              {watch.report!.verify!.checks.map((c) => (
+                <li key={`${c.scenario}/${c.check}`}>
+                  <code>
+                    {c.scenario}/{c.check}
+                  </code>{" "}
+                  {CHECK_RESULT_LABEL[c.result] ?? c.result}
+                  {c.summary ? ` — ${c.summary}` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
         </details>
       )}
 
@@ -239,16 +314,30 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {snapshot?.cli_error && <p className="muted small">CLI を使わずファイルから読み取りました: {snapshot.cli_error}</p>}
           <ul className="tree">
             {parents.map((s) => (
-              <ScenarioNode key={s.id} s={s} markingKey={markingKey} onMarkCheck={markManualCheck}>
+              <ScenarioNode key={s.id} s={s} personaNames={personaNames} markingKey={markingKey} onMarkCheck={markManualCheck}>
                 {togakiOf(s.id).map((t) => (
-                  <ScenarioNode key={t.id} s={t} markingKey={markingKey} onMarkCheck={markManualCheck} />
+                  <ScenarioNode key={t.id} s={t} personaNames={personaNames} markingKey={markingKey} onMarkCheck={markManualCheck} />
                 ))}
               </ScenarioNode>
             ))}
             {orphans.map((t) => (
-              <ScenarioNode key={t.id} s={t} markingKey={markingKey} onMarkCheck={markManualCheck} />
+              <ScenarioNode key={t.id} s={t} personaNames={personaNames} markingKey={markingKey} onMarkCheck={markManualCheck} />
             ))}
           </ul>
+          {declined.length > 0 && (
+            <section className="declined" aria-label="見送り" data-testid="declined-list">
+              <h3 className="section-title">見送り</h3>
+              <ul className="declined-list">
+                {declined.map((d) => (
+                  <li key={d.id} data-testid="declined-scenario">
+                    <code>{d.id}</code>
+                    {d.priority && <span className="priority-pill">{d.priority}</span>} {d.summary}
+                    {d.reason && <span className="muted small declined-reason">理由: {d.reason}</span>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </section>
 
         <section className="worker-runs" aria-label="作業エージェントの実行履歴">
@@ -312,11 +401,13 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
 
 function ScenarioNode({
   s,
+  personaNames = {},
   markingKey,
   onMarkCheck,
   children,
 }: {
   s: ScenarioState;
+  personaNames?: Record<string, string>;
   markingKey: string | null;
   onMarkCheck: (scenarioId: string, checkId: string, passed: boolean, reason?: string) => Promise<void>;
   children?: ReactNode;
@@ -332,14 +423,26 @@ function ScenarioNode({
         <span className="priority-pill">{s.priority}</span>
         {s.kind === "togaki" && <span className="chip">ト書き</span>}
         <span className="tree-title">{s.title}</span>
+        {(s.personas ?? []).map((p) => (
+          <span key={p} className="chip persona-chip" title={personaNames[p] ?? p}>
+            @{p}
+          </span>
+        ))}
         <span className={`status-pill pill-${pill.cls}`}>{pill.text}</span>
-        <span className="muted small">
-          {s.passed_steps}/{s.total_steps}
+        <span className="muted small" data-testid="scenario-progress">
+          {(s.total_checks ?? 0) > 0 ? `チェック ${s.passed_checks ?? 0}/${s.total_checks}` : `${s.passed_steps}/${s.total_steps}`}
         </span>
       </button>
       {open && (
         <div className="tree-body">
-          {s.blocked_by_parent && <p className="muted small">親シナリオ `{s.blocked_by_parent}` の通過待ち</p>}
+          {(s.blocked_by?.length ?? 0) > 0 ? (
+            <p className="muted small" data-testid="blocked-by">
+              依存待ち: {s.blocked_by!.join("、")}
+            </p>
+          ) : (
+            s.blocked_by_parent && <p className="muted small">親シナリオ `{s.blocked_by_parent}` の通過待ち</p>
+          )}
+          {s.status === "undetailed" && <p className="muted small">詳細（要件と手順）はまだ書かれていません（sakka で書きます）。</p>}
           <ol className="steps">
             {s.steps.map((st) => (
               <li key={st.number} className={`step status-${st.status}`}>
@@ -359,6 +462,11 @@ function ScenarioNode({
                         <span className="check-content">
                           <strong>{c.id}</strong>: {c.description}
                           {c.reason && <span className="check-reason">理由: {c.reason}</span>}
+                          {evidenceLine(c) && (
+                            <span className="check-evidence muted small" data-testid={`evidence-${c.id}`}>
+                              根拠: {evidenceLine(c)}
+                            </span>
+                          )}
                           {isManual && c.state !== "passed" && (
                             <span className="daihon-manual-actions">
                               <button

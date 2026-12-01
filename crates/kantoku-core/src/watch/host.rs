@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    format_interval, AgentCliStrongModel, CoreWatchRunner, DaihonCliWatchRunner, ScheduleOwner, StrongModel,
+    format_interval, AgentCliStrongModel, CoreWatchRunner, ScheduleOwner, StrongModel,
     TickOutcome, WatchRunner, WatchTarget, Watcher,
 };
 use crate::settings::WorkerSettings;
@@ -25,7 +25,9 @@ use crate::workers::WorkerKind;
 
 pub const WATCHES_FILE: &str = "watches.json";
 
-/// A periodic watch registered with the daemon.
+/// A periodic watch registered with the daemon. (`watches.json` files
+/// written by older versions may carry `daihon_bin` / `runner`; those keys are
+/// ignored — every watch runs the daihon-core runner.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchSpec {
     pub root: PathBuf,
@@ -34,16 +36,9 @@ pub struct WatchSpec {
     pub interval_secs: u64,
     #[serde(default = "default_true")]
     pub skip_unchanged: bool,
-    /// `daihon` executable for the v1 bridge runner (`None` = the daemon's
-    /// `daihon_binary` setting).
-    #[serde(default)]
-    pub daihon_bin: Option<String>,
     /// `--no-model`: call no model (older `watches.json` files lack it).
     #[serde(default)]
     pub no_model: bool,
-    /// Which runner (`None` = the daihon-core runner).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runner: Option<RunnerKind>,
     /// `--rehearse`: run a Yakusha rehearsal after the checks when a scenario's
     /// auto checks all passed (otherwise `.kantoku/rehearse.json` decides).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -52,28 +47,6 @@ pub struct WatchSpec {
 
 fn default_true() -> bool {
     true
-}
-
-/// Which [`WatchRunner`] carries out a watch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RunnerKind {
-    /// [`CoreWatchRunner`]: the Daihon script through daihon-core, 3 tiers.
-    #[default]
-    Core,
-    /// [`DaihonCliWatchRunner`]: the old v1 `daihon watch` CLI.
-    DaihonCli,
-}
-
-impl std::str::FromStr for RunnerKind {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim() {
-            "core" | "daihon-core" => Ok(RunnerKind::Core),
-            "daihon-cli" | "v1" => Ok(RunnerKind::DaihonCli),
-            other => Err(format!("unknown runner `{other}` (core | daihon-cli)")),
-        }
-    }
 }
 
 /// Environment variable choosing the strong model of the daihon-core runner:
@@ -107,30 +80,29 @@ pub fn agent_timeout(workers: &WorkerSettings) -> Duration {
     Duration::from_secs(workers.timeout_secs.max(60))
 }
 
-/// The runner for `spec`: the daihon-core runner (honouring `no_model`, with
-/// the strong model from [`strong_model_from_env`]) or the v1 bridge.
+/// The runner for `spec`: the daihon-core runner (honouring `no_model` and
+/// `rehearse`, with the strong model from [`strong_model_from_env`]).
 pub fn default_runner(spec: &WatchSpec, workers: &WorkerSettings) -> Arc<dyn WatchRunner> {
-    match spec.runner.unwrap_or_default() {
-        RunnerKind::DaihonCli => Arc::new(
-            DaihonCliWatchRunner::new(spec.daihon_bin.clone().unwrap_or_else(|| "daihon".into()))
-                .with_timeout(Duration::from_secs(workers.timeout_secs.max(60))),
-        ),
-        RunnerKind::Core => {
-            let mut r = CoreWatchRunner::new().no_model(spec.no_model);
-            if !spec.no_model {
-                if let Some(m) = strong_model_from_env(workers) {
-                    r = r.with_strong(m);
-                }
-                if let Some(w) = strong_worker_from_env(workers) {
-                    r = r.with_rehearser(w, agent_timeout(workers));
-                }
-                if spec.rehearse {
-                    r = r.auto_rehearse(Some(true));
-                }
-            }
-            Arc::new(r)
+    core_runner(workers, spec.no_model, spec.rehearse)
+}
+
+/// The daihon-core runner as the CLI, the daemon and the app use it: the
+/// strong model (and Yakusha) from [`STRONG_MODEL_ENV`] with the agent CLIs
+/// of `workers`, unless `no_model`.
+pub fn core_runner(workers: &WorkerSettings, no_model: bool, rehearse: bool) -> Arc<dyn WatchRunner> {
+    let mut r = CoreWatchRunner::new().no_model(no_model);
+    if !no_model {
+        if let Some(m) = strong_model_from_env(workers) {
+            r = r.with_strong(m);
+        }
+        if let Some(w) = strong_worker_from_env(workers) {
+            r = r.with_rehearser(w, agent_timeout(workers));
+        }
+        if rehearse {
+            r = r.auto_rehearse(Some(true));
         }
     }
+    Arc::new(r)
 }
 
 impl WatchSpec {
@@ -367,9 +339,7 @@ impl WatchHost {
             scenario: scenario.map(str::to_string),
             interval_secs: 1,
             skip_unchanged: true,
-            daihon_bin: None,
             no_model: false,
-            runner: None,
             rehearse: false,
         };
         let id = probe.id();
@@ -459,6 +429,17 @@ mod tests {
     }
 
     #[test]
+    fn older_watches_json_with_the_v1_runner_still_loads() {
+        let raw = r#"{"watches":[{"root":"/tmp/x","interval_secs":60,"daihon_bin":"/opt/daihon","runner":"daihon-cli"}]}"#;
+        let p: Persisted = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.watches.len(), 1);
+        assert_eq!(p.watches[0].interval_secs, 60);
+        assert!(p.watches[0].skip_unchanged);
+        let again = serde_json::to_string(&p).unwrap();
+        assert!(!again.contains("daihon"), "{again}");
+    }
+
+    #[test]
     fn add_persist_restore_and_remove() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
@@ -481,9 +462,7 @@ mod tests {
             scenario: None,
             interval_secs: 3600,
             skip_unchanged: true,
-            daihon_bin: None,
             no_model: false,
-            runner: None,
             rehearse: false,
         };
 

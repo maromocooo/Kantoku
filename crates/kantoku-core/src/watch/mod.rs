@@ -24,6 +24,7 @@
 
 pub mod fingerprint;
 pub mod host;
+pub mod inproc;
 pub mod lock;
 pub mod runner;
 pub mod strong;
@@ -39,7 +40,7 @@ use serde::{Deserialize, Serialize};
 pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
 pub use runner::{
-    CheckOutcome, CheckResult, DaihonCliWatchRunner, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
+    CheckOutcome, CheckResult, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
     WatchRunner, WatchVerdict,
 };
 pub use strong::{AgentCliStrongModel, MockStrongModel, StrongModel};
@@ -171,6 +172,10 @@ pub enum RunTrigger {
     Foreground,
     /// The Kantoku daemon's periodic watch.
     Daemon,
+    /// Kantoku's own process: the desktop app's "run the watch now", the
+    /// automatic watch of edited scenarios, and the watch after a plan run
+    /// ([`inproc`]).
+    App,
 }
 
 impl RunTrigger {
@@ -179,6 +184,7 @@ impl RunTrigger {
             RunTrigger::Once => "1 回の実行",
             RunTrigger::Foreground => "フォアグラウンドの定期見張り",
             RunTrigger::Daemon => "デーモン",
+            RunTrigger::App => "アプリ",
         }
     }
 }

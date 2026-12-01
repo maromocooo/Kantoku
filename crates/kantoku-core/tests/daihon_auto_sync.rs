@@ -4,7 +4,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use kantoku_core::daihon::script::{fm_string, v1_front_matter};
@@ -17,33 +16,12 @@ use kantoku_core::orchestrator::{
 };
 use kantoku_core::workers::WorkerSet;
 
-/// The real `daihon` executable on `PATH`, if installed.
-fn real_daihon() -> Option<PathBuf> {
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join("daihon"))
-        .find(|p| p.is_file())
-}
-
-/// `daihon --workdir <root> validate [path]` must exit 0 (skipped without the CLI).
+/// daihon-core's (v1) format check of one file, or of every scenario file
+/// in the project's scenarios directory, must pass.
 fn assert_daihon_validates(root: &Path, path: Option<&Path>) {
-    let Some(bin) = real_daihon() else {
-        eprintln!("[skip] daihon not on PATH: real-CLI validation skipped");
-        return;
-    };
-    let mut cmd = Command::new(bin);
-    cmd.arg("--workdir").arg(root).arg("validate");
-    if let Some(p) = path {
-        cmd.arg(p);
-    }
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "daihon validate failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let target = path.map(Path::to_path_buf).unwrap_or_else(|| root.join("scenarios"));
+    let report = kantoku_core::daihon::daihon_core::model::validate_path(&target);
+    assert!(report.is_ok(), "daihon-core validation failed: {report:?}");
 }
 
 struct World {
@@ -55,7 +33,7 @@ struct World {
     orch: Orchestrator,
 }
 
-fn world(daihon_binary: &str, auto_sync: bool) -> World {
+fn world(auto_sync: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("kakeibo");
     std::fs::create_dir_all(&root).unwrap();
@@ -66,7 +44,6 @@ fn world(daihon_binary: &str, auto_sync: bool) -> World {
         .upsert_project("kakeibo", Some(root.to_str().unwrap()), Some("家計簿 CLI"))
         .unwrap();
     let mut config = OrchestratorConfig::new(dir.path().join("state"));
-    config.daihon_binary = daihon_binary.into();
     config.daihon_auto_sync = auto_sync;
     let sink = Arc::new(CollectingSink::new());
     let orch = Orchestrator::new(store.clone(), Arc::new(DeterministicBrain::new()), WorkerSet::new(), config)
@@ -107,8 +84,7 @@ fn file_name(p: &Path) -> String {
 /// installed (Rust fallback otherwise).
 #[test]
 fn approve_initialises_daihon_registers_root_then_togaki_and_graphs_them() {
-    let bin = real_daihon().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "daihon".into());
-    let w = world(&bin, true);
+    let w = world(true);
     assert!(!w.root.join(".daihon.toml").exists());
     assert!(!w.root.join("scenarios").exists());
 
@@ -192,7 +168,7 @@ fn approve_initialises_daihon_registers_root_then_togaki_and_graphs_them() {
     assert_daihon_validates(&w.root, None);
 
     // Re-sync of the same plan is idempotent.
-    let client = DaihonClient::new(&w.root).with_binary(&bin);
+    let client = DaihonClient::new(&w.root);
     let again = client
         .sync_approved_plan(&plan2, &PlanDetails::from_plan(&plan2))
         .unwrap();
@@ -218,7 +194,7 @@ fn approve_initialises_daihon_registers_root_then_togaki_and_graphs_them() {
 /// Without the CLI the Rust fallback creates a config Daihon accepts.
 #[test]
 fn fallback_without_cli_creates_valid_config_and_scenario() {
-    let w = world("/nonexistent/daihon-bin", true);
+    let w = world(true);
     std::fs::write(w.root.join(".gitignore"), "target/").unwrap();
     let r = w
         .orch
@@ -236,7 +212,7 @@ fn fallback_without_cli_creates_valid_config_and_scenario() {
 /// A plan made to continue an unpassed scenario reuses it.
 #[test]
 fn plan_continuing_an_unpassed_scenario_does_not_duplicate_it() {
-    let w = world("/nonexistent/daihon-bin", true);
+    let w = world(true);
     let r = w.orch.handle_message(&w.project.id, None, "家計簿 CLI が欲しい").unwrap();
     w.orch.approve_plan(&r.plan.unwrap().id).unwrap();
     let root_id = fm_str(&scenario_files(&w.root)[0], "id").unwrap();
@@ -255,7 +231,7 @@ fn plan_continuing_an_unpassed_scenario_does_not_duplicate_it() {
 /// Existing Daihon projects keep their files; turning the setting off skips sync.
 #[test]
 fn existing_setup_is_respected_and_sync_can_be_disabled() {
-    let w = world("/nonexistent/daihon-bin", false);
+    let w = world(false);
     let r = w.orch.handle_message(&w.project.id, None, "家計簿 CLI が欲しい").unwrap();
     w.orch.approve_plan(&r.plan.unwrap().id).unwrap();
     assert!(!w.root.join(".daihon.toml").exists(), "auto-sync off: nothing written");
@@ -266,7 +242,7 @@ fn existing_setup_is_respected_and_sync_can_be_disabled() {
         .any(|e| matches!(e, OrchestratorEvent::DaihonSynced { .. })));
 
     // Already initialised project with a hand-written root scenario.
-    let w = world("/nonexistent/daihon-bin", true);
+    let w = world(true);
     common::copy_dir(&common::daihon_fixture("alpha"), &w.root);
     let before: Vec<(PathBuf, Vec<u8>)> = scenario_files(&w.root)
         .into_iter()

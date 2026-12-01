@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use crate::daemon::{self, DaemonClient, DaemonStatus};
-use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
+use crate::daihon::{DaihonClient, DaihonSnapshot};
 use crate::llm::{build_brain_with_logger, OverseerBrain};
 use crate::memory::{MemoryStore, Plan, Project};
 use crate::notify::{parse_ntfy_reply, NtfyClient, NtfyMessage, NtfyReplyCommand};
@@ -21,7 +21,9 @@ use crate::orchestrator::{
     PendingQuestion, PlanDetails, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView, DAIHON_NTFY_TOPIC_ENV};
+use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
+use crate::watch::inproc::{self, AppWatchOutcome};
+use crate::watch::WatchRunner;
 use crate::workers::WorkerSet;
 
 /// Cloning is cheap and shares every piece of state (stores, registries and
@@ -40,12 +42,15 @@ pub struct AppState {
     pub active_agents: Arc<ActiveAgentRegistry>,
     /// Latest live active agents reported by `kantoku --daemon`.
     pub daemon_active_agents: Arc<Mutex<Vec<ActiveAgent>>>,
-    /// Project roots currently running an automatic background `daihon watch`.
+    /// Project roots currently running an automatic background watch.
     watching_roots: Arc<Mutex<HashSet<String>>>,
     /// Shared wakeup signal for parallel-parts human checkpoints.
     pub part_signal: Arc<PartDecisionSignal>,
     brain_override: Option<Arc<dyn OverseerBrain>>,
     workers_override: Option<WorkerSet>,
+    /// Replaces the watch runner built from settings (tests inject a
+    /// daihon-core runner with a mock strong model).
+    watch_runner_override: Option<Arc<dyn WatchRunner>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +98,7 @@ impl AppState {
             part_signal: Arc::new(PartDecisionSignal::new()),
             brain_override: None,
             workers_override: None,
+            watch_runner_override: None,
         }
     }
 
@@ -106,6 +112,21 @@ impl AppState {
         self.brain_override = brain;
         self.workers_override = workers;
         self
+    }
+
+    /// Replace the watch runner (by default the daihon-core runner with the
+    /// strong model from `KANTOKU_STRONG_MODEL` and the configured agent CLIs,
+    /// the same as `kantoku watch` and the daemon).
+    pub fn with_watch_runner(mut self, runner: Arc<dyn WatchRunner>) -> Self {
+        self.watch_runner_override = Some(runner);
+        self
+    }
+
+    /// The runner of every watch this process runs itself.
+    pub fn watch_runner(&self, settings: &KantokuSettings) -> Arc<dyn WatchRunner> {
+        self.watch_runner_override
+            .clone()
+            .unwrap_or_else(|| crate::watch::host::core_runner(&settings.workers, false, false))
     }
 
     pub fn with_store<T>(&self, f: impl FnOnce(&MemoryStore) -> Result<T, String>) -> Result<T, String> {
@@ -179,12 +200,14 @@ impl AppState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let watch_runner = self.watch_runner(&settings);
         Ok(Orchestrator::new(
             self.memory.clone(),
             brain,
             workers,
             OrchestratorConfig::from_settings(&settings, &self.state_dir),
         )
+        .with_watch_runner(watch_runner)
         .with_sink(sink)
         .with_runtime_logger(logger)
         .with_active_agents(self.active_agents.clone())
@@ -710,9 +733,11 @@ impl AppState {
         daemon::stop_daemon(&self.state_dir, mode)
     }
 
-    /// If the project has any stale or unchecked (`pending` / edited) Daihon
-    /// scenarios, automatically trigger a single deduplicated background
-    /// `daihon watch` so scenarios stay synced without manual button clicks.
+    /// If the project has scenarios that are unchecked or edited since their
+    /// last check (`pending` / edited), run one deduplicated background watch
+    /// (the daihon-core runner, the same as `kantoku watch`; skipped when the
+    /// code is unchanged since the last run) so the view stays current
+    /// without pressing the button.
     pub fn ensure_daihon_watch(&self, project_id: &str, sink: Arc<dyn ProgressSink>) -> Result<bool, String> {
         let project = self.with_store(|s| s.get_project(project_id).map_err(err))?;
         let Some(raw_root) = project.root_path.as_deref() else {
@@ -721,9 +746,7 @@ impl AppState {
         let Some(root) = crate::normalize_dir_path(raw_root) else {
             return Ok(false);
         };
-        let settings = self.settings()?;
         let snap = match DaihonClient::new(&root)
-            .with_binary(&settings.daihon_binary)
             .with_mode(crate::daihon::SnapshotMode::FilesOnly)
             .snapshot()
         {
@@ -741,144 +764,10 @@ impl AppState {
             }
         }
         let target_scenario = (snap.stale_scenarios.len() == 1).then(|| snap.stale_scenarios[0].clone());
-        let watching_roots = self.watching_roots.clone();
-        let active_agents = self.active_agents.clone();
-        let logger = self.runtime_logger(sink.clone());
-        let binary = settings.daihon_binary;
-        let timeout = std::time::Duration::from_secs(settings.workers.timeout_secs.max(60));
-        let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
-        let mut watch_env = Vec::new();
-        if notify_on {
-            if let Some(topic) = settings.notify.resolve_topic(&system_env) {
-                watch_env.push((crate::settings::DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
-        let proj_id = project.id.clone();
-        let proj_name = project.name.clone();
-        let memory_for_bg = self.memory.clone();
+        let state = self.clone();
         std::thread::spawn(move || {
-            let _guard = active_agents.register(crate::active_agents::ActiveAgentSpec {
-                role: crate::active_agents::AgentRole::Daihon,
-                agent: "daihon".into(),
-                log_source: "daihon".into(),
-                project_id: Some(proj_id.clone()),
-                project_name: Some(proj_name),
-                task: format!(
-                    "更新済みシナリオを自動見張り中{}",
-                    target_scenario.as_deref().map(|s| format!("（{s}）")).unwrap_or_default()
-                ),
-            });
-            logger.info(
-                "daihon",
-                format!(
-                    "未検証・更新済みシナリオを検知したため自動で daihon watch を実行します{}",
-                    target_scenario.as_deref().map(|s| format!("（対象: {s}）")).unwrap_or_default()
-                ),
-            );
-            let client = DaihonClient::new(&root)
-                .with_binary(&binary)
-                .with_timeouts(std::time::Duration::from_secs(20), timeout);
-            let watch_started_at = chrono::Utc::now().to_rfc3339();
-            let started = std::time::Instant::now();
-            let logger_cb = logger.clone();
-            let outcome = client.watch_with_progress(
-                &WatchOptions {
-                    scenario: target_scenario,
-                    dry_run_notify: !notify_on,
-                    env: watch_env,
-                },
-                &mut |p| match p {
-                    crate::process::ProcessProgress::Heartbeat { elapsed } => {
-                        logger_cb.log(
-                            crate::runtime_log::LogLevel::Info,
-                            "daihon",
-                            format!("自動 daihon watch 実行中…（{} 経過）", crate::runtime_log::secs(elapsed)),
-                            Some(elapsed),
-                        );
-                    }
-                    crate::process::ProcessProgress::Stdout { line, elapsed } => {
-                        if !line.trim().is_empty() {
-                            logger_cb.log(
-                                crate::runtime_log::LogLevel::Info,
-                                "daihon",
-                                line.trim(),
-                                Some(elapsed),
-                            );
-                        }
-                    }
-                    crate::process::ProcessProgress::Stderr { line, elapsed } => {
-                        if !line.trim().is_empty() {
-                            logger_cb.log(
-                                crate::runtime_log::LogLevel::Info,
-                                "daihon",
-                                format!("stderr: {}", line.trim()),
-                                Some(elapsed),
-                            );
-                        }
-                    }
-                },
-            );
-            let watch_ok = outcome.is_ok();
-            let took = started.elapsed();
-            match outcome {
-                Ok(o) => logger.log(
-                    if o.exit_code == Some(0) {
-                        crate::runtime_log::LogLevel::Info
-                    } else {
-                        crate::runtime_log::LogLevel::Warn
-                    },
-                    "daihon",
-                    format!(
-                        "自動 daihon watch 完了: exit {:?}（{}）",
-                        o.exit_code,
-                        crate::runtime_log::secs(took)
-                    ),
-                    Some(took),
-                ),
-                Err(e) => logger.log(
-                    crate::runtime_log::LogLevel::Error,
-                    "daihon",
-                    format!("自動 daihon watch エラー: {e}"),
-                    Some(took),
-                ),
-            };
-            if let Ok(fresh) = client.snapshot() {
-                let brief = crate::orchestrator::brief_from_snapshot(&fresh);
-                sink.emit(&OrchestratorEvent::DaihonChecked {
-                    plan_id: String::new(),
-                    headline: brief.headline(),
-                    drift_warnings: fresh.drift_warnings.len(),
-                });
-                // Reconcile the project's active plan capabilities against the fresh Daihon snapshot.
-                let now = chrono::Utc::now().to_rfc3339();
-                let updated_plan = memory_for_bg.lock().ok().and_then(|s| {
-                    let p = s
-                        .list_plans(&proj_id)
-                        .ok()?
-                        .into_iter()
-                        .rev()
-                        .find(|p| p.status != "superseded")?;
-                    let mut d = PlanDetails::from_plan(&p);
-                    if d.capabilities.is_empty() {
-                        return None;
-                    }
-                    let target_sid = d.daihon_scenario_id.clone().or_else(|| d.target_scenario_id.clone());
-                    crate::orchestrator::capabilities::recompute_capability_statuses(
-                        &mut d.capabilities,
-                        &d.parts,
-                        Some(&fresh),
-                        target_sid.as_deref(),
-                        &now,
-                        watch_ok.then_some(watch_started_at.as_str()),
-                    );
-                    s.set_plan_details(&p.id, &d.to_json()).ok()?;
-                    s.get_plan(&p.id).ok()
-                });
-                if let Some(p) = updated_plan {
-                    sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
-                }
-            }
-            if let Ok(mut w) = watching_roots.lock() {
+            let _ = state.watch_root(&root, target_scenario, false, "更新済みシナリオを自動見張り中", sink);
+            if let Ok(mut w) = state.watching_roots.lock() {
                 w.remove(&root_key);
             }
         });
@@ -904,39 +793,105 @@ impl AppState {
         });
     }
 
-    /// Run `daihon watch` for `project_root` (blocking), then reconcile the
-    /// active plan capabilities of every project rooted there.
+    /// Run the watch of `project_root` now (blocking; the daihon-core runner,
+    /// even when the code is unchanged), then reconcile the active plan
+    /// capabilities of every project rooted there.
     pub fn run_daihon_watch(
         &self,
         project_root: &str,
         scenario: Option<String>,
         sink: Arc<dyn ProgressSink>,
-    ) -> Result<WatchOutcome, String> {
-        let settings = self.settings()?;
-        let binary = settings.daihon_binary;
-        let mut watch_env = Vec::new();
-        let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
-        if notify_on {
-            if let Some(topic) = settings.notify.resolve_topic(&system_env) {
-                watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
+    ) -> Result<AppWatchOutcome, String> {
         let root = crate::normalize_dir_path(project_root).unwrap_or_else(|| PathBuf::from(project_root));
-        let watch_started_at = chrono::Utc::now().to_rfc3339();
-        let outcome = DaihonClient::new(root.clone())
-            .with_binary(binary.clone())
-            .watch(&WatchOptions {
-                scenario,
-                dry_run_notify: !notify_on,
-                env: watch_env,
-            })
-            .map_err(err)?;
+        if !root.is_dir() {
+            return Err(format!("リポジトリのフォルダがありません: {}", root.display()));
+        }
+        self.watch_root(&root, scenario, true, "見張り", sink)
+    }
 
-        // Reconcile active plan capabilities for any project matching `project_root`.
-        if let Ok(fresh) = DaihonClient::new(root.clone()).with_binary(binary).snapshot() {
-            for p in self.reconcile_root_capabilities(&root, &fresh, Some(watch_started_at.as_str())) {
+    /// One in-process watch of `root` ([`inproc::run`]): logs, the active
+    /// agent entry, a `DaihonChecked` event, the pass notification, and the
+    /// capability reconciliation. Only a run that examined the code counts as
+    /// a verification for the capabilities (a skipped or failed-to-run watch
+    /// never turns an integrated capability back to "passed").
+    fn watch_root(
+        &self,
+        root: &Path,
+        scenario: Option<String>,
+        force: bool,
+        label: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<AppWatchOutcome, String> {
+        let settings = self.settings()?;
+        let logger = self.runtime_logger(sink.clone());
+        let project = self
+            .with_store(|s| s.list_projects().map_err(err))
+            .ok()
+            .and_then(|ps| {
+                ps.into_iter().find(|p| {
+                    p.root_path.as_deref().and_then(crate::normalize_dir_path).as_deref() == Some(root)
+                })
+            });
+        let scenario_note = scenario.as_deref().map(|s| format!("（{s}）")).unwrap_or_default();
+        let _guard = self.active_agents.register(crate::active_agents::ActiveAgentSpec {
+            role: crate::active_agents::AgentRole::Daihon,
+            agent: "kantoku-watch".into(),
+            log_source: "watch".into(),
+            project_id: project.as_ref().map(|p| p.id.clone()),
+            project_name: project.as_ref().map(|p| p.name.clone()),
+            task: format!("{label}{scenario_note}"),
+        });
+        logger.info("watch", format!("{label}を始めます{scenario_note}: {}", root.display()));
+        let started = std::time::Instant::now();
+        let progress_logger = logger.clone();
+        let progress = move |line: &str| {
+            if !line.trim().is_empty() {
+                progress_logger.info("watch", line.trim().to_string());
+            }
+        };
+        let run = inproc::run(root, scenario.as_deref(), self.watch_runner(&settings), force, &progress);
+        let took = started.elapsed();
+        let run = match run {
+            Ok(r) => r,
+            Err(e) => {
+                logger.log(
+                    crate::runtime_log::LogLevel::Error,
+                    "watch",
+                    format!("見張りを実行できませんでした: {e}"),
+                    Some(took),
+                );
+                return Err(e);
+            }
+        };
+        let outcome = run.outcome;
+        logger.log(
+            if outcome.verdict == Some(crate::watch::WatchVerdict::Passed) || outcome.verdict.is_none() {
+                crate::runtime_log::LogLevel::Info
+            } else {
+                crate::runtime_log::LogLevel::Warn
+            },
+            "watch",
+            format!("{}（{}）", outcome.note(), crate::runtime_log::secs(took)),
+            Some(took),
+        );
+        if let Some(fresh) = &run.snapshot {
+            let brief = crate::orchestrator::brief_from_snapshot(fresh);
+            sink.emit(&OrchestratorEvent::DaihonChecked {
+                plan_id: String::new(),
+                headline: brief.headline(),
+                drift_warnings: fresh.drift_warnings.len(),
+            });
+            let verified_at = outcome.completed.then_some(outcome.started_at.as_str());
+            for p in self.reconcile_root_capabilities(root, fresh, verified_at) {
                 sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
             }
+        }
+        let label = project
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| root.display().to_string());
+        if let Some(Err(e)) = inproc::notify_passes(&settings.notify, &label, &outcome) {
+            logger.warn("watch", e);
         }
         Ok(outcome)
     }

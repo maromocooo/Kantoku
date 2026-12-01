@@ -95,9 +95,7 @@ fn daemon_hosts_periodic_watches_and_restores_them() {
         scenario: None,
         interval_secs: 3600,
         skip_unchanged: true,
-        daihon_bin: None,
         no_model: true,
-        runner: None,
         rehearse: false,
     };
     let added = client.watch_add(spec.clone()).unwrap();

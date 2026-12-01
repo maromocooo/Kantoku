@@ -1,7 +1,7 @@
 //! Live registry of agents and sub-processes currently running under Kantoku.
 //!
 //! Every real execution (overseer thinking, worker step, background
-//! investigation subagent, artifact verification, `daihon watch`) acquires an
+//! investigation subagent, artifact verification, the watch) acquires an
 //! [`ActiveAgentGuard`] for the exact duration of the operation. Dropping the
 //! guard automatically unregisters the entry (even on error or panic), so the
 //! UI and the overseer always see the ground truth of what is running right now.
@@ -42,7 +42,7 @@ pub fn note_current_agent_activity(message: &str) {
 fn is_generic_heartbeat(msg: &str) -> bool {
     msg.starts_with("プロセス稼働中")
         || msg.starts_with("作業プロセス稼働中")
-        || msg.starts_with("daihon watch 実行中")
+        || msg.starts_with("daihon watch 実行中") // logs of older versions
 }
 
 fn clip_activity(msg: &str) -> String {

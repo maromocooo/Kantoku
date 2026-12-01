@@ -453,8 +453,7 @@ pub struct DaemonOptions {
     pub db_path: PathBuf,
     pub state_dir: PathBuf,
     /// Builds the runner of each hosted periodic watch. Default: the
-    /// daihon-core runner ([`crate::watch::CoreWatchRunner`]; the v1 bridge
-    /// for specs registered with `--runner daihon-cli`).
+    /// daihon-core runner ([`crate::watch::CoreWatchRunner`]).
     pub watch_runner: Option<RunnerFactory>,
 }
 
@@ -479,26 +478,19 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
 }
 
 /// Default runner factory for hosted watches: the daihon-core runner with
-/// the workers configured in the app's settings as the strong model (or the
-/// v1 `daihon watch` bridge for `--runner daihon-cli`, with the
-/// `daihon_binary` setting).
+/// the workers configured in the app's settings as the strong model.
 fn default_watch_runner(state: Arc<AppState>) -> RunnerFactory {
     Arc::new(move |spec: &WatchSpec| {
-        let settings = state.settings().ok();
-        let mut spec = spec.clone();
-        if spec.daihon_bin.is_none() {
-            spec.daihon_bin = settings.as_ref().map(|s| s.daihon_binary.clone());
-        }
-        let workers = settings.map(|s| s.workers).unwrap_or_default();
-        crate::watch::host::default_runner(&spec, &workers)
+        let workers = state.settings().map(|s| s.workers).unwrap_or_default();
+        crate::watch::host::default_runner(spec, &workers)
     })
 }
 
 /// After a hosted watch ran: log it, and when it actually verified the
 /// repository, reconcile plan capabilities of projects rooted there and tell
-/// connected apps (same as the in-app `daihon watch`). The daihon-core runner
-/// has written its results into the script, so the snapshot is read from the
-/// files (through daihon-core); the v1 bridge keeps asking the `daihon` CLI.
+/// connected apps (same as the in-app watch). The runner has written its
+/// results into the script, so the snapshot is read from the files (through
+/// daihon-core).
 fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec, outcome: &TickOutcome) {
     let sink: Arc<dyn ProgressSink> = hub.clone();
     let logger = state.runtime_logger(sink.clone());
@@ -509,18 +501,7 @@ fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec,
     if !report.verdict.completed() {
         return;
     }
-    let client = crate::daihon::DaihonClient::new(&spec.root);
-    let client = if report.runner == crate::watch::runner::DAIHON_CLI_RUNNER {
-        let binary = spec
-            .daihon_bin
-            .clone()
-            .or_else(|| state.settings().ok().map(|s| s.daihon_binary))
-            .unwrap_or_else(|| "daihon".into());
-        client.with_binary(binary)
-    } else {
-        client.with_mode(crate::daihon::SnapshotMode::FilesOnly)
-    };
-    if let Ok(fresh) = client.snapshot() {
+    if let Ok(fresh) = crate::daihon::DaihonClient::new(&spec.root).snapshot() {
         let brief = crate::orchestrator::brief_from_snapshot(&fresh);
         sink.emit(&OrchestratorEvent::DaihonChecked {
             plan_id: String::new(),

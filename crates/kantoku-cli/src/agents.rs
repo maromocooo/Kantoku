@@ -18,7 +18,7 @@ use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
 use kantoku_core::agent_runs::spike::{self, SpikeRunOptions, SpikeRunResult};
 use kantoku_core::notice::stuck::RaiseOutcome;
 use kantoku_core::settings::WorkerSettings;
-use kantoku_core::watch::host::{agent_timeout, RunnerKind};
+use kantoku_core::watch::host::agent_timeout;
 use kantoku_core::workers::WorkerKind;
 
 use crate::extra::{check_root, print_json, CmdResult, Failure};
@@ -213,8 +213,6 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         Some(deps.agent(AgentRole::Developer(worker_kind(a)?)).map_err(Failure::Failed)?)
     };
     let watch = deps.runner(&RunnerConfig {
-        daihon_bin: "daihon".into(),
-        runner: RunnerKind::Core,
         no_model: a.no_model,
         rehearse: false,
     });

@@ -140,12 +140,12 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const project = projects.find((p) => p.id === projectId) ?? null;
   const active = NAV_ITEMS.find((i) => i.id === view) ?? NAV_ITEMS[0];
 
-  // Automatically trigger background `daihon watch` when the opened project has
-  // stale/unchecked scenarios, so the user never has to run watch manually.
+  // Automatically run Kantoku's own watch in the background when the opened
+  // project has stale/unchecked scenarios, so the user never has to run it manually.
   useEffect(() => {
     if (!project?.id || !project.root_path) return;
     api.ensureDaihonWatch(project.id).catch(() => {
-      /* ignore if daihon is unavailable */
+      /* ignore: the project has no readable script */
     });
   }, [api, project?.id, project?.root_path]);
 

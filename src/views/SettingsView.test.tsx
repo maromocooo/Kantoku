@@ -17,7 +17,7 @@ describe("settings view", () => {
     expect(await screen.findByRole("radio", { name: /ローカル CLI/ })).toBeChecked();
     expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model claude-opus-5-5 --effort high");
     expect(screen.getByLabelText("CLI モデル")).toHaveValue("claude-opus-5-5");
-    expect(screen.getByLabelText("daihon コマンドのパス")).toHaveValue("daihon");
+    expect(screen.queryByLabelText("daihon コマンドのパス")).toBeNull();
   });
 
   it("changes the CLI model / effort via select boxes and saves through update_settings", async () => {
@@ -27,14 +27,12 @@ describe("settings view", () => {
     await user.selectOptions(screen.getByLabelText("CLI モデル"), "claude-sonnet-5-5");
     await user.selectOptions(screen.getByLabelText("CLI effort"), "max");
     expect(screen.getByTestId("cli-preview")).toHaveTextContent("claude --model claude-sonnet-5-5 --effort max");
-    await user.clear(screen.getByLabelText("daihon コマンドのパス"));
-    await user.type(screen.getByLabelText("daihon コマンドのパス"), "/opt/bin/daihon");
     await user.click(screen.getByRole("button", { name: "設定を保存" }));
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("保存しました"));
     const patch = spy.mock.calls[0][0];
     expect(patch.brain).toMatchObject({ provider: "cli", cli_model: "claude-sonnet-5-5", cli_effort: "max" });
     expect(patch.brain).not.toHaveProperty("anthropic_api_key");
-    expect(patch.daihon_binary).toBe("/opt/bin/daihon");
+    expect(patch).not.toHaveProperty("daihon_binary");
     expect(api.data.settings.brain.cli_model).toBe("claude-sonnet-5-5");
     expect(onSaved).toHaveBeenCalled();
   });
