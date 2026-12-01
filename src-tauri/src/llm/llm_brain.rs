@@ -193,6 +193,8 @@ struct CapabilityWire {
     alt_id: String,
     title: String,
     mode: String,
+    manual_steps: Vec<String>,
+    manual_commands: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -307,6 +309,18 @@ struct ReportWire {
     usage_steps: Vec<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ManualGuideWire {
+    steps: Vec<String>,
+    commands: Vec<String>,
+}
+
+pub(crate) const MANUAL_GUIDE_SCHEMA: &str = r#"{"commands": ["人間がターミナルでそのままコピペ実行できるコマンド（不要なら空配列 []）"],
+ "steps": ["1. 準備・起動（例: ビルド・インストールや対象画面を開く手順）",
+           "2. 確認する操作（何を入力・クリック・選択するか）",
+           "3. OK と判断する基準（画面やログに何が出ていれば合格か・NG の見分け方）"]}"#;
+
 pub(crate) const CLARIFY_SCHEMA: &str = r#"{"needs_clarification": true,
  "intro": "プランを作る前に確認したい点があります（1文の短い導入）",
  "questions": [{"id": "q1", "question": "確認したい質問（日本語）",
@@ -327,7 +341,9 @@ pub(crate) const PARALLEL_PARTS_PLAN_SCHEMA: &str = r#"{"goal": "短い目標", 
  "approach": "実装方針（Markdown）。必ず Markdown の見出し（例: `### パーツ分割の方針` `### 構成` `### 統合とシナリオ検証`）・段落の間の空行・箇条書き（`- `）や番号リスト（`1. `）を使い、人間がパッと読める構造にすること。参照した記憶があれば出典付きで言及",
  "capabilities": [{"daihon_check_id": "s1-c1（既存の Daihon チェック項目がある場合はその ID をそのまま使う）",
                    "title": "ユーザーが実際に触って確かめられる『できること』（例: キーボード入力を受け付ける）",
-                   "mode": "auto|manual"}],
+                   "mode": "auto|manual",
+                   "manual_steps": ["mode が manual のとき必須: 人間が実機で確認する具体手順（1. 準備/起動 → 2. 操作 → 3. 何が見えれば OK か）。auto のときは空配列 []"],
+                   "manual_commands": ["mode が manual のときに人間がコピペ実行するコマンド（不要または auto のときは空配列 []）"]}],
  "steps": [{"part_key": "短い英小文字kebab-caseのパーツID（例: audio-capture）",
             "title": "何を作るパーツか一目でわかる具体的な日本語タイトル（『コア実装』のような抽象名ではなく具体的な機能・画面・モジュール名）",
             "kind": "design|implement|refactor|test|verify|fix|review|docs|research|boilerplate|other",
@@ -432,6 +448,7 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
                  パーツの数に上限は設けません（シナリオの規模に応じて必要なだけ細かく分割してよい）。\
                  独立して開発できるパーツ同士は depends_on を空（または共通基盤のみ）にして並列開発しやすくし、ファイル範囲（expected_paths）が他パーツと衝突しないよう配慮してください。\
                  各パーツは必ず1つ以上の「できること」項目（capability_ids = daihon_check_id）へ紐づけ、抜けがないようにしてください。\
+                 mode が manual の「できること」項目には、人間が迷わず実機で確認できるよう manual_steps（準備→操作→OK 判定基準の順）と manual_commands（必要なコピペ用コマンド）を必ず書いてください（既存の Daihon 正本に manual 項目がある場合も、同じ daihon_check_id に対して manual_steps / manual_commands を添えてください）。\
                  各パーツに part_key・depends_on・capability_ids・acceptance_criteria（意図どおりか判断する基準）・verification_commands（そのパーツ単体のテストコマンド）・推奨作業エージェント（設計→claude、実装既定→agy、テスト/検証/修正→codex、ドキュメント/調査→agy）を必ず付けてください。\
                  全パーツ統合後の検証コマンドはトップレベルの verification_commands に書き、Daihon に未達シナリオがあればその開通を本筋にしてください。",
                 PARALLEL_PARTS_PLAN_SCHEMA,
@@ -475,6 +492,18 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
                     daihon_check_id: raw_id,
                     title: c.title.trim().to_string(),
                     mode,
+                    manual_steps: c
+                        .manual_steps
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                    manual_commands: c
+                        .manual_commands
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
                 }
             })
             .collect();
@@ -716,6 +745,70 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             return Err(BrainError::BadResponse("empty chat reply".into()));
         }
         Ok(text.to_string())
+    }
+
+    fn generate_manual_guide(&self, req: &ManualGuideRequest) -> BrainResult<ManualGuideDraft> {
+        let parts_str = if req.linked_parts.is_empty() {
+            "（なし）".to_string()
+        } else {
+            req.linked_parts.join("\n")
+        };
+        let cmds_str = if req.usage_commands.is_empty() {
+            "（なし）".to_string()
+        } else {
+            req.usage_commands
+                .iter()
+                .map(|c| format!("- `{c}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let files_str = if req.changed_files.is_empty() {
+            "（なし）".to_string()
+        } else {
+            req.changed_files
+                .iter()
+                .take(20)
+                .map(|f| format!("- `{f}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let user = format!(
+            "## プロジェクト\n{} (root: {})\n\n## プランの目標\n{}\n\n## 確認したい手動チェック項目\n- ID: `{}`\n- 内容: {}\n\n## 関連パーツの完了報告・受け入れ基準\n{}\n\n## 変更・作成されたファイル\n{}\n\n## 既知の利用コマンド\n{}\n\n## 実装方針（抜粋）\n{}",
+            req.project_name,
+            req.project_root.as_deref().unwrap_or("未設定"),
+            req.plan_goal,
+            req.check_id,
+            req.check_title,
+            parts_str,
+            files_str,
+            cmds_str,
+            preview(&req.plan_approach),
+        );
+        let repo_root = req.project_root.as_deref().map(Path::new);
+        let w: ManualGuideWire = self.structured_with_repo(
+            "ユーザーが迷わずにこの `[manual]` チェック項目を自分の手元（実機）で検証し、OK / NG を判断できる具体的な手順書を作ってください。\
+             必要なら対象リポジトリの関連ドキュメント（docs/ や README、CLI 引数定義など最大 3 ファイル程度）を読み取り専用で確認し、推測ではなく実際に動くコマンド・パス・操作手順だけを書いてください。\
+             steps は 3〜6 ステップの簡潔な日本語（準備・起動 → 操作 → 画面/ログ/ファイルで何を確認すれば OK か）にし、commands にはそのままコピペ実行できるコマンドだけを入れてください。",
+            MANUAL_GUIDE_SCHEMA,
+            &user,
+            repo_root,
+        )?;
+        let steps: Vec<String> = w
+            .steps
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let commands: Vec<String> = w
+            .commands
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if steps.is_empty() {
+            return Err(BrainError::BadResponse("empty manual verification steps".into()));
+        }
+        Ok(ManualGuideDraft { steps, commands })
     }
 }
 

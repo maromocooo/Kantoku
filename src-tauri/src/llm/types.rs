@@ -209,6 +209,12 @@ pub struct CapabilityDraft {
     /// `"auto"` or `"manual"`.
     #[serde(default = "default_cap_mode")]
     pub mode: String,
+    /// Concrete step-by-step human verification instructions for `"manual"` items.
+    #[serde(default)]
+    pub manual_steps: Vec<String>,
+    /// Copy-pasteable commands for `"manual"` verification.
+    #[serde(default)]
+    pub manual_commands: Vec<String>,
 }
 
 fn default_cap_mode() -> String {
@@ -413,4 +419,28 @@ pub struct ChatRequest {
     /// Ground-truth snapshot of currently running agents/sub-processes under Kantoku.
     #[serde(default)]
     pub active_agents: Vec<String>,
+}
+
+/// Request asking the overseer to write concrete human verification steps for a
+/// `[manual]` capability item (used on demand for existing plans or when a
+/// manual item lacks explicit steps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualGuideRequest {
+    pub project_name: String,
+    pub project_root: Option<String>,
+    pub plan_goal: String,
+    pub plan_approach: String,
+    pub check_id: String,
+    pub check_title: String,
+    pub linked_parts: Vec<String>,
+    pub usage_commands: Vec<String>,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualGuideDraft {
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<String>,
 }

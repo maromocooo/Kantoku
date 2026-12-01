@@ -92,6 +92,36 @@ pub trait OverseerBrain: Send + Sync {
     fn take_notices(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Generate concrete, copy-pasteable human verification steps and commands
+    /// for a `[manual]` capability check.
+    fn generate_manual_guide(&self, req: &ManualGuideRequest) -> BrainResult<ManualGuideDraft> {
+        let mut steps = Vec::new();
+        if !req.usage_commands.is_empty() {
+            steps.push("下のコマンドを実行して最新の成果物を起動またはインストールしてください。".into());
+        }
+        let docs: Vec<&String> = req
+            .changed_files
+            .iter()
+            .filter(|f| f.starts_with("docs/") || f.ends_with(".md"))
+            .take(3)
+            .collect();
+        if !docs.is_empty() {
+            steps.push(format!(
+                "記録・手順ドキュメント（{}）を開いて内容を確認してください。",
+                docs.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join("、")
+            ));
+        }
+        steps.push(format!(
+            "実機で操作し、「{}」が意図どおりに動くことを目視で確認してください。",
+            req.check_title
+        ));
+        steps.push("問題なければ「確認OK（通ったにする）」、不具合があれば「ダメだった」に状況を記入してください。".into());
+        Ok(ManualGuideDraft {
+            steps,
+            commands: req.usage_commands.clone(),
+        })
+    }
 }
 
 /// Uses `primary`, and the deterministic brain whenever `primary` fails, so
@@ -177,6 +207,13 @@ impl OverseerBrain for FallbackBrain {
     }
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         self.attempt("応答", |b| b.chat(req), |b| b.chat(req))
+    }
+    fn generate_manual_guide(&self, req: &ManualGuideRequest) -> BrainResult<ManualGuideDraft> {
+        self.attempt(
+            "手動確認手順の生成",
+            |b| b.generate_manual_guide(req),
+            |b| b.generate_manual_guide(req),
+        )
     }
     fn chat_streaming(
         &self,

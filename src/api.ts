@@ -150,6 +150,10 @@ export interface CapabilityItem {
   last_linked_merge_at?: string | null;
   last_verified_at?: string | null;
   needs_reverify?: boolean;
+  /** Step-by-step human verification instructions for `mode === "manual"` checks. */
+  manual_steps?: string[];
+  /** Copy-pasteable commands to run when verifying a `mode === "manual"` check. */
+  manual_commands?: string[];
 }
 
 export interface TaskProgressReport {
@@ -833,6 +837,13 @@ export interface KantokuApi {
     requirePartApproval?: boolean | null,
   ): Promise<Plan>;
   updatePlanCapabilities(planId: string, capabilities: CapabilityItem[]): Promise<Plan>;
+  markManualCapability(
+    planId: string,
+    daihonCheckId: string,
+    passed: boolean,
+    reason?: string | null,
+  ): Promise<Plan>;
+  generateManualGuide(planId: string, daihonCheckId: string): Promise<Plan>;
   approvePart(planId: string, partKey: string): Promise<Plan>;
   requestPartRevision(planId: string, partKey: string, feedback: string): Promise<Plan>;
   getPartDiff(planId: string, partKey: string): Promise<string>;
@@ -854,6 +865,13 @@ export interface KantokuApi {
   getDaihonSnapshot(projectRoot: string): Promise<DaihonSnapshot>;
   runDaihonWatch(projectRoot: string, scenario?: string | null): Promise<WatchOutcome>;
   ensureDaihonWatch(projectId: string): Promise<boolean>;
+  markDaihonCheck(
+    projectId: string,
+    scenarioId: string,
+    checkId: string,
+    passed: boolean,
+    reason?: string | null,
+  ): Promise<DaihonSnapshot>;
   getContextGraph(filter?: GraphFilter | null): Promise<ContextGraph>;
   // behind-the-scenes runtime log & active agents
   getRuntimeLogs(): Promise<RuntimeLogEntry[]>;
@@ -908,6 +926,9 @@ export const tauriApi: KantokuApi = {
   updatePlanOptions: (planId, executionStrategy = null, maxParallelWorkers = null, requirePartApproval = null) =>
     invoke("update_plan_options", { planId, executionStrategy, maxParallelWorkers, requirePartApproval }),
   updatePlanCapabilities: (planId, capabilities) => invoke("update_plan_capabilities", { planId, capabilities }),
+  markManualCapability: (planId, daihonCheckId, passed, reason = null) =>
+    invoke("mark_manual_capability", { planId, daihonCheckId, passed, reason }),
+  generateManualGuide: (planId, daihonCheckId) => invoke("generate_manual_guide", { planId, daihonCheckId }),
   approvePart: (planId, partKey) => invoke("approve_part", { planId, partKey }),
   requestPartRevision: (planId, partKey, feedback) => invoke("request_part_revision", { planId, partKey, feedback }),
   getPartDiff: (planId, partKey) => invoke("get_part_diff", { planId, partKey }),
@@ -924,6 +945,8 @@ export const tauriApi: KantokuApi = {
   getDaihonSnapshot: (projectRoot) => invoke("get_daihon_snapshot", { projectRoot }),
   runDaihonWatch: (projectRoot, scenario = null) => invoke("run_daihon_watch", { projectRoot, scenario }),
   ensureDaihonWatch: (projectId) => invoke("ensure_daihon_watch", { projectId }),
+  markDaihonCheck: (projectId, scenarioId, checkId, passed, reason = null) =>
+    invoke("mark_daihon_check", { projectId, scenarioId, checkId, passed, reason }),
   getContextGraph: (filter = null) => invoke("get_context_graph", { filter }),
   getRuntimeLogs: () => invoke("get_runtime_logs"),
   clearRuntimeLogs: () => invoke("clear_runtime_logs"),

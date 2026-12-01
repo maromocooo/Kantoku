@@ -109,6 +109,13 @@ pub struct CapabilityItem {
     /// Blocks stale cached `Passed` states until Daihon checks after `last_linked_merge_at`.
     #[serde(default)]
     pub needs_reverify: bool,
+    /// Step-by-step human verification instructions for `mode == "manual"` checks
+    /// (what to prepare, what action to take, what to observe to judge OK/NG).
+    #[serde(default)]
+    pub manual_steps: Vec<String>,
+    /// Copy-pasteable commands the human should run when manually verifying this item.
+    #[serde(default)]
+    pub manual_commands: Vec<String>,
 }
 
 impl CapabilityItem {
@@ -138,7 +145,13 @@ impl CapabilityItem {
             last_linked_merge_at: None,
             last_verified_at: None,
             needs_reverify: false,
+            manual_steps: Vec::new(),
+            manual_commands: Vec::new(),
         }
+    }
+
+    pub fn is_manual(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("manual")
     }
 }
 
@@ -426,7 +439,8 @@ pub fn recompute_capability_statuses(
             cap.status = CapabilityStatus::InProgress;
             cap.verify_pending_since = None;
         } else if !linked.is_empty() && merged_count == linked.len() {
-            // Check if Daihon actively failed this check AFTER the latest merge.
+            // Check if Daihon (or the user for a manual check) actively failed
+            // this check AFTER the latest merge.
             let post_merge_daihon_fail = daihon_match.and_then(|(sc, ch)| {
                 if ch.state == CheckState::Failed
                     && is_daihon_fresh_after_merge(
@@ -435,7 +449,13 @@ pub fn recompute_capability_statuses(
                         fresh_watch_started_at,
                     )
                 {
-                    Some(ch.reason.clone().unwrap_or_else(|| "Daihon の見張りチェックが失敗しました".into()))
+                    Some(ch.reason.clone().unwrap_or_else(|| {
+                        if cap.is_manual() {
+                            "手動確認で NG が記録されました".into()
+                        } else {
+                            "Daihon の見張りチェックが失敗しました".into()
+                        }
+                    }))
                 } else {
                     None
                 }
@@ -449,7 +469,10 @@ pub fn recompute_capability_statuses(
                 if cap.verify_pending_since.is_none() {
                     cap.verify_pending_since = Some(now_rfc3339.to_string());
                 }
-                if cap.verify_requested_at.is_none() {
+                // Manual checks are verified by the human, NOT by `daihon watch`
+                // (which skips `[manual]` checks). Never trigger a redundant auto-watch
+                // solely for a manual item.
+                if !cap.is_manual() && cap.verify_requested_at.is_none() {
                     needs_verify_request.push(cap.daihon_check_id.clone());
                 }
             }
@@ -458,6 +481,15 @@ pub fn recompute_capability_statuses(
             // had already passed it and nothing invalidated it.
             if cap.status == CapabilityStatus::Passed && !cap.needs_reverify {
                 // Retain existing Daihon pass when no new merge happened.
+            } else if cap.is_manual()
+                && daihon_match.is_some_and(|(_, ch)| ch.state == CheckState::Failed)
+                && fresh_watch_started_at.is_some()
+            {
+                cap.status = CapabilityStatus::Stuck;
+                cap.verify_pending_since = None;
+                cap.latest_note = daihon_match
+                    .and_then(|(_, ch)| ch.reason.clone())
+                    .or_else(|| Some("手動確認で NG が記録されました".into()));
             } else {
                 cap.status = CapabilityStatus::Unstarted;
                 cap.verify_pending_since = None;
@@ -494,7 +526,14 @@ pub fn render_progress_report_chat(
                 capabilities
                     .iter()
                     .find(|c| c.daihon_check_id == *id)
-                    .map(|c| format!("`{}` {}〔{}〕", c.daihon_check_id, c.title, c.status.label_ja()))
+                    .map(|c| {
+                        let status_label = if c.is_manual() && c.status == CapabilityStatus::VerifyPending {
+                            "手動確認待ち（あなた）"
+                        } else {
+                            c.status.label_ja()
+                        };
+                        format!("`{}` {}〔{}〕", c.daihon_check_id, c.title, status_label)
+                    })
                     .unwrap_or_else(|| format!("`{id}`"))
             })
             .collect();
@@ -790,5 +829,32 @@ mod tests {
         let parts = vec![make_part("app-list", &["s1-c1"], PartStatus::Pending)];
         let gaps = unassigned_capability_ids(&caps, &parts);
         assert_eq!(gaps, vec!["s1-c2".to_string(), "s1-c3".to_string()]);
+    }
+
+    #[test]
+    fn manual_verify_pending_skips_auto_daihon_watch_request() {
+        let mut caps = vec![
+            CapabilityItem::new("s1-c1", Some("demo".into()), "自動テスト項目", "auto", CapabilityOrigin::Daihon),
+            CapabilityItem::new("s1-c2", Some("demo".into()), "実機手動確認項目", "manual", CapabilityOrigin::Daihon),
+        ];
+        let parts = vec![
+            make_part("p-auto", &["s1-c1"], PartStatus::Merged),
+            make_part("p-manual", &["s1-c2"], PartStatus::Merged),
+        ];
+        let to_verify = recompute_capability_statuses(
+            &mut caps,
+            &parts,
+            None,
+            Some("demo"),
+            "2026-12-01T12:00:00Z",
+            None,
+        );
+        assert_eq!(caps[0].status, CapabilityStatus::VerifyPending);
+        assert_eq!(caps[1].status, CapabilityStatus::VerifyPending);
+        assert_eq!(
+            to_verify,
+            vec!["s1-c1".to_string()],
+            "only auto checks should request automatic daihon watch; manual checks wait for the user"
+        );
     }
 }

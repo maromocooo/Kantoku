@@ -160,4 +160,24 @@ describe("Daihon & workers view", () => {
     const staleBanner = await screen.findByTestId("daihon-stale-banner");
     expect(staleBanner).toHaveTextContent("裏で最新の見張り（daihon watch）を自動実行しています");
   });
+
+  it("lets the user mark a manual check as OK inline from the scenario tree", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    api.data.scenarios[project.id][0].steps[1].checks.push({
+      id: "s2-c3",
+      mode: "manual",
+      state: "pending",
+      description: "実機でキーボード入力が正しく反映される",
+      reason: null,
+    });
+    const spy = vi.spyOn(api, "markDaihonCheck");
+    const user = userEvent.setup();
+
+    render(<DaihonView api={api} project={project} />);
+    const okBtn = await screen.findByTestId("daihon-manual-pass-s2-c3");
+    await user.click(okBtn);
+    expect(spy).toHaveBeenCalledWith(project.id, "kantoku-overseer-e2e-dev", "s2-c3", true, null);
+    await waitFor(() => expect(screen.queryByTestId("daihon-manual-pass-s2-c3")).not.toBeInTheDocument());
+  });
 });

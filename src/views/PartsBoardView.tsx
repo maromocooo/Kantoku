@@ -10,6 +10,7 @@ import {
   Clock,
   Eye,
   FileDiff,
+  FileText,
   GitBranch,
   GitMerge,
   Layers,
@@ -22,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  UserCheck,
   X,
   XCircle,
 } from "lucide-react";
@@ -36,11 +38,13 @@ import {
   type PartState,
   type PartStatus,
   type Plan,
+  type PlanDetails,
   type PlanStep,
   type Project,
   type TaskProgressReport,
 } from "../api";
 import AgentBadge from "../components/AgentBadge";
+import CopyButton from "../components/CopyButton";
 import Markdown from "../components/Markdown";
 import { formatPartSummary, humanPartScope, splitPartInstructions } from "../components/partFormat";
 import { PLAN_STATUS_LABEL } from "../components/PlanCard";
@@ -51,6 +55,7 @@ interface Props {
   project: Project;
   activeAgents?: ActiveAgent[];
   onOpenChat?: () => void;
+  onAskInChat?: (prefill: string) => void;
 }
 
 type ViewLayout = "capabilities" | "waves" | "status";
@@ -161,7 +166,95 @@ function partElapsedLabel(part: PartState): string | null {
  * (unbounded part count), per-part unit test results, inline human-checkpoint
  * approval / revision feedback, and a diff inspector modal.
  */
-export default function PartsBoardView({ api, project, activeAgents = [], onOpenChat }: Props) {
+function isManualCap(cap: CapabilityItem): boolean {
+  return cap.mode.toLowerCase() === "manual";
+}
+
+interface DerivedManualGuide {
+  commands: string[];
+  steps: string[];
+  docs: string[];
+  isFallback: boolean;
+}
+
+/**
+ * Resolve concrete human verification instructions for a `[manual]` capability.
+ * Uses explicit `cap.manual_steps` / `cap.manual_commands` when available, and
+ * falls back to deriving actionable hints from plan usage commands, approach
+ * notes, and linked parts' acceptance criteria & generated docs.
+ */
+function deriveManualGuide(
+  cap: CapabilityItem,
+  linkedParts: PartState[],
+  plan: Plan,
+  details: PlanDetails,
+): DerivedManualGuide {
+  const docs = Array.from(
+    new Set(
+      linkedParts
+        .flatMap((p) => p.changed_files ?? [])
+        .map((f) => f.path)
+        .filter((path) => path.startsWith("docs/") || path.endsWith(".md")),
+    ),
+  );
+  const explicitSteps = (cap.manual_steps ?? []).map((s) => s.trim()).filter(Boolean);
+  const explicitCommands = (cap.manual_commands ?? []).map((s) => s.trim()).filter(Boolean);
+  if (explicitSteps.length > 0 || explicitCommands.length > 0) {
+    return {
+      commands: explicitCommands,
+      steps:
+        explicitSteps.length > 0
+          ? explicitSteps
+          : [`実機で「${cap.title}」を確認し、問題なければ「確認OK（通ったにする）」を押してください。`],
+      docs,
+      isFallback: false,
+    };
+  }
+
+  const commands = Array.from(
+    new Set(
+      [...(details.usage_commands ?? []), ...(details.final_report?.usage_commands ?? [])]
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+
+  const steps: string[] = [];
+  if (commands.length > 0) {
+    steps.push("下のコマンドを実行して、最新のビルド反映・起動を行います。");
+  }
+  if (docs.length > 0) {
+    steps.push(`関連ドキュメント（${docs.slice(0, 3).join(" / ")}）を開き、記録された内容を確認します。`);
+  }
+  const approachLines = (plan.approach ?? "")
+    .split("\n")
+    .map((l) => l.replace(/^[\s\-*•>]+/, "").trim())
+    .filter((l) => l.length > 8 && !l.startsWith("#"))
+    .filter((l) => /手動|実機|お手元|入れ直|コピーして|開いて/.test(l))
+    .slice(0, 2);
+  for (const line of approachLines) {
+    if (!steps.includes(line)) steps.push(line);
+  }
+  const criteria = Array.from(
+    new Set(
+      linkedParts
+        .flatMap((p) => p.acceptance_criteria ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ).slice(0, 3);
+  for (const c of criteria) {
+    if (!steps.includes(c)) steps.push(`確認観点: ${c}`);
+  }
+  if (steps.length === 0) {
+    steps.push(`実機で操作し、「${cap.title}」が意図どおりに動くか確認します。`);
+  }
+  steps.push("期待どおりなら「✓ 確認OK（通ったにする）」、不具合があれば「✕ ダメだった」で状況を記録してください。");
+
+  return { commands, steps, docs, isFallback: true };
+}
+
+export default function PartsBoardView({ api, project, activeAgents = [], onOpenChat, onAskInChat }: Props) {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [layout, setLayout] = useState<ViewLayout | null>(null);
@@ -170,6 +263,8 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyCapId, setBusyCapId] = useState<string | null>(null);
+  const [generatingGuideId, setGeneratingGuideId] = useState<string | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
   const [inspectedKey, setInspectedKey] = useState<string | null>(null);
 
@@ -297,16 +392,33 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
   }, [capabilities, parts]);
 
   const capabilityCounts = useMemo(() => {
-    const c = { total: capabilities.length, passed: 0, verifyPending: 0, inProgress: 0, unstarted: 0, stuck: 0 };
+    const c = {
+      total: capabilities.length,
+      passed: 0,
+      verifyPending: 0,
+      autoVerifyPending: 0,
+      manualVerifyPending: 0,
+      inProgress: 0,
+      unstarted: 0,
+      stuck: 0,
+    };
     for (const cap of capabilities) {
       if (cap.status === "passed") c.passed += 1;
-      else if (cap.status === "verify_pending") c.verifyPending += 1;
-      else if (cap.status === "in_progress") c.inProgress += 1;
+      else if (cap.status === "verify_pending") {
+        c.verifyPending += 1;
+        if (isManualCap(cap)) c.manualVerifyPending += 1;
+        else c.autoVerifyPending += 1;
+      } else if (cap.status === "in_progress") c.inProgress += 1;
       else if (cap.status === "stuck") c.stuck += 1;
       else c.unstarted += 1;
     }
     return c;
   }, [capabilities]);
+
+  const manualReadyCaps = useMemo(
+    () => capabilities.filter((c) => isManualCap(c) && c.status === "verify_pending"),
+    [capabilities],
+  );
 
   const counts = useMemo(() => {
     const c = { total: parts.length, active: 0, review: 0, merged: 0, pending: 0, failed: 0 };
@@ -437,6 +549,34 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
       setError(errorText(e));
     } finally {
       setBusyKey(null);
+    }
+  }
+
+  async function handleMarkManualCapability(checkId: string, passed: boolean, reason?: string) {
+    if (!plan) return;
+    setBusyCapId(checkId);
+    setError(null);
+    try {
+      const updated = await api.markManualCapability(plan.id, checkId, passed, reason?.trim() || null);
+      setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusyCapId(null);
+    }
+  }
+
+  async function handleGenerateManualGuide(checkId: string) {
+    if (!plan) return;
+    setGeneratingGuideId(checkId);
+    setError(null);
+    try {
+      const updated = await api.generateManualGuide(plan.id, checkId);
+      setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setGeneratingGuideId(null);
     }
   }
 
@@ -679,9 +819,15 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                   <CheckCircle2 size={12} aria-hidden="true" />
                   通った（Daihon 検証済み） {capabilityCounts.passed}/{capabilityCounts.total}
                 </span>
+                {capabilityCounts.manualVerifyPending > 0 && (
+                  <span className="cap-sum-pill st-manual-pending" data-testid="cap-sum-manual-pending">
+                    <UserCheck size={12} aria-hidden="true" />
+                    手動確認待ち（あなた） {capabilityCounts.manualVerifyPending}
+                  </span>
+                )}
                 <span className="cap-sum-pill st-verify-pending">
                   <Clock size={12} aria-hidden="true" />
-                  検証待ち {capabilityCounts.verifyPending}
+                  検証待ち {capabilityCounts.autoVerifyPending}
                 </span>
                 <span className="cap-sum-pill st-in-progress">作業中 {capabilityCounts.inProgress}</span>
                 <span className="cap-sum-pill st-unstarted">未着手 {capabilityCounts.unstarted}</span>
@@ -689,6 +835,18 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                   <span className="cap-sum-pill st-stuck">詰まり中 {capabilityCounts.stuck}</span>
                 )}
               </div>
+
+              {manualReadyCaps.length > 0 && (
+                <div className="cap-manual-banner" role="status" data-testid="manual-verify-banner">
+                  <UserCheck size={16} aria-hidden="true" />
+                  <div>
+                    <strong>あなたが実機で確認できる手動項目が {manualReadyCaps.length} 件あります</strong>
+                    <p>
+                      実装パーツの統合が完了しています（Daihon の自動見張りは手動項目をスキップします）。各カードの「あなたが確認する手順」に沿って確認し、「確認OK」または「ダメだった」を記録してください。
+                    </p>
+                  </div>
+                </div>
+              )}
 
               {unassignedCapabilities.length > 0 && (
                 <div className="cap-gap-banner prominent" role="status" data-testid="capability-gap-banner">
@@ -709,13 +867,18 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                   const linked = filteredParts.filter((p) => (p.capability_ids ?? []).includes(cap.daihon_check_id));
                   const allLinked = parts.filter((p) => (p.capability_ids ?? []).includes(cap.daihon_check_id));
                   const isGap = allLinked.length === 0;
+                  const manual = isManualCap(cap);
+                  const isManualVerifyPending = manual && cap.status === "verify_pending";
                   const cmeta = CAPABILITY_STATUS_META[cap.status] ?? CAPABILITY_STATUS_META.unstarted;
+                  const statusCls = isManualVerifyPending ? "manual-pending" : cmeta.cls;
+                  const statusLabel = isManualVerifyPending ? "手動確認待ち（あなた）" : cmeta.label;
                   const waitElapsed =
                     cap.status === "verify_pending" ? formatWaitElapsed(cap.verify_pending_since, nowMs) : null;
+                  const manualGuide = manual ? deriveManualGuide(cap, allLinked, plan, details) : null;
                   return (
                     <section
                       key={cap.daihon_check_id}
-                      className={`capability-card status-${cmeta.cls}${isGap ? " is-gap" : ""}`}
+                      className={`capability-card status-${statusCls}${isGap ? " is-gap" : ""}`}
                       data-testid="capability-card"
                       data-check-id={cap.daihon_check_id}
                       data-cap-status={cap.status}
@@ -724,7 +887,7 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                         <div className="capability-head-main">
                           <code className="cap-id-chip">{cap.daihon_check_id}</code>
                           <span className={`cap-mode-chip mode-${cap.mode}`}>
-                            {cap.mode === "manual" ? "手動確認" : "自動検証"}
+                            {manual ? "手動確認" : "自動検証"}
                           </span>
                           {cap.origin === "daihon" && (
                             <span className="cap-origin-pill sm origin-daihon">
@@ -735,17 +898,20 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                         </div>
                         <div className="capability-head-status">
                           {isGap && <span className="cap-gap-pill">抜け（未割当）</span>}
-                          <span className={`cap-status-pill st-${cmeta.cls}`} data-testid="capability-status-pill">
+                          <span className={`cap-status-pill st-${statusCls}`} data-testid="capability-status-pill">
                             {cap.status === "passed" && <CheckCircle2 size={12} aria-hidden="true" />}
-                            {cap.status === "verify_pending" && <Clock size={12} aria-hidden="true" />}
+                            {isManualVerifyPending && <UserCheck size={12} aria-hidden="true" />}
+                            {!isManualVerifyPending && cap.status === "verify_pending" && (
+                              <Clock size={12} aria-hidden="true" />
+                            )}
                             {cap.status === "in_progress" && <Loader2 size={12} className="spin" aria-hidden="true" />}
                             {cap.status === "stuck" && <AlertCircle size={12} aria-hidden="true" />}
-                            {cmeta.label}
+                            {statusLabel}
                           </span>
                         </div>
                       </header>
 
-                      {cap.status === "verify_pending" && (
+                      {cap.status === "verify_pending" && !manual && (
                         <div className="cap-verify-pending-bar" data-testid="cap-verify-timer">
                           <Loader2 size={12} className="spin" aria-hidden="true" />
                           <span>
@@ -761,9 +927,52 @@ export default function PartsBoardView({ api, project, activeAgents = [], onOpen
                         </div>
                       )}
 
+                      {manual && manualGuide && (isManualVerifyPending || cap.status === "stuck") && (
+                        <ManualVerificationGuide
+                          cap={cap}
+                          guide={manualGuide}
+                          commandPurposes={details.command_purposes}
+                          waitElapsed={waitElapsed}
+                          busy={busyCapId === cap.daihon_check_id}
+                          generating={generatingGuideId === cap.daihon_check_id}
+                          onMark={(passed, reason) => void handleMarkManualCapability(cap.daihon_check_id, passed, reason)}
+                          onGenerate={() => void handleGenerateManualGuide(cap.daihon_check_id)}
+                          onAskInChat={onAskInChat}
+                        />
+                      )}
+
+                      {manual &&
+                        manualGuide &&
+                        !isManualVerifyPending &&
+                        cap.status !== "stuck" &&
+                        cap.status !== "passed" && (
+                          <details className="cap-manual-preview">
+                            <summary>
+                              <UserCheck size={12} aria-hidden="true" />
+                              全パーツ統合後にあなたが確認する手順を見る
+                            </summary>
+                            <ManualVerificationGuide
+                              cap={cap}
+                              guide={manualGuide}
+                              commandPurposes={details.command_purposes}
+                              waitElapsed={null}
+                              busy={busyCapId === cap.daihon_check_id}
+                              generating={generatingGuideId === cap.daihon_check_id}
+                              onMark={(passed, reason) =>
+                                void handleMarkManualCapability(cap.daihon_check_id, passed, reason)
+                              }
+                              onGenerate={() => void handleGenerateManualGuide(cap.daihon_check_id)}
+                              onAskInChat={onAskInChat}
+                              previewOnly
+                            />
+                          </details>
+                        )}
+
                       {cap.status === "verify_pending" && cap.needs_reverify && cap.last_verified_at && (
                         <p className="cap-reverify-note">
-                          前回通過後に新しい変更が統合されたため、Daihon の再検証が完了するまで「検証待ち」に戻しています。
+                          {manual
+                            ? "前回確認後に新しい変更が統合されたため、もう一度実機で確認してください。"
+                            : "前回通過後に新しい変更が統合されたため、Daihon の再検証が完了するまで「検証待ち」に戻しています。"}
                         </p>
                       )}
 
@@ -1653,11 +1862,16 @@ function ProgressReportFeed({
                 {r.capability_ids.map((cid) => {
                   const cap = capabilityById.get(cid);
                   const st = cap ? CAPABILITY_STATUS_META[cap.status] : null;
+                  const isManualWait = cap ? isManualCap(cap) && cap.status === "verify_pending" : false;
                   return (
                     <span key={cid} className="progress-cap-chip">
                       <code>{cid}</code>
                       {cap && <span className="truncate">{cap.title}</span>}
-                      {st && <em className={`cap-mini-st st-${st.cls}`}>{st.shortLabel}</em>}
+                      {st && (
+                        <em className={`cap-mini-st st-${isManualWait ? "manual-pending" : st.cls}`}>
+                          {isManualWait ? "手動確認待ち" : st.shortLabel}
+                        </em>
+                      )}
                     </span>
                   );
                 })}
@@ -1696,5 +1910,191 @@ function ProgressReportFeed({
         ))}
       </ol>
     </section>
+  );
+}
+
+interface ManualGuideProps {
+  cap: CapabilityItem;
+  guide: DerivedManualGuide;
+  commandPurposes?: Record<string, string>;
+  waitElapsed: string | null;
+  busy: boolean;
+  generating: boolean;
+  onMark: (passed: boolean, reason?: string) => void;
+  onGenerate: () => void;
+  onAskInChat?: (prefill: string) => void;
+  previewOnly?: boolean;
+}
+
+function ManualVerificationGuide({
+  cap,
+  guide,
+  commandPurposes,
+  waitElapsed,
+  busy,
+  generating,
+  onMark,
+  onGenerate,
+  onAskInChat,
+  previewOnly = false,
+}: ManualGuideProps) {
+  const [ngOpen, setNgOpen] = useState(false);
+  const [ngReason, setNgReason] = useState("");
+
+  function submitNg(openChatAfter: boolean) {
+    const trimmed = ngReason.trim();
+    onMark(false, trimmed || undefined);
+    setNgOpen(false);
+    setNgReason("");
+    if (openChatAfter && onAskInChat) {
+      const detail = trimmed ? `\n確認結果・起きたこと:\n${trimmed}` : "";
+      onAskInChat(
+        `手動確認 ${cap.daihon_check_id}「${cap.title}」を実機で確認したところ NG でした。${detail}\n\n原因を調べて修正してもらえますか？`,
+      );
+    }
+  }
+
+  return (
+    <div className="cap-manual-guide" data-testid="cap-manual-guide">
+      <div className="cap-manual-guide-head">
+        <div className="cap-manual-guide-title">
+          <UserCheck size={14} aria-hidden="true" />
+          <strong>あなたが確認する手順</strong>
+          {waitElapsed && (
+            <span className="cap-manual-elapsed">
+              <Clock size={11} aria-hidden="true" /> 確認待ち {waitElapsed}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="btn ghost xs"
+          onClick={onGenerate}
+          disabled={generating || busy}
+          data-testid="generate-manual-guide-btn"
+          title="俯瞰エージェントがリポジトリの docs / README を参照して具体的な確認手順・コマンドを生成します"
+        >
+          {generating ? (
+            <Loader2 size={12} className="spin" aria-hidden="true" />
+          ) : (
+            <Sparkles size={12} aria-hidden="true" />
+          )}
+          {generating ? "手順を作成中…" : guide.isFallback ? "詳しい確認手順を生成" : "手順を再生成"}
+        </button>
+      </div>
+
+      {guide.commands.length > 0 && (
+        <div className="cap-manual-cmds" aria-label="手動確認用コマンド">
+          <span className="cap-manual-sublabel">
+            <Terminal size={11} aria-hidden="true" /> 実行するコマンド
+          </span>
+          <ul className="cap-manual-cmd-list">
+            {guide.commands.map((cmd, idx) => (
+              <li key={`${idx}-${cmd}`} className="cap-manual-cmd-row">
+                <div className="cap-manual-cmd-main">
+                  <code>{cmd}</code>
+                  <CopyButton text={cmd} label={`確認コマンド ${idx + 1} をコピー`} />
+                </div>
+                {commandPurposes?.[cmd] && <span className="cap-manual-cmd-purpose">{commandPurposes[cmd]}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <ol className="cap-manual-steps">
+        {guide.steps.map((step, idx) => (
+          <li key={idx}>{step}</li>
+        ))}
+      </ol>
+
+      {guide.docs.length > 0 && (
+        <div className="cap-manual-docs">
+          <FileText size={11} aria-hidden="true" />
+          <span>参照ドキュメント:</span>
+          {guide.docs.slice(0, 4).map((doc) => (
+            <code key={doc}>{doc}</code>
+          ))}
+        </div>
+      )}
+
+      {!previewOnly && (
+        <>
+          <div className="cap-manual-actions">
+            <button
+              type="button"
+              className="btn primary sm"
+              disabled={busy}
+              onClick={() => onMark(true)}
+              data-testid="manual-pass-btn"
+            >
+              {busy ? <Loader2 size={12} className="spin" aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
+              確認OK（通ったにする）
+            </button>
+            <button
+              type="button"
+              className="btn ghost sm danger"
+              disabled={busy}
+              onClick={() => setNgOpen((v) => !v)}
+              data-testid="manual-fail-toggle-btn"
+            >
+              <XCircle size={13} aria-hidden="true" />
+              ダメだった（NG を記録）
+            </button>
+            {onAskInChat && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={busy}
+                onClick={() =>
+                  onAskInChat(
+                    `手動確認 ${cap.daihon_check_id}「${cap.title}」の確認手順や結果について相談したいです。`,
+                  )
+                }
+              >
+                <MessageSquare size={12} aria-hidden="true" />
+                チャットで相談
+              </button>
+            )}
+          </div>
+
+          {ngOpen && (
+            <div className="cap-manual-ng-box" data-testid="manual-ng-form">
+              <textarea
+                rows={2}
+                value={ngReason}
+                onChange={(e) => setNgReason(e.target.value)}
+                placeholder="何がどう違ったか・出たエラーなどを記入してください（空でも記録できます）"
+                aria-label="NG の理由"
+              />
+              <div className="cap-manual-ng-btns">
+                <button
+                  type="button"
+                  className="btn ghost sm danger"
+                  disabled={busy}
+                  onClick={() => submitNg(false)}
+                  data-testid="manual-fail-submit-btn"
+                >
+                  NG として Daihon に記録
+                </button>
+                {onAskInChat && (
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={busy}
+                    onClick={() => submitNg(true)}
+                  >
+                    NG を記録して俯瞰チャットで修正依頼
+                  </button>
+                )}
+                <button type="button" className="btn ghost sm" onClick={() => setNgOpen(false)}>
+                  キャンセル
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }

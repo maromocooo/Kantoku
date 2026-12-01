@@ -17,7 +17,7 @@ function registeredCommands(): string[] {
 describe("Tauri IPC contract", () => {
   beforeEach(() => invoke.mockClear());
 
-  it("wraps every one of the 45 registered IPC commands with the right argument names", async () => {
+  it("wraps every one of the 48 registered IPC commands with the right argument names", async () => {
     const calls: [string, Record<string, unknown> | undefined][] = [];
     invoke.mockImplementation((async (cmd: string, args?: Record<string, unknown>) => {
       calls.push([cmd, args]);
@@ -51,6 +51,8 @@ describe("Tauri IPC contract", () => {
         status: "unstarted",
       },
     ]);
+    await tauriApi.markManualCapability("plan", "s1-c2", true, null);
+    await tauriApi.generateManualGuide("plan", "s1-c2");
     await tauriApi.approvePart("plan", "core-impl");
     await tauriApi.requestPartRevision("plan", "core-impl", "エラー処理を追加して");
     await tauriApi.getPartDiff("plan", "core-impl");
@@ -65,6 +67,7 @@ describe("Tauri IPC contract", () => {
     await tauriApi.getDaihonSnapshot("/r");
     await tauriApi.runDaihonWatch("/r", "s");
     await tauriApi.ensureDaihonWatch("pid");
+    await tauriApi.markDaihonCheck("pid", "scen-1", "s1-c2", false, "化けた");
     await tauriApi.getContextGraph({ keyword: "x" });
     await tauriApi.getRuntimeLogs();
     await tauriApi.clearRuntimeLogs();
@@ -80,7 +83,7 @@ describe("Tauri IPC contract", () => {
 
     const used = calls.map(([c]) => c);
     const registered = registeredCommands();
-    expect(registered).toHaveLength(45);
+    expect(registered).toHaveLength(48);
     expect(new Set(used)).toEqual(new Set(registered));
 
     const args = Object.fromEntries(calls);
@@ -118,6 +121,20 @@ describe("Tauri IPC contract", () => {
       requirePartApproval: true,
     });
     expect(args.approve_part).toEqual({ planId: "plan", partKey: "core-impl" });
+    expect(args.mark_manual_capability).toEqual({
+      planId: "plan",
+      daihonCheckId: "s1-c2",
+      passed: true,
+      reason: null,
+    });
+    expect(args.generate_manual_guide).toEqual({ planId: "plan", daihonCheckId: "s1-c2" });
+    expect(args.mark_daihon_check).toEqual({
+      projectId: "pid",
+      scenarioId: "scen-1",
+      checkId: "s1-c2",
+      passed: false,
+      reason: "化けた",
+    });
     expect(args.request_part_revision).toEqual({
       planId: "plan",
       partKey: "core-impl",

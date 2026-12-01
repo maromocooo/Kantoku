@@ -137,6 +137,8 @@ pub fn run() {
             commands::get_overseer_context,
             commands::update_plan_options,
             commands::update_plan_capabilities,
+            commands::mark_manual_capability,
+            commands::generate_manual_guide,
             commands::approve_part,
             commands::request_part_revision,
             commands::get_part_diff,
@@ -153,6 +155,7 @@ pub fn run() {
             commands::get_daihon_snapshot,
             commands::run_daihon_watch,
             commands::ensure_daihon_watch,
+            commands::mark_daihon_check,
             commands::get_context_graph,
             // behind-the-scenes runtime log & active agents
             commands::get_runtime_logs,

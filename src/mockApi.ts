@@ -1313,6 +1313,43 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       touchPlan(plan);
       return clone(plan);
     },
+    async markManualCapability(planId, daihonCheckId, passed, reason = null) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      const cap = d.capabilities?.find((c) => c.daihon_check_id === daihonCheckId);
+      if (!cap) throw new Error(`項目が見つかりません: ${daihonCheckId}`);
+      if (passed) {
+        cap.status = "passed";
+        cap.verify_pending_since = null;
+        cap.needs_reverify = false;
+        cap.last_verified_at = iso();
+        cap.latest_note = null;
+      } else {
+        cap.status = "stuck";
+        cap.verify_pending_since = null;
+        cap.latest_note = reason?.trim() || "手動確認で NG が記録されました";
+      }
+      plan.details_json = JSON.stringify(d);
+      touchPlan(plan);
+      return clone(plan);
+    },
+    async generateManualGuide(planId, daihonCheckId) {
+      const plan = data.plans.find((p) => p.id === planId);
+      if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
+      const d = (plan.details_json ? JSON.parse(plan.details_json) : {}) as PlanDetails;
+      const cap = d.capabilities?.find((c) => c.daihon_check_id === daihonCheckId);
+      if (!cap) throw new Error(`項目が見つかりません: ${daihonCheckId}`);
+      cap.manual_commands = d.usage_commands?.length ? [...d.usage_commands] : ["cargo install --path ."];
+      cap.manual_steps = [
+        "最新の成果物をビルド・起動します。",
+        `実機で「${cap.title}」の操作を試します。`,
+        "画面出力・ログに異常がなく期待どおりに動けば「確認OK」を押してください。",
+      ];
+      plan.details_json = JSON.stringify(d);
+      touchPlan(plan);
+      return clone(plan);
+    },
     async approvePart(planId, partKey) {
       const plan = data.plans.find((p) => p.id === planId);
       if (!plan) throw new Error(`プランが見つかりません: ${planId}`);
@@ -1427,6 +1464,25 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     },
     async ensureDaihonWatch() {
       return false;
+    },
+    async markDaihonCheck(projectId, scenarioId, checkId, passed, reason = null) {
+      const p = project(projectId);
+      const scenarios = data.scenarios[projectId] || [];
+      for (const sc of scenarios) {
+        if (sc.id !== scenarioId) continue;
+        for (const st of sc.steps) {
+          for (const ch of st.checks) {
+            if (ch.id === checkId) {
+              ch.state = passed ? "passed" : "failed";
+              ch.reason = passed ? null : reason?.trim() || "手動確認で NG";
+            }
+          }
+        }
+        const allChecks = sc.steps.flatMap((st) => st.checks);
+        if (allChecks.some((c) => c.state === "failed")) sc.status = "failed";
+        else if (allChecks.length > 0 && allChecks.every((c) => c.state === "passed")) sc.status = "passed";
+      }
+      return api.getDaihonSnapshot(p.root_path ?? "");
     },
     async getContextGraph(filter = null) {
       return applyGraphFilter(buildMockGraph(data), filter);

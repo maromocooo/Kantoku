@@ -578,6 +578,223 @@ impl DaihonClient {
             new_runs,
         })
     }
+
+    /// Update a check item's state (primarily `[manual]` checks verified by the
+    /// user) via `daihon check <scenario_id> <check_id> --pass|--fail`.
+    /// Falls back to updating the scenario markdown file directly in
+    /// `SnapshotMode::FilesOnly` or when the `daihon` CLI binary is unavailable.
+    pub fn mark_check(
+        &self,
+        scenario_id: &str,
+        check_id: &str,
+        passed: bool,
+        reason: Option<&str>,
+        dry_run_notify: bool,
+        env: &[(String, String)],
+    ) -> Result<WatchOutcome> {
+        self.check_root()?;
+        if self.mode == SnapshotMode::FilesOnly {
+            return mark_check_in_files(&self.project_root, scenario_id, check_id, passed, reason);
+        }
+        let mut spec = crate::process::CommandSpec::new(self.binary.to_string_lossy().into_owned())
+            .arg("--workdir")
+            .arg(self.project_root.to_string_lossy().into_owned())
+            .arg("check")
+            .arg(scenario_id)
+            .arg(check_id)
+            .arg(if passed { "--pass" } else { "--fail" })
+            .cwd(&self.project_root);
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            spec = spec.arg("--reason").arg(r);
+        }
+        if dry_run_notify {
+            spec = spec.arg("--dry-run-notify");
+        }
+        for (k, v) in env {
+            spec = spec.env(k, v);
+        }
+        let out = match crate::process::run_with_progress(&spec, self.status_timeout, None, &mut |_| {}) {
+            Ok(out) => out,
+            Err(crate::process::ProcessError::Spawn { program, source }) => {
+                if self.mode == SnapshotMode::Auto {
+                    return mark_check_in_files(&self.project_root, scenario_id, check_id, passed, reason);
+                }
+                return Err(DaihonError::Spawn {
+                    binary: program,
+                    source,
+                });
+            }
+        };
+        if out.timed_out {
+            return Err(DaihonError::Timeout {
+                command: format!("check {scenario_id} {check_id}"),
+                secs: self.status_timeout.as_secs(),
+            });
+        }
+        if out.exit_code != Some(0) {
+            return Err(DaihonError::CommandFailed {
+                command: format!("check {scenario_id} {check_id}"),
+                code: out.exit_code,
+                stderr: if out.stderr.trim().is_empty() {
+                    out.stdout.trim().to_string()
+                } else {
+                    out.stderr.trim().to_string()
+                },
+            });
+        }
+        Ok(WatchOutcome {
+            success: true,
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            new_runs: vec![],
+        })
+    }
+}
+
+fn mark_check_in_files(
+    root: &Path,
+    scenario_id: &str,
+    check_id: &str,
+    passed: bool,
+    reason: Option<&str>,
+) -> Result<WatchOutcome> {
+    let scenarios = read_scenarios(root)?;
+    let target = scenarios
+        .iter()
+        .find(|s| s.id == scenario_id)
+        .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` not found")))?;
+    let rel = target
+        .path
+        .as_deref()
+        .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` has no path")))?;
+    let path = root.join(rel);
+    let raw = std::fs::read_to_string(&path).map_err(io_err(&path))?;
+    let new_box = if passed { "[x]" } else { "[!]" };
+    let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0usize;
+    let mut found = false;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(replaced) = replace_check_line(line, check_id, new_box) {
+            found = true;
+            out_lines.push(replaced);
+            // Consume any immediately following indented `- reason:` line.
+            if i + 1 < lines.len() && lines[i + 1].trim_start().starts_with("- reason:") {
+                i += 1;
+            }
+            if !passed {
+                if let Some(r) = clean_reason {
+                    out_lines.push(format!("  - reason: {r}"));
+                }
+            }
+        } else {
+            out_lines.push(line.to_string());
+        }
+        i += 1;
+    }
+    if !found {
+        return Err(DaihonError::Parse(format!(
+            "check `{check_id}` not found in scenario `{scenario_id}`"
+        )));
+    }
+    let mut updated = out_lines.join("\n");
+    if raw.ends_with('\n') {
+        updated.push('\n');
+    }
+
+    // Re-parse to compute updated scenario status and bump `last_checked_at`.
+    let parsed = parse_scenario(&updated, Some(rel))
+        .ok_or_else(|| DaihonError::Parse(format!("failed to re-parse scenario `{scenario_id}`")))?;
+    let all_checks: Vec<&CheckItem> = parsed.steps.iter().flat_map(|st| st.checks.iter()).collect();
+    let new_status = if all_checks.iter().any(|c| c.state == CheckState::Failed) {
+        "failed"
+    } else if !all_checks.is_empty() && all_checks.iter().all(|c| c.state == CheckState::Passed) {
+        "passed"
+    } else if !all_checks.is_empty()
+        && all_checks
+            .iter()
+            .filter(|c| c.mode == CheckMode::Auto)
+            .all(|c| c.state == CheckState::Passed)
+        && all_checks
+            .iter()
+            .any(|c| c.mode == CheckMode::Manual && c.state == CheckState::Pending)
+    {
+        "ready_for_manual"
+    } else {
+        parsed.status.as_str()
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    updated = update_frontmatter_fields(&updated, new_status, &now);
+    std::fs::write(&path, &updated).map_err(io_err(&path))?;
+    Ok(WatchOutcome {
+        success: true,
+        exit_code: Some(0),
+        stdout: format!("updated {scenario_id} / {check_id} -> {new_box} ({new_status})"),
+        stderr: String::new(),
+        new_runs: vec![],
+    })
+}
+
+fn replace_check_line(line: &str, check_id: &str, new_box: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let after_dash = trimmed.strip_prefix("- [")?;
+    if after_dash.len() < 3 || after_dash.as_bytes()[1] != b']' {
+        return None;
+    }
+    let rest = &after_dash[2..];
+    let rest_trim = rest.trim_start();
+    let id_body = if let Some(after_mode) = rest_trim.strip_prefix('[') {
+        let close = after_mode.find(']')?;
+        after_mode[close + 1..].trim_start()
+    } else {
+        rest_trim
+    };
+    let candidate = id_body
+        .split(|c: char| c == ':' || c == '：' || c.is_whitespace())
+        .next()?;
+    if candidate != check_id {
+        return None;
+    }
+    Some(format!("{}- {new_box}{rest}", &line[..indent_len]))
+}
+
+fn update_frontmatter_fields(md: &str, status: &str, checked_at: &str) -> String {
+    let mut lines: Vec<String> = md.lines().map(ToString::to_string).collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return md.to_string();
+    }
+    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---").map(|i| i + 1) else {
+        return md.to_string();
+    };
+    let mut saw_status = false;
+    let mut saw_checked = false;
+    for line in &mut lines[1..end_idx] {
+        if line.starts_with("status:") {
+            *line = format!("status: {status}");
+            saw_status = true;
+        } else if line.starts_with("last_checked_at:") {
+            *line = format!("last_checked_at: {checked_at}");
+            saw_checked = true;
+        }
+    }
+    let mut insert_at = end_idx;
+    if !saw_status {
+        lines.insert(insert_at, format!("status: {status}"));
+        insert_at += 1;
+    }
+    if !saw_checked {
+        lines.insert(insert_at, format!("last_checked_at: {checked_at}"));
+    }
+    let mut out = lines.join("\n");
+    if md.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,5 +1237,39 @@ mod tests {
         assert!(snap.drift_warnings.is_empty(), "pending scenario must not show ghost drift");
         assert!(snap.next_task.is_none(), "pending scenario must not show ghost next_task");
         assert_eq!(snap.stale_scenarios, vec!["veilvoice-e2e".to_string()]);
+    }
+
+    #[test]
+    fn mark_check_updates_scenario_file_and_status_in_files_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let scen_dir = dir.path().join("scenarios");
+        std::fs::create_dir_all(&scen_dir).unwrap();
+        std::fs::write(
+            scen_dir.join("01-demo.md"),
+            "---\nid: demo-s\ntitle: Demo\npriority: P0\nstatus: ready_for_manual\n---\n\n## ステップ\n\n### Step 1: 確認\n- [x] [auto] s1-c1: 自動OK\n- [ ] [manual] s1-c2: 実機で文字化けしない\n",
+        )
+        .unwrap();
+
+        let client = DaihonClient::new(dir.path()).with_mode(SnapshotMode::FilesOnly);
+        // Mark NG with reason first
+        let ng = client
+            .mark_check("demo-s", "s1-c2", false, Some("Shift_JISで化けた"), true, &[])
+            .unwrap();
+        assert!(ng.success);
+        let snap_ng = client.snapshot().unwrap();
+        assert_eq!(snap_ng.scenarios[0].status, "failed");
+        assert_eq!(snap_ng.scenarios[0].steps[0].checks[1].state, CheckState::Failed);
+        assert_eq!(
+            snap_ng.scenarios[0].steps[0].checks[1].reason.as_deref(),
+            Some("Shift_JISで化けた")
+        );
+
+        // Now mark OK -> scenario becomes passed and old reason is removed
+        let ok = client.mark_check("demo-s", "s1-c2", true, None, true, &[]).unwrap();
+        assert!(ok.success);
+        let snap_ok = client.snapshot().unwrap();
+        assert_eq!(snap_ok.scenarios[0].status, "passed");
+        assert_eq!(snap_ok.scenarios[0].steps[0].checks[1].state, CheckState::Passed);
+        assert_eq!(snap_ok.scenarios[0].steps[0].checks[1].reason, None);
     }
 }

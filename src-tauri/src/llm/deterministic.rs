@@ -182,11 +182,15 @@ impl OverseerBrain for DeterministicBrain {
                     daihon_check_id: "s1-c1".into(),
                     title: format!("「{goal}」の主要機能を実際に動かして期待どおりに使える"),
                     mode: "auto".into(),
+                    manual_steps: vec![],
+                    manual_commands: vec![],
                 },
                 CapabilityDraft {
                     daihon_check_id: "s1-c2".into(),
                     title: format!("「{goal}」のセットアップと使い方が README からすぐ試せる"),
                     mode: "auto".into(),
+                    manual_steps: vec![],
+                    manual_commands: vec![],
                 },
             ]
         };

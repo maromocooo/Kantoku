@@ -7315,3 +7315,282 @@ input[type="radio"] {
   border-radius: 8px;
   display: block;
 }
+
+/* -------------------------------------------------------------------------
+   Manual verification guide & actionable manual checks
+   ------------------------------------------------------------------------- */
+
+.cap-status-pill,
+.cap-sum-pill,
+.cap-mode-chip,
+.cap-origin-pill,
+.cap-mini-st {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cap-sum-pill.st-manual-pending,
+.cap-status-pill.st-manual-pending,
+.cap-mini-st.st-manual-pending {
+  background: color-mix(in srgb, var(--warn) 18%, var(--bg-elev));
+  color: color-mix(in srgb, var(--warn) 82%, var(--text));
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+
+.capability-card.status-manual-pending {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+
+.cap-manual-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-elev));
+  color: var(--text);
+  font-size: 13px;
+}
+
+.cap-manual-banner > svg {
+  color: color-mix(in srgb, var(--warn) 85%, var(--text));
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.cap-manual-banner strong {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.cap-manual-banner p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.cap-manual-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border));
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg-elev));
+}
+
+.cap-manual-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cap-manual-guide-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.cap-manual-guide-title > svg {
+  color: color-mix(in srgb, var(--warn) 82%, var(--text));
+}
+
+.cap-manual-elapsed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.cap-manual-cmds {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cap-manual-sublabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.cap-manual-cmd-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cap-manual-cmd-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.cap-manual-cmd-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cap-manual-cmd-main code {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.cap-manual-cmd-purpose {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.cap-manual-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.cap-manual-docs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.cap-manual-docs code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.cap-manual-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.cap-manual-ng-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+}
+
+.cap-manual-ng-box textarea {
+  width: 100%;
+  resize: vertical;
+  font-size: 12.5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.cap-manual-ng-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cap-manual-preview {
+  border-radius: 9px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-sunken);
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.cap-manual-preview > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.cap-manual-preview[open] > summary {
+  margin-bottom: 8px;
+}
+
+.check-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.daihon-manual-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+}
+
+.daihon-manual-ng-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.daihon-manual-ng-inline input {
+  flex: 1;
+  min-width: 160px;
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.btn.xs {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  gap: 4px;
+}

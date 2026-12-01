@@ -329,6 +329,12 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 project={project}
                 activeAgents={activeAgents}
                 onOpenChat={() => setView("chat")}
+                onAskInChat={(prefill) => {
+                  if (chatDraftKey) {
+                    setChatDrafts((prev) => ({ ...prev, [chatDraftKey]: prefill }));
+                  }
+                  setView("chat");
+                }}
               />
             )
           ) : (

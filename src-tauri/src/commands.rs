@@ -354,6 +354,44 @@ impl AppState {
             .map_err(err)
     }
 
+    pub fn mark_manual_capability(
+        &self,
+        plan_id: &str,
+        daihon_check_id: &str,
+        passed: bool,
+        reason: Option<&str>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        self.orchestrator(sink)?
+            .mark_manual_capability(plan_id, daihon_check_id, passed, reason)
+            .map_err(err)
+    }
+
+    pub fn mark_daihon_check(
+        &self,
+        project_id: &str,
+        scenario_id: &str,
+        check_id: &str,
+        passed: bool,
+        reason: Option<&str>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<DaihonSnapshot, String> {
+        self.orchestrator(sink)?
+            .mark_daihon_check(project_id, scenario_id, check_id, passed, reason)
+            .map_err(err)
+    }
+
+    pub fn generate_manual_guide(
+        &self,
+        plan_id: &str,
+        daihon_check_id: &str,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<Plan, String> {
+        self.orchestrator(sink)?
+            .generate_manual_guide(plan_id, daihon_check_id)
+            .map_err(err)
+    }
+
     pub fn list_pending_questions(&self, project_id: Option<&str>) -> Result<Vec<PendingQuestion>, String> {
         self.with_store(|s| clarify::list_open_questions(s, project_id).map_err(err))
     }
@@ -1197,6 +1235,70 @@ pub fn update_plan_capabilities(
     capabilities: Vec<CapabilityItem>,
 ) -> Result<Plan, String> {
     state.update_plan_capabilities(&plan_id, capabilities, sink(&app))
+}
+
+#[tauri::command]
+pub async fn mark_manual_capability(
+    app: AppHandle,
+    plan_id: String,
+    daihon_check_id: String,
+    passed: bool,
+    reason: Option<String>,
+) -> Result<Plan, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    let event_sink = sink(&app);
+    blocking(move || {
+        app2.state::<AppState>().mark_manual_capability(
+            &plan_id,
+            &daihon_check_id,
+            passed,
+            reason.as_deref(),
+            event_sink,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn generate_manual_guide(
+    app: AppHandle,
+    plan_id: String,
+    daihon_check_id: String,
+) -> Result<Plan, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    let event_sink = sink(&app);
+    blocking(move || {
+        app2.state::<AppState>()
+            .generate_manual_guide(&plan_id, &daihon_check_id, event_sink)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mark_daihon_check(
+    app: AppHandle,
+    project_id: String,
+    scenario_id: String,
+    check_id: String,
+    passed: bool,
+    reason: Option<String>,
+) -> Result<DaihonSnapshot, String> {
+    use tauri::Manager;
+    let app2 = app.clone();
+    let event_sink = sink(&app);
+    blocking(move || {
+        app2.state::<AppState>().mark_daihon_check(
+            &project_id,
+            &scenario_id,
+            &check_id,
+            passed,
+            reason.as_deref(),
+            event_sink,
+        )
+    })
+    .await
 }
 
 #[tauri::command]

@@ -428,4 +428,95 @@ describe("PartsBoardView — Phase 1 capabilities, VerifyPending timer & self-re
       "Git worktree 隔離を準備できないため 1 並列で安全に実行中（初回コミット未作成）",
     );
   });
+
+  it("renders human verification guide, copyable commands, and OK/NG actions for manual verify_pending items", async () => {
+    const { api } = fakeApi();
+    const project = api.data.projects[0];
+    const base = makeParallelPlan(2);
+    const d = JSON.parse(base.details_json!);
+    const twoMinAgo = new Date(Date.now() - 120_000).toISOString();
+    d.usage_commands = ["cargo install --path crates/eddy-cli"];
+    d.command_purposes = { "cargo install --path crates/eddy-cli": "修正済みバイナリを入れ直す" };
+    d.parts[0].status = "merged";
+    d.parts[0].capability_ids = ["s1-c1"];
+    d.parts[0].changed_files = [{ path: "docs/diagnosis.md", change: "added" }];
+    d.parts[1].status = "merged";
+    d.parts[1].capability_ids = ["s1-c2"];
+    d.capabilities = [
+      {
+        daihon_check_id: "s1-c1",
+        daihon_scenario_id: "eddy-clip",
+        title: "日本語のクリップボードが文字化けせずに出る",
+        mode: "manual",
+        origin: "daihon",
+        status: "verify_pending",
+        verify_pending_since: twoMinAgo,
+        manual_commands: ["cargo install --path crates/eddy-cli"],
+        manual_steps: [
+          "上のコマンドで最新の eddy をインストールする",
+          "herdr で日本語をコピーして確認画面を開く",
+          "Source: [Clipboard] の日本語が化けず読めれば OK",
+        ],
+      },
+      {
+        daihon_check_id: "s1-c2",
+        daihon_scenario_id: "eddy-clip",
+        title: "実機診断ドキュメントが docs に残っている",
+        mode: "manual",
+        origin: "daihon",
+        status: "verify_pending",
+        verify_pending_since: twoMinAgo,
+      },
+    ];
+    base.details_json = JSON.stringify(d);
+    api.data.plans.push(base);
+
+    const markSpy = vi.spyOn(api, "markManualCapability");
+    const genSpy = vi.spyOn(api, "generateManualGuide");
+    const onAskInChat = vi.fn();
+    const user = userEvent.setup();
+
+    render(<PartsBoardView api={api} project={project} onAskInChat={onAskInChat} />);
+
+    // Prominent top banner & summary count specifically for human manual verification.
+    expect(await screen.findByTestId("manual-verify-banner")).toHaveTextContent(
+      "あなたが実機で確認できる手動項目が 2 件あります",
+    );
+    expect(screen.getByTestId("cap-sum-manual-pending")).toHaveTextContent("手動確認待ち（あなた） 2");
+
+    const cards = screen.getAllByTestId("capability-card");
+    const c1 = cards.find((el) => el.getAttribute("data-check-id") === "s1-c1")!;
+    const c2 = cards.find((el) => el.getAttribute("data-check-id") === "s1-c2")!;
+
+    // Manual items show "手動確認待ち（あなた）" and MUST NOT show misleading Daihon watcher wait text.
+    expect(within(c1).getByTestId("capability-status-pill")).toHaveTextContent("手動確認待ち（あなた）");
+    expect(within(c1).queryByTestId("cap-verify-timer")).not.toBeInTheDocument();
+
+    // Explicit guide steps, command & purpose render clearly inside the card.
+    const guide1 = within(c1).getByTestId("cap-manual-guide");
+    expect(guide1).toHaveTextContent("あなたが確認する手順");
+    expect(guide1).toHaveTextContent("cargo install --path crates/eddy-cli");
+    expect(guide1).toHaveTextContent("修正済みバイナリを入れ直す");
+    expect(guide1).toHaveTextContent("Source: [Clipboard] の日本語が化けず読めれば OK");
+    expect(guide1).toHaveTextContent("docs/diagnosis.md");
+
+    // Clicking "詳しい確認手順を生成" on fallback item s1-c2 generates & persists concrete steps.
+    await user.click(within(c2).getByTestId("generate-manual-guide-btn"));
+    expect(genSpy).toHaveBeenCalledWith(base.id, "s1-c2");
+
+    // Clicking "確認OK（通ったにする）" on s1-c1 marks it Passed immediately.
+    await user.click(within(c1).getByTestId("manual-pass-btn"));
+    expect(markSpy).toHaveBeenCalledWith(base.id, "s1-c1", true, null);
+    await waitFor(() =>
+      expect(within(c1).getByTestId("capability-status-pill")).toHaveTextContent("通った（Daihon 検証済み）"),
+    );
+
+    // Clicking "ダメだった" on s1-c2 records NG reason and can open chat pre-filled.
+    await user.click(within(c2).getByTestId("manual-fail-toggle-btn"));
+    const ngForm = within(c2).getByTestId("manual-ng-form");
+    await user.type(within(ngForm).getByRole("textbox"), "docs に原因の記述が足りなかった");
+    await user.click(within(ngForm).getByRole("button", { name: "NG を記録して俯瞰チャットで修正依頼" }));
+    expect(markSpy).toHaveBeenCalledWith(base.id, "s1-c2", false, "docs に原因の記述が足りなかった");
+    expect(onAskInChat).toHaveBeenCalledWith(expect.stringContaining("s1-c2"));
+  });
 });

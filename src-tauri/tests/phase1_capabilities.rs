@@ -136,6 +136,8 @@ status: pending
             daihon_check_id: "s9-c9".into(),
             title: "LLM が勝手に作った別項目（採用してはいけない）".into(),
             mode: "auto".into(),
+            manual_steps: vec![],
+            manual_commands: vec![],
         }],
     }));
 
@@ -620,4 +622,130 @@ exit 0
     let after_reverify = PlanDetails::from_plan(&store.lock().unwrap().get_plan(&plan.id).unwrap());
     assert_eq!(after_reverify.capabilities[0].status, CapabilityStatus::Passed);
     assert!(!after_reverify.capabilities[0].needs_reverify);
+}
+
+#[test]
+fn manual_capability_guide_and_mark_check_updates_daihon_and_plan() {
+    let e = E2e::new();
+    let root = e.dir.path().join("manual-check-repo");
+    init_git_repo(&root);
+
+    let scen_path = write_user_daihon_scenario(
+        &root,
+        r#"---
+id: manual-flow
+title: 手動確認フローテスト
+priority: P0
+status: pending
+---
+
+## ステップ
+
+### Step 1: できること
+- [ ] [manual] s1-c1: 実機でクリップボード日本語が化けない
+"#,
+    );
+
+    let brain = Arc::new(MockOverseerBrain::with_plan(PlanDraft {
+        goal: "クリップボード UTF-8 化".into(),
+        summary: "pbpaste に LC_ALL を付与".into(),
+        approach: "### 手動確認\n- `cargo install --path .` で入れ直して確認する".into(),
+        steps: vec![StepDraft {
+            title: "ロケール設定".into(),
+            kind: Some(TaskKind::Implement),
+            instructions: "LC_ALL を付ける".into(),
+            expected_paths: vec!["src/clip.txt".into()],
+            recommended_worker: Some(WorkerKind::Agy),
+            part_key: Some("clip-utf8".into()),
+            depends_on: vec![],
+            capability_ids: vec!["s1-c1".into()],
+            acceptance_criteria: vec!["日本語が化けない".into()],
+            verification_commands: vec![],
+        }],
+        verification_commands: vec![],
+        usage_commands: vec!["echo clip-ok".into()],
+        command_purposes: Default::default(),
+        deliverable: Some("クリップボード修正".into()),
+        memory_references: vec![],
+        assumptions: vec![],
+        capabilities: vec![],
+    }));
+
+    let worker_script = r#"mkdir -p src
+echo "utf8" > src/clip.txt
+echo "KANTOKU_SUMMARY: LC_ALL=en_US.UTF-8 を付与しました"
+echo "KANTOKU_ACHIEVED: 日本語クリップボード対応を実装"
+"#;
+
+    let store = Arc::new(Mutex::new(MemoryStore::open(&e.db).unwrap()));
+    let project = store
+        .lock()
+        .unwrap()
+        .upsert_project("manual-flow", Some(&root.to_string_lossy()), None)
+        .unwrap();
+
+    let mut cfg = OrchestratorConfig::new(&e.state_dir);
+    cfg.daihon_mode = SnapshotMode::FilesOnly;
+    cfg.daihon_auto_sync = true;
+    cfg.daihon_watch_after_plan = false;
+    cfg.parallel_parts_mode = true;
+
+    let sink = Arc::new(CollectingSink::default());
+    let orch = Orchestrator::new(
+        store.clone(),
+        brain,
+        worker_set_from_script(&e.bin, worker_script),
+        cfg,
+    )
+    .with_sink(sink.clone());
+
+    let resp = orch
+        .handle_message(&project.id, None, "クリップボードの日本語が化けないように修正して欲しい")
+        .unwrap();
+    let plan = resp.plan.unwrap();
+    orch.approve_plan(&plan.id).unwrap();
+    let outcome = orch.run_plan(&plan.id).unwrap();
+    assert_eq!(outcome.plan.status, "completed");
+
+    // 1. After merge, `[manual]` capability enters VerifyPending WITHOUT dispatching auto `daihon watch`.
+    let after_merge = PlanDetails::from_plan(&store.lock().unwrap().get_plan(&plan.id).unwrap());
+    assert_eq!(after_merge.capabilities[0].status, CapabilityStatus::VerifyPending);
+    assert!(after_merge.capabilities[0].verify_requested_at.is_none());
+    let watch_requests = sink
+        .events()
+        .into_iter()
+        .filter(|ev| matches!(ev, OrchestratorEvent::CapabilityVerifyRequested { .. }))
+        .count();
+    assert_eq!(watch_requests, 0, "manual-only checks must not dispatch automatic daihon watch");
+
+    // 2. Generating a manual guide persists concrete steps & commands onto the capability.
+    let with_guide = orch.generate_manual_guide(&plan.id, "s1-c1").unwrap();
+    let d_guide = PlanDetails::from_plan(&with_guide);
+    assert!(!d_guide.capabilities[0].manual_steps.is_empty());
+    assert_eq!(d_guide.capabilities[0].manual_commands, vec!["echo clip-ok"]);
+
+    // 3. Marking manual check NG updates Daihon file to `[!]` + reason and sets capability Stuck.
+    let after_ng = orch
+        .mark_manual_capability(&plan.id, "s1-c1", false, Some("まだ一部が文字化けする"))
+        .unwrap();
+    let d_ng = PlanDetails::from_plan(&after_ng);
+    assert_eq!(d_ng.capabilities[0].status, CapabilityStatus::Stuck);
+    assert_eq!(
+        d_ng.capabilities[0].latest_note.as_deref(),
+        Some("まだ一部が文字化けする")
+    );
+    let md_ng = fs::read_to_string(&scen_path).unwrap();
+    assert!(md_ng.contains("- [!] [manual] s1-c1:"), "{md_ng}");
+    assert!(md_ng.contains("まだ一部が文字化けする"), "{md_ng}");
+
+    // 4. Marking manual check OK updates Daihon file to `[x]` (status: passed) and promotes capability to Passed.
+    let after_ok = orch
+        .mark_manual_capability(&plan.id, "s1-c1", true, None)
+        .unwrap();
+    let d_ok = PlanDetails::from_plan(&after_ok);
+    assert_eq!(d_ok.capabilities[0].status, CapabilityStatus::Passed);
+    assert!(d_ok.capabilities[0].latest_note.is_none());
+    let md_ok = fs::read_to_string(&scen_path).unwrap();
+    assert!(md_ok.contains("- [x] [manual] s1-c1:"), "{md_ok}");
+    assert!(md_ok.contains("status: passed"), "{md_ok}");
 }

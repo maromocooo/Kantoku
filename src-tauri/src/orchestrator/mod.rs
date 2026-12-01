@@ -41,9 +41,9 @@ use uuid::Uuid;
 use crate::active_agents::{ActiveAgent, ActiveAgentRegistry, ActiveAgentSpec, AgentRole};
 use crate::daihon::{infer_target_scenario, DaihonClient, DaihonSnapshot, DaihonSyncResult, SnapshotMode, WatchOptions};
 use crate::llm::{
-    BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, MemorySnippet,
-    OverseerBrain, PlanRequest, QaProjectGroup, QaRequest, ReportRequest, ReviewRequest, ReviewVerdict,
-    StepBrief, StepOutcome, VerificationResult, WorkerResultBrief,
+    BrainError, ChatRequest, DaihonBrief, DeterministicBrain, Deviation, DeviationKind, ManualGuideRequest,
+    MemorySnippet, OverseerBrain, PlanRequest, QaProjectGroup, QaRequest, ReportRequest, ReviewRequest,
+    ReviewVerdict, StepBrief, StepOutcome, VerificationResult, WorkerResultBrief,
 };
 use crate::memory::{
     group_by_project, normalize_text, parse_query, Decision, GlossaryTerm, HitKind, MemoryError,
@@ -1716,6 +1716,8 @@ impl Orchestrator {
                 daihon_check_id: c.daihon_check_id.clone(),
                 title: c.title.clone(),
                 mode: c.mode.clone(),
+                manual_steps: c.manual_steps.clone(),
+                manual_commands: c.manual_commands.clone(),
             })
             .collect();
         let conversation = match session_id {
@@ -1779,7 +1781,24 @@ impl Orchestrator {
             ExecutionStrategy::Sequential
         };
         let plan_capabilities = if !daihon_source_caps.is_empty() {
-            daihon_source_caps
+            // Preserve Daihon source-of-truth items untouched while attaching
+            // any manual verification steps/commands the planner supplied for them.
+            let mut merged = daihon_source_caps;
+            for cap in &mut merged {
+                if let Some(hint) = draft
+                    .capabilities
+                    .iter()
+                    .find(|d| d.daihon_check_id == cap.daihon_check_id)
+                {
+                    if cap.manual_steps.is_empty() && !hint.manual_steps.is_empty() {
+                        cap.manual_steps = hint.manual_steps.clone();
+                    }
+                    if cap.manual_commands.is_empty() && !hint.manual_commands.is_empty() {
+                        cap.manual_commands = hint.manual_commands.clone();
+                    }
+                }
+            }
+            merged
         } else if draft.capabilities.is_empty() {
             // If the planner directly linked step capability_ids that belong to an
             // existing Daihon scenario, adopt that scenario as the authoritative source.
@@ -1813,13 +1832,16 @@ impl Orchestrator {
                     .capabilities
                     .iter()
                     .map(|c| {
-                        CapabilityItem::new(
+                        let mut item = CapabilityItem::new(
                             c.daihon_check_id.clone(),
                             target_scenario_id.clone(),
                             c.title.clone(),
                             c.mode.clone(),
                             CapabilityOrigin::Proposed,
-                        )
+                        );
+                        item.manual_steps = c.manual_steps.clone();
+                        item.manual_commands = c.manual_commands.clone();
+                        item
                     })
                     .collect(),
             )
@@ -1961,6 +1983,266 @@ impl Orchestrator {
         if changed {
             self.emit(OrchestratorEvent::PlanUpdated { plan: updated.clone() });
         }
+        Ok(updated)
+    }
+
+    /// Record the user's manual verification result (`passed` / `failed` +
+    /// optional reason) for a capability item. Updates Daihon via `daihon check`
+    /// (keeping Daihon as the single source of truth), refreshes the plan's
+    /// capability statuses, and emits `PlanUpdated`.
+    pub fn mark_manual_capability(
+        &self,
+        plan_id: &str,
+        daihon_check_id: &str,
+        passed: bool,
+        reason: Option<&str>,
+    ) -> Result<Plan> {
+        let (plan, project) = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let proj = s.get_project(&p.project_id)?;
+            Ok((p, proj))
+        })?;
+        let root = self.resolve_project_root(&project).ok_or_else(|| {
+            OrchestratorError::InvalidState(
+                "プロジェクトのリポジトリパスが設定されていないため、Daihon チェックを更新できません".into(),
+            )
+        })?;
+        let details = PlanDetails::from_plan(&plan);
+        let cap = details
+            .capabilities
+            .iter()
+            .find(|c| c.daihon_check_id == daihon_check_id)
+            .ok_or_else(|| {
+                OrchestratorError::InvalidState(format!(
+                    "できること項目 `{daihon_check_id}` が見つかりません"
+                ))
+            })?;
+        let mut scenario_id = cap
+            .daihon_scenario_id
+            .clone()
+            .or_else(|| details.daihon_scenario_id.clone())
+            .or_else(|| details.target_scenario_id.clone());
+        if scenario_id.is_none() {
+            if let Some(snap) = self.daihon_snapshot(&root) {
+                scenario_id = snap
+                    .scenarios
+                    .iter()
+                    .find(|sc| {
+                        sc.steps
+                            .iter()
+                            .flat_map(|st| st.checks.iter())
+                            .any(|ch| ch.id == daihon_check_id)
+                    })
+                    .map(|sc| sc.id.clone());
+            }
+        }
+        let scenario_id = scenario_id.ok_or_else(|| {
+            OrchestratorError::InvalidState(format!(
+                "`{daihon_check_id}` が紐づく Daihon シナリオ ID が見つかりません"
+            ))
+        })?;
+
+        let now = Utc::now().to_rfc3339();
+        let mut env = Vec::new();
+        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
+        if daihon_notify_active {
+            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
+                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+            }
+        }
+        self.daihon_client(&root)
+            .mark_check(
+                &scenario_id,
+                daihon_check_id,
+                passed,
+                reason,
+                !daihon_notify_active,
+                &env,
+            )
+            .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
+
+        let snap = self.daihon_snapshot(&root);
+        let updated = if let Some(s) = &snap {
+            let _ = self.record_daihon(&plan, s);
+            self.refresh_capabilities_from_daihon(plan_id, s, Some(&now))?
+        } else {
+            self.db(|s| s.get_plan(plan_id))?
+        };
+        let verdict_ja = if passed { "確認OK（通った）" } else { "NG（要修正）" };
+        let reason_suffix = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" — {r}"))
+            .unwrap_or_default();
+        self.logger.info(
+            "daihon",
+            format!("手動確認を記録: `{scenario_id}` / `{daihon_check_id}` → {verdict_ja}{reason_suffix}"),
+        );
+        let _ = self.log_event(
+            &plan.project_id,
+            Some(plan_id),
+            None,
+            "manual_check_recorded",
+            &format!("手動確認 `{daihon_check_id}`「{}」: {verdict_ja}{reason_suffix}", cap.title),
+            Some(json!({
+                "scenario_id": scenario_id,
+                "check_id": daihon_check_id,
+                "passed": passed,
+                "reason": reason,
+            })),
+        );
+        if let Some(sid) = &plan.session_id {
+            let icon = if passed { "✅" } else { "❌" };
+            let _ = self.post(
+                sid,
+                "progress",
+                &format!("{icon} 手動確認 `{daihon_check_id}`「{}」を **{verdict_ja}** として Daihon に記録しました{reason_suffix}", cap.title),
+            );
+        }
+        Ok(updated)
+    }
+
+    /// Update any Daihon check directly (used from the Daihon view) and sync
+    /// matching plans' capability statuses.
+    pub fn mark_daihon_check(
+        &self,
+        project_id: &str,
+        scenario_id: &str,
+        check_id: &str,
+        passed: bool,
+        reason: Option<&str>,
+    ) -> Result<DaihonSnapshot> {
+        let project = self.db(|s| s.get_project(project_id))?;
+        let root = self.resolve_project_root(&project).ok_or_else(|| {
+            OrchestratorError::InvalidState("このプロジェクトにはリポジトリのパスが設定されていません".into())
+        })?;
+        let now = Utc::now().to_rfc3339();
+        let mut env = Vec::new();
+        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
+        if daihon_notify_active {
+            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
+                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+            }
+        }
+        self.daihon_client(&root)
+            .mark_check(scenario_id, check_id, passed, reason, !daihon_notify_active, &env)
+            .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
+
+        let snap = self
+            .daihon_client(&root)
+            .snapshot()
+            .map_err(|e| OrchestratorError::InvalidState(format!("Daihon 状態の再読込に失敗しました: {e}")))?;
+        if let Ok(plans) = self.db(|s| s.list_plans(project_id)) {
+            for p in plans {
+                let d = PlanDetails::from_plan(&p);
+                let matches_plan = d.daihon_scenario_id.as_deref() == Some(scenario_id)
+                    || d.target_scenario_id.as_deref() == Some(scenario_id)
+                    || d.capabilities.iter().any(|c| {
+                        c.daihon_check_id == check_id
+                            && (c.daihon_scenario_id.is_none()
+                                || c.daihon_scenario_id.as_deref() == Some(scenario_id))
+                    });
+                if matches_plan {
+                    let _ = self.refresh_capabilities_from_daihon(&p.id, &snap, Some(&now));
+                }
+            }
+        }
+        let verdict_ja = if passed { "確認OK（通った）" } else { "NG" };
+        self.logger.info(
+            "daihon",
+            format!("手動確認を記録: `{scenario_id}` / `{check_id}` → {verdict_ja}"),
+        );
+        Ok(snap)
+    }
+
+    /// Generate concrete human verification steps and copyable commands for a
+    /// `[manual]` capability on demand (useful for plans created before
+    /// `manual_steps` was populated) and persist them onto the plan.
+    pub fn generate_manual_guide(&self, plan_id: &str, daihon_check_id: &str) -> Result<Plan> {
+        let (plan, project) = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let proj = s.get_project(&p.project_id)?;
+            Ok((p, proj))
+        })?;
+        let details = PlanDetails::from_plan(&plan);
+        let cap = details
+            .capabilities
+            .iter()
+            .find(|c| c.daihon_check_id == daihon_check_id)
+            .ok_or_else(|| {
+                OrchestratorError::InvalidState(format!(
+                    "できること項目 `{daihon_check_id}` が見つかりません"
+                ))
+            })?;
+        let resolved_root = self.resolve_project_root(&project);
+        let linked_parts: Vec<String> = details
+            .parts
+            .iter()
+            .filter(|p| p.capability_ids.iter().any(|id| id == daihon_check_id))
+            .map(|p| {
+                let mut line = format!("- `{}`（{}）: 状態={}", p.part_key, p.title, p.status.as_str());
+                if let Some(sum) = p.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                    line.push_str(&format!(" / 要約: {sum}"));
+                }
+                if !p.acceptance_criteria.is_empty() {
+                    line.push_str(&format!(" / 受け入れ基準: {}", p.acceptance_criteria.join("・")));
+                }
+                line
+            })
+            .collect();
+        let mut changed_files: Vec<String> = Vec::new();
+        for p in details
+            .parts
+            .iter()
+            .filter(|p| p.capability_ids.iter().any(|id| id == daihon_check_id))
+        {
+            for cf in &p.changed_files {
+                if !changed_files.contains(&cf.path) {
+                    changed_files.push(cf.path.clone());
+                }
+            }
+        }
+        let _guard = self.active_agents.register(ActiveAgentSpec {
+            role: AgentRole::Overseer,
+            agent: self.brain.name(),
+            log_source: "overseer".into(),
+            project_id: Some(project.id.clone()),
+            project_name: Some(project.name.clone()),
+            task: format!("手動確認手順の生成（{daihon_check_id}）"),
+        });
+        self.logger.info(
+            "overseer",
+            format!("手動確認 `{daihon_check_id}`「{}」の確認手順を生成します", cap.title),
+        );
+        let guide = self.brain.generate_manual_guide(&ManualGuideRequest {
+            project_name: project.name.clone(),
+            project_root: resolved_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| project.root_path.clone()),
+            plan_goal: plan.goal.clone(),
+            plan_approach: plan.approach.clone().unwrap_or_default(),
+            check_id: cap.daihon_check_id.clone(),
+            check_title: cap.title.clone(),
+            linked_parts,
+            usage_commands: details.usage_commands.clone(),
+            changed_files,
+        })?;
+        let updated = self.db(|s| {
+            let p = s.get_plan(plan_id)?;
+            let mut d = PlanDetails::from_plan(&p);
+            if let Some(c) = d
+                .capabilities
+                .iter_mut()
+                .find(|c| c.daihon_check_id == daihon_check_id)
+            {
+                c.manual_steps = guide.steps.clone();
+                c.manual_commands = guide.commands.clone();
+            }
+            s.set_plan_details(plan_id, &d.to_json())?;
+            s.get_plan(plan_id)
+        })?;
+        self.emit(OrchestratorEvent::PlanUpdated { plan: updated.clone() });
         Ok(updated)
     }
 

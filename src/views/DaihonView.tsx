@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Eye, FileDiff, Loader2, RefreshCw, Target, Timer } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Eye, FileDiff, Loader2, RefreshCw, Target, Timer, X } from "lucide-react";
 import {
   changesDaihonScenarios,
   errorText,
@@ -29,7 +29,12 @@ function formatNextStep(step: number | null, title: string | null): string {
   return clean ? `Step ${step ?? "?"}: ${clean}` : `Step ${step ?? "?"}`;
 }
 
-const STATUS_LABEL: Record<string, string> = { passed: "PASS", failed: "FAIL", pending: "未検証" };
+const STATUS_LABEL: Record<string, string> = {
+  passed: "PASS",
+  failed: "FAIL",
+  pending: "未検証",
+  ready_for_manual: "手動確認待ち",
+};
 
 function checkMark(c: CheckItem): string {
   switch (c.state) {
@@ -64,6 +69,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [loading, setLoading] = useState(true);
   const [watching, setWatching] = useState(false);
+  const [markingKey, setMarkingKey] = useState<string | null>(null);
   const [watch, setWatch] = useState<WatchOutcome | null>(null);
   const [error, setError] = useState<string | null>(null);
   const root = project.root_path;
@@ -123,6 +129,20 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
       setError(errorText(e));
     } finally {
       setWatching(false);
+    }
+  }
+
+  async function markManualCheck(scenarioId: string, checkId: string, passed: boolean, reason?: string) {
+    const key = `${scenarioId}:${checkId}`;
+    setMarkingKey(key);
+    setError(null);
+    try {
+      const fresh = await api.markDaihonCheck(project.id, scenarioId, checkId, passed, reason?.trim() || null);
+      setSnapshot(fresh);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setMarkingKey(null);
     }
   }
 
@@ -219,14 +239,14 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {snapshot?.cli_error && <p className="muted small">CLI を使わずファイルから読み取りました: {snapshot.cli_error}</p>}
           <ul className="tree">
             {parents.map((s) => (
-              <ScenarioNode key={s.id} s={s}>
+              <ScenarioNode key={s.id} s={s} markingKey={markingKey} onMarkCheck={markManualCheck}>
                 {togakiOf(s.id).map((t) => (
-                  <ScenarioNode key={t.id} s={t} />
+                  <ScenarioNode key={t.id} s={t} markingKey={markingKey} onMarkCheck={markManualCheck} />
                 ))}
               </ScenarioNode>
             ))}
             {orphans.map((t) => (
-              <ScenarioNode key={t.id} s={t} />
+              <ScenarioNode key={t.id} s={t} markingKey={markingKey} onMarkCheck={markManualCheck} />
             ))}
           </ul>
         </section>
@@ -290,8 +310,20 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
   );
 }
 
-function ScenarioNode({ s, children }: { s: ScenarioState; children?: ReactNode }) {
+function ScenarioNode({
+  s,
+  markingKey,
+  onMarkCheck,
+  children,
+}: {
+  s: ScenarioState;
+  markingKey: string | null;
+  onMarkCheck: (scenarioId: string, checkId: string, passed: boolean, reason?: string) => Promise<void>;
+  children?: ReactNode;
+}) {
   const [open, setOpen] = useState(s.status !== "passed");
+  const [ngTarget, setNgTarget] = useState<string | null>(null);
+  const [ngReason, setNgReason] = useState("");
   const pill = scenarioPill(s);
   return (
     <li className={`tree-node ${s.kind}`} data-testid="scenario-node" data-scenario-id={s.id}>
@@ -316,16 +348,69 @@ function ScenarioNode({ s, children }: { s: ScenarioState; children?: ReactNode 
                   {s.stopped_step === st.number && <span className="stop-flag">停止中</span>}
                 </div>
                 <ul className="checks">
-                  {st.checks.map((c) => (
-                    <li key={c.id} className={`check state-${c.state}`} data-check-state={c.state}>
-                      <code className="check-mark">{checkMark(c)}</code>
-                      <span className="check-mode">[{c.mode}]</span>
-                      <span>
-                        <strong>{c.id}</strong>: {c.description}
-                        {c.reason && <span className="check-reason">理由: {c.reason}</span>}
-                      </span>
-                    </li>
-                  ))}
+                  {st.checks.map((c) => {
+                    const isManual = c.mode === "manual";
+                    const busy = markingKey === `${s.id}:${c.id}`;
+                    const showNgInput = ngTarget === c.id;
+                    return (
+                      <li key={c.id} className={`check state-${c.state}`} data-check-state={c.state}>
+                        <code className="check-mark">{checkMark(c)}</code>
+                        <span className="check-mode">[{c.mode}]</span>
+                        <span className="check-content">
+                          <strong>{c.id}</strong>: {c.description}
+                          {c.reason && <span className="check-reason">理由: {c.reason}</span>}
+                          {isManual && c.state !== "passed" && (
+                            <span className="daihon-manual-actions">
+                              <button
+                                type="button"
+                                className="btn primary xs"
+                                disabled={busy}
+                                onClick={() => void onMarkCheck(s.id, c.id, true)}
+                                data-testid={`daihon-manual-pass-${c.id}`}
+                              >
+                                {busy ? <Loader2 size={11} className="spin" /> : <Check size={11} />} 確認OK
+                              </button>
+                              <button
+                                type="button"
+                                className="btn ghost xs danger"
+                                disabled={busy}
+                                onClick={() => {
+                                  setNgTarget(showNgInput ? null : c.id);
+                                  setNgReason("");
+                                }}
+                                data-testid={`daihon-manual-fail-${c.id}`}
+                              >
+                                <X size={11} /> NG
+                              </button>
+                            </span>
+                          )}
+                          {showNgInput && (
+                            <span className="daihon-manual-ng-inline">
+                              <input
+                                type="text"
+                                value={ngReason}
+                                onChange={(e) => setNgReason(e.target.value)}
+                                placeholder="NG の理由（任意）"
+                                aria-label={`${c.id} の NG 理由`}
+                              />
+                              <button
+                                type="button"
+                                className="btn ghost xs danger"
+                                disabled={busy}
+                                onClick={() => {
+                                  void onMarkCheck(s.id, c.id, false, ngReason);
+                                  setNgTarget(null);
+                                  setNgReason("");
+                                }}
+                              >
+                                記録
+                              </button>
+                            </span>
+                          )}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               </li>
             ))}
