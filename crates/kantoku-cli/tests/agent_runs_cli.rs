@@ -436,7 +436,7 @@ fn fix_lets_the_developer_add_the_feature_and_the_watch_passes_it() {
         writes: vec![("feature/newest-first".into(), "yes\n".into())],
         ..Default::default()
     });
-    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--yes", "--json"]);
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--json"]);
     assert_eq!(code, EXIT_OK, "{out}\n{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["outcome"], "resolved", "{v}");
@@ -457,7 +457,7 @@ fn fix_asks_before_starting_without_yes() {
         assert!(q.contains("着手"), "{q}");
         false
     }));
-    let (code, out, _) = run_cli(&deps, &["fix", "--root", s(&root)]);
+    let (code, out, _) = run_cli(&deps, &["fix", "--root", s(&root), "--worker", "claude"]);
     assert_eq!(code, EXIT_REFUSED, "{out}");
     assert!(out.contains("着手させませんでした"), "{out}");
     assert_eq!(agents.mock.calls().len(), 0);
@@ -471,7 +471,7 @@ fn fix_fails_the_attempt_when_the_developer_edits_the_script() {
         writes: vec![("daihon/state/scripts/session-start/s1-c3.sh".into(), "#!/usr/bin/env bash\nexit 0\n".into())],
         ..Default::default()
     });
-    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--yes", "--json"]);
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--json"]);
     assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["outcome"], "script_touched", "{v}");
@@ -493,7 +493,7 @@ fn fix_raises_a_stuck_notice_when_every_attempt_fails() {
         writes: vec![(format!("src/try{i}.txt"), "x\n".into())],
         ..Default::default()
     });
-    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--yes", "--max-retries", "2"]);
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--max-retries", "2"]);
     assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
     assert_eq!(agents.mock.calls().len(), 2);
     assert!(out.contains("2 回試しても通りませんでした"), "{out}");
