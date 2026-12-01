@@ -1,7 +1,12 @@
 # Daihon × Kantoku 開発ワークフロー完全ガイド（Kantoku 1 窓口版）
 
-「**`xxx` という新しいプロダクトをゼロから 1 本作って試す**」ための最短・迷わない手順書です。  
-**ユーザーは Kantoku に 1 回話してプランを承認するだけ**。裏側で Daihon の初期化（`.daihon.toml` / `.gitignore`）とシナリオ・ト書き登録（`scenarios/*.md`）まで自動完結するため、`daihon register` との二重入力は不要です。
+新しいプロダクト `xxx` を 1 本作って試すまでの手順です。流れは 3 つだけです。
+
+1. **`sakka` で台本を書く**（ペルソナ・シナリオ・要件・手順。台本の中身を書くのは Sakka だけ）
+2. **`kantoku` が開発を動かし、見張る**（アプリ・CLI・デーモン。チェックの結果と根拠を台本の `state/` に書くのは Kantoku だけ）
+3. **`daihon status` で進み具合を見る**（人が実機で確かめた結果は `daihon check` かアプリのボタンで記録する）
+
+Kantoku は台本を Daihon の共通クレート `daihon-core` で直接読み書きします。**`daihon` コマンドは Kantoku の動作には要りません**（PATH に無くても、アプリ・CLI・デーモンのすべてが動きます）。`daihon` コマンドは、人が進み具合を見たり、形式を確かめたり、実機の確認を記録したりするときに使います。
 
 ---
 
@@ -9,190 +14,134 @@
 
 ```mermaid
 flowchart LR
-    U["ユーザー"] -->|"1. 要望・プラン承認 (1回話すだけ)"| K["Kantoku (俯瞰エージェント / macOSアプリ)"]
-    K -->|"2. 承認時に裏で自動 init & 台本登録"| D["Daihon (scenarios/*.md / .daihon)"]
-    K -->|"3. タスク自動委譲 & コピペ不要継続"| W["作業エージェント (claude / codex / agy)"]
-    W -->|"4. コード実装"| R["対象リポジトリ (~/projects/xxx)"]
-    D -->|"5. 別エージェント見張り / [DRIFT] 検知"| K
-    K -->|"6. 逸脱時に自動軌道修正"| W
-    D -->|"7. 全ステップ通過時のみ通知"| P["スマホ (ntfy)"]
-    K -->|"8. 使い方付き完了レポート"| U
+    U["ユーザー"] -->|"1. 対話で台本を書く"| S["Sakka（sakka write）"]
+    S -->|"中身: spec・ペルソナ・シナリオ"| D["台本 daihon/"]
+    U -->|"2. 要望・プラン承認"| K["Kantoku（アプリ / kantoku CLI / デーモン）"]
+    K -->|"3. タスクを任せる"| W["作業エージェント（claude / codex / agy）"]
+    W -->|"4. コードを書く"| R["対象リポジトリ"]
+    K -->|"5. 見張り: スクリプト → 判定 → 強いモデル"| D
+    U -->|"6. daihon status / 実機の確認"| D
 ```
 
-- **Kantoku（監督）**: 唯一の対話窓口。プランニング・作業エージェント委譲＆自律継続・**Daihon 自動初期化＆台本登録**・軌道修正・プロジェクト横断の記憶＆コンテキストグラフを担当。
-- **Daihon（台本）**: 独立して動くシナリオ管理・検証ハーネス。Kantoku から自動生成された `scenarios/*.md` をそのまま `daihon tui` / `daihon watch` / `daihon fix` で扱える。
+| 役 | やること | 台本に書くもの |
+| --- | --- | --- |
+| Sakka | 対話で台本を書く・直す・相談する | 中身（`spec.md`・`personas/`・`scenarios.md`・`scenarios/`） |
+| Kantoku | プラン・作業エージェントへの委譲・見張り・修正ループ・通し稽古・知らせ | 状態（`state/` のチェックの結果と根拠） |
+| Daihon | 台本の形式と進み具合（`daihon-core` と `daihon` コマンド） | 人の確認（`daihon check` は `by: human`） |
+| 作業エージェント・Yakusha | コードを書く・ペルソナとして試す | 書かない |
 
 ---
 
-## 1. 初回だけの準備（マシンで 1 回だけ）
+## 1. 初回だけの準備
 
-### 1-1. `daihon` とスマホ通知（任意）の確認
+### 1-1. Kantoku を入れる
 ```bash
-daihon --version
-
-# スマホ通知（ntfy）を使う場合：~/.zshrc に追加して疎通テスト
-export DAIHON_NTFY_TOPIC="your-private-topic"
-daihon notify test
+cd ~/kantoku
+npm install
+npm run tauri build -- --bundles app       # target/release/bundle/macos/Kantoku.app
+cargo install --path crates/kantoku-cli    # 画面なしの kantoku コマンド
 ```
 
-### 1-2. `Kantoku.app` の起動と設定確認
+### 1-2. Sakka を入れる
+Sakka の README の手順で `sakka` を入れ、対象リポジトリでエージェントにスキルを入れます。
 ```bash
-open ~/kantoku/target/release/bundle/macos/Kantoku.app
+sakka install --target claude   # Claude Code（codex・agy も選べる）
 ```
-左サイドバー **「設定」** を 1 度だけ確認します（既定のままでも動きます）：
-- **俯瞰エージェントの脳**: `ローカル CLI`（既定: `claude --model opus --effort high`）※ Anthropic / OpenAI API キー方式も選択可
-- **Daihon 設定**:
-  - **プラン承認時に Daihon を自動初期化・台本へ自動登録する**: **ON（既定）**
-  - **プラン完了後に `daihon watch` を自動実行する**: 必要に応じて ON
 
----
-
-## 2. Step 1：新プロダクト `xxx` の空リポジトリを作る（2 コマンドだけ）
-
+### 1-3. 見張りの強いモデル
+見張りの 3 段目（初めて確かめるチェック、古くなったスクリプトの作り直し、判定が迷ったとき）はエージェントの CLI を使います。
 ```bash
-mkdir -p ~/projects/xxx && cd ~/projects/xxx
-git init
+export KANTOKU_STRONG_MODEL=claude   # claude（既定）・codex・agy・none
 ```
+`none` か `kantoku watch --no-model` なら、モデルを一切呼ばずにスクリプトの再実行だけで確かめます。
 
-**これだけです！**（`daihon init` も `daihon register` も事前に打つ必要はありません）
-
-> [!TIP]
-> もし **Claude Code や Antigravity を別ターミナルからも直接触る予定** があるなら、お好みで連携フックだけ入れておいても OK です（Kantoku だけで回すなら不要）：
-> ```bash
-> daihon init-integration claude
-> daihon init-integration agy
-> ```
+### 1-4. アプリの設定（既定のままでも動きます）
+- **俯瞰エージェントの脳**: ローカル CLI（既定）か API キー
+- **Daihon**: 「プラン承認時に Daihon を自動初期化・台本へ自動登録する」（v1 の台本と台本の無いリポジトリだけ。v2 の台本には足さず、合うシナリオがあれば紐づけるだけ）、「自律実行の完了後に見張りを自動で走らせる」
+- **通知（ntfy）**: 1 つのトピックで、俯瞰エージェントの質問・パーツのレビュー待ち・見張りでシナリオが通ったことをスマホに知らせる
 
 ---
 
-## 3. Step 2：Kantoku に `xxx` を登録 → 1 回話して承認するだけ！
-
-### 3-1. プロジェクトを登録
-1. Kantoku の左サイドバー・プロジェクト欄の **「+」** をクリック。
-2. 以下を入力して作成：
-   - **プロジェクト名**: `xxx`
-   - **ローカルパス**: `~/projects/xxx`（フルパス）
-
-### 3-2. 俯瞰エージェントとプランニング
-1. **「俯瞰チャット」** で作りたいものを自然言語で伝える（`Enter` 送信 / `Shift+Enter` 改行 / 日本語 IME 変換中は誤送信なし）：
-   > 例：「名前を渡すと挨拶を返す CLI ツール `xxx` を作りたい。まず方針とステップを決めよう」
-2. 即実装せず、**プラン承認カード** が返ってきます：
-   - 実装方針・ステップ一覧・各ステップの担当エージェント（`claude` / `codex` / `agy`）と選定理由・検証コマンド
-   - カード下部に **`承認すると Daihon 台本へ自動登録されます（daihon register 不要）`** と表示されます
-3. チャットで方針を微調整し、納得したら **「承認して自律開発を開始」** をクリック！
-
-### 3-3. 承認後に裏で自動実行されること（放置 OK）
-1. **Daihon 自動初期化**: `~/projects/xxx` に `.daihon.toml`・`scenarios/` が無ければ自動で作成し、`.gitignore` に `.daihon/` を重複なく追記（既存設定は上書きしません）。
-2. **台本自動登録**:
-   - **1 本目のプラン** → 本筋シナリオ（`P0`）として `scenarios/01-<id>.md` を生成し、`daihon validate` で形式保証。
-   - **2 本目以降の追加要望プラン** → 既存ファイルを 1 バイトも壊さず、自動的に **ト書き（`kind: togaki`, `P1`）** として `scenarios/02-<id>.md` をぶら下げます。
-   - チャットに折りたたまれたログ「`Daihon 台本へ自動登録しました`」が出て、カードが **`Daihon 連携済み: <id>`** に切り替わります。
-3. **コピペ不要の自律継続＆軌道修正**:
-   - ステップごとに適切な作業エージェント（`claude` / `codex` / `agy`）へ自動委譲し、結果を要約して次ステップへ自動継続。
-   - 計画外ファイル変更・エラー停滞・Daihon の `[DRIFT]` 警告を検知したら、自動で軌道修正指示を出して再試行。
-4. **検証＆完了レポート**:
-   - 全ステップ完了後に検証コマンドを実実行し、**完了レポートカード**（概要・実行確認済みの起動コマンド・具体的な使い方）が届きます。
-
----
-
-## 4. Step 3：進捗・グラフ・追加要件の確認（Kantoku でも `daihon tui` でも OK）
-
-### 4-1. Kantoku の画面で俯瞰する
-- **「Daihon＆作業状況」**: 自動登録されたシナリオ→ト書きツリー、各チェックの `[x]`/`[!]`/`[ ]`、`[DRIFT]` 警告、作業エージェント履歴（`worker_runs`）、**「今すぐ daihon watch」** ボタン。
-- **「コンテキストグラフ」**: `Project` / `Decision` / `Term` / `DaihonScenario` の 4 種別ノードと関連エッジをズーム・パン・フィルタ・検索・隣接強調＆クリックでのホップ移動で探索。
-
-### 4-2. ターミナルの `daihon tui` を横に開いて見る・手動チェックする
-Kantoku が作った `scenarios/*.md` は純粋な Daihon 形式なので、そのまま `daihon` の全機能が使えます：
+## 2. 台本を書く（`sakka`）
 
 ```bash
-cd ~/projects/xxx
-
-# TUI で一覧・優先度変更・ト書き追加・手動チェック消化
-daihon tui
-
-# 見張りを今すぐ 1 回（台本を daihon-core で読み、[auto] のチェックを 3 段で確かめて state/ に記録）
-kantoku watch --root . --once
-kantoku watch --root . --once --no-model --json   # モデルを呼ばず、スクリプトの再実行だけ
-
-# 長時間開発の裏見張り（任意）：Kantoku のデーモン 1 本が引き受けます
-kantoku daemon start                       # アプリの「デーモン実行」と同じ 1 本のデーモン
-kantoku watch --root . --interval 15m      # 定期の見張りをデーモンに登録（1m 以上。--no-model も可）
-kantoku status --root .                    # 見張りの状況
-kantoku watch --root . --stop              # 停止
+mkdir -p ~/projects/xxx && cd ~/projects/xxx && git init
+sakka write --root .            # 対話で daihon/ を作る（台本があれば追加・変更）
+sakka summary                   # 今回足した・変えたシナリオ
+daihon validate                 # 形式チェック（daihon が無ければ sakka validate）
+git add daihon && git commit -m "台本を書く"
 ```
 
-> `kantoku` は画面なしの CLI です（`cargo install --path crates/kantoku-cli`）。アプリがなくても、Ubuntu などコードのある機械で同じように動きます。旧来の `daihon watch --background` の常駐は、この Kantoku のデーモンに一本化していきます。
->
-> 見張りの 3 段構え: (1) `state/scripts/<シナリオ>/<チェック>.sh` の再実行（モデルなし。0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた）、(2) 判定モデル（`.kantoku/judge.toml`）、(3) 強いモデル（初回・古いスクリプト・判定が弱いとき・失敗の診断だけ。`KANTOKU_STRONG_MODEL=claude|codex|agy|none`）。強いモデルが残したスクリプトは Kantoku が走らせてから `by: script` で記録します。作業エージェントは台本（中身も `state/` も）を変えられず、変えたパーツは統合されません。旧来の `daihon watch` は `kantoku watch --runner daihon-cli` で呼べます。
-
-### 4-3. 追加条件（ト書き）を後から足したいとき
-どちらから足しても OK です（両方同じ `scenarios/` に統一されます）：
-- **Kantoku から（おすすめ・実装まで一貫）**: 俯瞰チャットで「遅延を 50ms 以内にしたい」等と伝えてプラン承認 → 自動でト書き登録＋そのまま実装！
-- **Daihon TUI から（先に要件だけメモしたいとき）**: `daihon tui` で親シナリオにカーソルを合わせて **`t`** キー → 自然言語で入力！
+あとから 1 行だけ足すなら `sakka add "<要望>"`、先行調査の結果や発見を踏まえて相談するなら `sakka consult --spike <id>`／`sakka consult --finding <id>` です。
 
 ---
 
-## 5. Step 4：完成確認 → 実機ドッグフーディング → 手動チェック完了
+## 3. Kantoku で動かす（アプリ）
 
-1. Kantoku の **完了レポートカード** の起動コマンドをワンクリックコピーして実機で試す。
-2. 実機で問題なければ、`cd ~/projects/xxx && daihon tui` を開く：
-   - 対象シナリオを選んで **`m`** キー（未確認 `[manual]` チェックへ即ジャンプ）
-   - **`j` / `k`** で項目移動 → **`Space` / `x`** で `[x]` に切り替え（NG なら `!`、戻すなら `u`）
-3. 全項目が通ると `[PASS]` になり、`DAIHON_NTFY_TOPIC` 設定済みならスマホに完了通知が届きます。
-
----
-
-## 6. Step 5：別プロダクト `yyy` を作るときの横断記憶＆Q&A
-
-`xxx` での対話・設計決定・用語は Kantoku の SQLite（`~/Library/Application Support/com.kantoku.desktop/kantoku.db`）に永続化されています。
-
-1. `yyy` を作成・選択して作業している最中でも、**「俯瞰チャット」** でそのまま質問できます：
-   - 「`xxx` プロジェクトの `〇〇` ってどういう意味だっけ？」
-   - 「`xxx` で DB 選定どう決めたっけ？」
-2. いま作業中の `yyy` のプランや文脈を汚さず、**意味・出典プロジェクト・背景文脈** を出典カード付きで回答します（未記録のことは捏造せず「見つからない」と返答）。
-3. **「記憶＆用語」** 画面から設計判断（ADR）や用語を手動追記・横断検索することもできます。
+1. 左のプロジェクト欄の **「+」** で、名前とローカルパス（`~/projects/xxx` のフルパス）を登録します。
+2. **俯瞰チャット** で作りたいものを伝えます。決めるべき分かれ道があれば先に質問が来て、なければプランの承認カードが出ます。
+3. 承認すると、パーツごとに作業エージェントへ任せ、検証し、統合します。統合しただけでは「できること」は「検証待ち」のままで、見張りが確かめて初めて「通った」になります（Daihon が正本）。
+4. **「Daihon＆作業状況」** の画面で進み具合を見ます。
+   - **今すぐ見張りを走らせる**: CLI・デーモンと同じ見張り（`daihon-core` で台本を読み、3 段で確かめて `state/` に記録）をアプリの中で 1 回走らせます。結果はチェックごとに出ます。
+   - 未検証・更新済みのシナリオがあると、プロジェクトを開いたときに裏で自動で見張ります（前回からコードが変わっていなければ飛ばします）。
+   - v2 の台本では、シナリオの 1 行・優先度・ペルソナ・チェックの進み具合・チェックごとの根拠（誰が何を根拠に付けたか）・依存待ち・見送り（理由つき）が出ます。
+   - `[manual]` のチェックには **確認OK／NG** のボタンが出ます。押すと `by: human` で台本に記録されます（`daihon check` と同じ）。
 
 ---
 
-## 7. （参考）Daihon を単体で使いたい場合
-
-Kantoku を使わずターミナル（Claude Code / Codex / Antigravity）だけで開発するときは、従来どおり Daihon 単体で完結します：
+## 4. 見張る（画面なしの CLI・デーモン）
 
 ```bash
-cd ~/projects/my-cli
-daihon init --register agy --developer claude --watcher codex
-daihon init-integration claude
-daihon register --priority P0 "一番試したい使い方"
-daihon togaki "あとから足したい条件"
-daihon tui        # 状況確認・優先度変更・ト書き追加・手動チェック
-daihon watch      # 独立エージェントで見張り実行
-daihon fix        # 停止ステップからタスク起票 → 開発役 → 再見張り
+kantoku watch --root ~/projects/xxx --once            # 1 回だけ
+kantoku watch --root ~/projects/xxx --once --no-model # モデルを呼ばない
+kantoku watch --root ~/projects/xxx --interval 15m    # 定期（デーモンが動いていれば引き受ける）
+kantoku watch --root ~/projects/xxx --stop
+kantoku status --root ~/projects/xxx
+kantoku daemon start                                   # プランの実行と定期の見張りを 1 本で
 ```
+
+- 見張りの状態は `<repo>/.kantoku/`（Git には入らない）、チェックの結果と根拠は台本の `state/` です。
+- アプリの見張りも同じ仕組みなので、`kantoku status` で「アプリ」が走らせた回も見えます。
 
 ---
 
-## 8. クイックチートシート
+## 5. 進み具合を見る・人が確かめる・直す
 
-### `daihon tui` キーバインド早見表
-| ペイン | キー | 操作 |
-| :--- | :--- | :--- |
-| **一覧** | `j` / `k`（`↑` / `↓`） | シナリオ／ト書き選択 |
-| | `0`〜`3` | 優先度を `P0`〜`P3` へ即変更・並び替え |
-| | `m` | 詳細ペインの未確認 `[manual]` 項目へ即ジャンプ |
-| | `t` / `n` | ト書き追加 / 新規シナリオ追加モーダル |
-| | `Tab` / `r` / `q` | ペイン切替 / 再読込 / 終了 |
-| **詳細** | `j` / `k`（`↑` / `↓`） | チェック項目選択（`▸` カーソル） |
-| | `Space` / `x` / `!` / `u` | 通過切替 / 失敗 / 未検証に戻す |
-| | `J` / `K`（`PgDn` / `PgUp`） | 自由スクロール |
+```bash
+daihon status                                     # 一覧・止まっている所・依存待ち
+kantoku manual --root .                           # 人の確認が要るチェック（操作と期待つき）
+daihon check <シナリオ> <チェック> --pass          # 実機で確かめた結果を記録（アプリのボタンでもよい）
+kantoku fix --root . --scenario <シナリオ>         # 落ちたチェックから起票 → 作業エージェント → 見張り直し
+kantoku rehearse --root . <シナリオ>               # Yakusha がペルソナとして目的まで辿り着けるか試す
+kantoku spike list                                 # 先行調査の問い・期限・結果
+```
 
-### トラブル時の確認先
-- **今一番直す場所**: `<repo>/.daihon/NEXT_TASK.md`
-- **見張り実行ログ**: `<repo>/.daihon/runs/*.json`
-- **レート制限等の中断ログ**: `<repo>/.daihon/aborts/*.json`（`status` / TUI に `[中断]` 表示）
-- **Kantoku DB**: `~/Library/Application Support/com.kantoku.desktop/kantoku.db`（テスト分離は `KANTOKU_DB_PATH`）
-- **Kantoku デーモン**: `kantoku daemon status`（ログは `~/Library/Application Support/com.kantoku.desktop/state/kantokud.log`、状態フォルダは `KANTOKU_STATE_DIR` で変更可）
-- **Kantoku の見張りの状態**: `kantoku status --root <repo>`（中身は `<repo>/.kantoku/watch/`。各回の結果は `watch/runs/*.json`、判定ログは `.kantoku/judge/log.jsonl`、チェックの結果と根拠は台本の `state/scenarios/<id>.json`）
-- **`.daihon.toml` のおすすめ追加設定（任意）**:
-  - `watcher_fallbacks = ["agy"]`（見張り役が上限到達したときの自動フォールバック）
-  - `[agents.extra_args] claude = ["--model", "opus", "--effort", "high"]`
-  - GUI アプリ時は `[environment] notes` にヘッドレス検証方針を記載
+見張りや通し稽古で見つかった「発見」は `state/findings/` に置かれます。台本に反映するかどうかは `sakka consult --finding <id>` で決めます。
+
+---
+
+## 6. 前の流れからの読み替え
+
+Daihon は「形式と進み具合」に絞られ、次のコマンドはなくなりました（打つと案内が出て終了コード 2）。
+
+| 前 | 今 |
+| --- | --- |
+| `daihon watch` | `kantoku watch`、アプリの「今すぐ見張りを走らせる」 |
+| `daihon watch --interval`・`daihon hook install` | `kantoku watch --interval 15m`（デーモンが引き受ける） |
+| `daihon fix` | `kantoku fix` |
+| `daihon register`・`daihon togaki` | `sakka add`、`sakka write` |
+| `daihon notify` | Kantoku の設定の通知（ntfy） |
+
+残っている `daihon` コマンドは `validate`・`status`・`context`・`check`・`approve`・`diff`・`spec`・`migrate`・`init` です。v1 の台本（`scenarios/*.md`）は Kantoku がそのまま読めます。v2 に移すときは `daihon migrate` を使います。
+
+---
+
+## 7. うまくいかないとき
+
+| 症状 | 見る所 |
+| --- | --- |
+| 見張りが「台本が見つかりません」 | `daihon/spec.md`（v2）か `scenarios/*.md`（v1）があるか、`.daihon.toml` の `script_dir` |
+| チェックが `needs_model` のまま | `KANTOKU_STRONG_MODEL` が `none` になっていないか、`--no-model` を付けていないか |
+| チェックが「この環境では実行できない」 | 再実行用スクリプトが終了コード 77 を返している（必要なコマンドが PATH に無いなど） |
+| 見張りが走らない・飛ばされる | `kantoku status --root .`（前回からのコード変更・別の見張りが実行中か）、アプリの「実行ログ」 |
+| 台本の形式エラー | `daihon validate`（または `sakka validate`） |

@@ -24,8 +24,8 @@ It also persists conversations, design decisions, and glossary terms across proj
 - **Pre-Plan Clarification Interview & Plan Assumptions**: Before drafting a plan, the overseer asks high-impact design questions (with selectable recommendations, custom input, or one-click skip) and persists your answers as architectural decisions. Minor assumptions are surfaced on the plan card before approval.
 - **Scenario → Parallel Parts Pipeline (`git worktree`)**: Automatically splits scenarios into any number of dependency-ordered parts, develops independent parts concurrently up to a configurable max worker count (`1–16`) inside isolated `git worktree` branches, runs per-part unit tests, supports optional per-part human approval/revision checkpoints, and runs integrated scenario verification after merging.
 - **Non-Blocking Blocker Questions**: If a worker gets genuinely blocked on a human decision, only that part pauses in `Needs Input` while independent peer parts keep progressing in parallel.
-- **Unified Two-Way Smartphone Notifications (`ntfy`)**: Configure `ntfy` once in Settings to receive pre-plan questions, part review alerts, and Daihon scenario pass notifications on your phone—and answer or approve directly by tapping action buttons or replying from the `ntfy` app.
-- **Daihon Alignment & Auto-Fix Loop**: Auto-initializes Daihon scenarios/togaki on plan approval, watches for `[DRIFT]` warnings, automatically triggers targeted fix rounds when checks fail, and keeps the Daihon view synced in the background.
+- **Unified Two-Way Smartphone Notifications (`ntfy`)**: Configure `ntfy` once in Settings to receive pre-plan questions, part review alerts, and "a scenario just passed" notices from the watch on your phone—and answer or approve directly by tapping action buttons or replying from the `ntfy` app.
+- **Daihon Alignment & Auto-Fix Loop**: Reads the Daihon script (v1 or v2) with Daihon's shared crate `daihon-core` — no `daihon` executable needed — runs its own watch (the same one as `kantoku watch`) after a plan and in the background, automatically triggers targeted fix rounds when checks fail, and keeps the Daihon view synced. On plan approval it can register the plan in a v1 script (a v2 script is only linked to a matching scenario; write scenarios with `sakka`).
 - **One Background Daemon & Live Agent Telemetry**: Optionally run plans inside a single background daemon (started by the app as `kantoku-app --daemon`, by the headless CLI as `kantoku daemon start`, or by `launchd`) so work continues even if you close the window. The same daemon also hosts periodic watches. Track every live agent/subagent instance and filter runtime logs per instance.
 - **Headless CLI (`kantoku`)**: Run the daemon and the watcher without the app (also on Linux machines without a screen). See [Headless CLI](#headless-cli-kantoku).
 - **Cross-Project Memory & Interactive Context Graph**: Local SQLite store with provenance-backed Q&A and an interactive SVG graph linking Projects, Decisions, Glossary Terms, and Daihon Scenarios.
@@ -34,7 +34,7 @@ It also persists conversations, design decisions, and glossary terms across proj
 
 - Desktop app: macOS 11+, Node.js 20+, Rust (stable, 1.89+), Xcode Command Line Tools
 - Headless CLI only: Rust (stable, 1.89+) on macOS or Linux
-- Local CLIs on your shell `PATH` (automatically discovered even when launched from Finder/Dock): `claude` (default overseer brain & worker), `codex`, `agy`, `daihon`
+- Local CLIs on your shell `PATH` (automatically discovered even when launched from Finder/Dock): `claude` (default overseer brain & worker), `codex`, `agy`. The `daihon` command is not needed to run Kantoku (use it to look at progress: `daihon status`).
 - Or an Anthropic / OpenAI API key (configured in **Settings** or via `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
 
 ## Getting Started
@@ -87,7 +87,7 @@ kantoku status --root ~/projects/xxx [--json]
 - The daemon uses `--db` / `--state-dir`, else `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`, else the desktop app's database, so on macOS the CLI and the app share one daemon. On Linux the default database is `$XDG_DATA_HOME/kantoku/kantoku.db`.
 - `kantoku watch` keeps its state in `<repo>/.kantoku/` (the folder ignores itself in Git). It skips a run when the code has not changed since the last completed watch (`--force` runs anyway), and never runs two watches on one repository at once. With `--interval`, a running daemon takes the periodic watch over; otherwise the loop runs in the foreground (`--foreground` forces this).
 - The watch reads the repository's Daihon script (v2 `daihon/`, or v1 `scenarios/`) with Daihon's shared crate `daihon-core` and verifies the `[auto]` checks of the scenarios that can be worked on (dependencies met, not declined, detailed), in three tiers: (1) re-run `state/scripts/<scenario>/<check>.sh` without a model (exit 0 passed, 77 cannot run here, else failed); (2) the judge model (`kantoku-judge`, `<repo>/.kantoku/judge.toml`; the built-in heuristic by default); (3) the strong model (an agent CLI, `KANTOKU_STRONG_MODEL=claude|codex|agy|none`) for first-time checks, stale scripts, unsure judges and failure diagnosis — it leaves a re-run script that Kantoku runs itself before recording. Each result is written with its evidence (`by: script` / `judge` / `model`) to the script's `state/`; the watch writes nothing else but `.kantoku/`. `[manual]` checks are for people only.
-- `--no-model` calls no model; checks that need one are reported as `needs_model` and left unchanged. `--json` prints each check's result (`passed`, `failed`, `skipped`, `needs_model`, `stale_script`, `kept`), `model_calls`, and `skipped_run: true` when the code was unchanged (changes under the v2 `state/` and `.kantoku/` do not count; edits to the script's content do). `--runner daihon-cli` still runs the old `daihon watch` CLI (newer Daihon releases no longer have `watch`; this runner will be removed).
+- `--no-model` calls no model; checks that need one are reported as `needs_model` and left unchanged. `--json` prints each check's result (`passed`, `failed`, `skipped`, `needs_model`, `stale_script`, `kept`), `model_calls`, and `skipped_run: true` when the code was unchanged (changes under the v2 `state/` and `.kantoku/` do not count; edits to the script's content do).
 - `kantoku daemon start` refuses to start a second daemon. `kantoku status --root R --json` shows the periodic watch (`periodic`: interval, next run, last run and whether the daemon ran it).
 - Work agents cannot mark checks: a part whose branch changes the script (content or `state/`) is not merged.
 - `launchd` paths can be redirected for sandboxes and tests: `KANTOKU_LAUNCH_AGENTS_DIR`, `KANTOKU_LAUNCHD_LABEL`, `KANTOKU_LAUNCHCTL` (`none` disables `launchctl`).
@@ -100,7 +100,7 @@ kantoku status --root ~/projects/xxx [--json]
 | **Parts Board** | Visual dashboard for parallel part development: 3-stage pipeline progress, concurrency meter, wave-grouped and Kanban status views, per-part unit test results, diff inspector modal, inline approval/revision feedback, and inline blocker question replies. |
 | **Context Graph** | Interactive SVG graph (hierarchical + force layout) visualizing Projects, Decisions, Terms, and Daihon Scenarios (`PASS` / `FAIL` / `BLOCKED` / `DRIFT`), with pan/zoom, filters, keyword search, and a detail inspector. |
 | **Memory** | Cross-project search with provenance, architectural decision (ADR) list, project glossary, and manual entry forms. |
-| **Daihon & Workers** | Scenario → Togaki tree with per-check `[x]` / `[!]` / `[ ]` status, drift banners, top stopped check, manual `daihon watch` trigger, recent `worker_runs`, and plan history. |
+| **Daihon & Workers** | Scenario tree with per-check `[x]` / `[!]` / `[ ]` status. For a v2 script: each scenario's line, priority, personas, check progress, the grounds of each check (who recorded it and on what evidence), dependencies still waited for, and declined scenarios with their reasons. **Run the watch now** (Kantoku's own watch, results per check), `[manual]` OK / NG buttons (recorded `by: human`), drift banners, recent `worker_runs`, and plan history. |
 | **Settings** | Configure the overseer brain (local CLI / Anthropic API / OpenAI API / deterministic), worker CLIs & models, in-app vs. `launchd` daemon execution, parallel-parts defaults, Daihon integration, and unified `ntfy` smartphone notifications with test push. |
 
 Light and dark themes automatically follow macOS appearance.
@@ -152,11 +152,16 @@ kantoku watch --root . --once --rehearse                                   # reh
 
 ## Daihon & `ntfy` Integration
 
-[Daihon](https://github.com/maromocooo/Daihon) is a scenario-driven development harness whose scenarios live in `scenarios/*.md` and state in `.daihon/`.
+[Daihon](https://github.com/maromocooo/Daihon) defines the script format (v2 `daihon/`, or v1 `scenarios/*.md`) and progress. The flow is:
 
-- On plan approval, Kantoku can auto-initialize Daihon and register the plan as a scenario or Togaki (without overwriting existing configs).
-- During execution and completion, Kantoku checks Daihon status/drift warnings and automatically runs watch → fix → re-watch loops until checks pass.
-- In **Settings → Notifications (`ntfy`)**, configure one topic (shared with `DAIHON_NTFY_TOPIC`) to receive both Kantoku questions/part reviews and Daihon scenario pass notifications on your phone, with two-way reply support.
+1. **Write the script with `sakka`** (`sakka write --root .`): personas, scenarios, requirements and steps.
+2. **Kantoku runs and watches the development** (app, `kantoku` CLI, daemon). It reads and records the script through the shared crate `daihon-core`; the `daihon` executable is not needed and never run.
+3. **Look at progress with `daihon status`**; record checks people verified with `daihon check` or the app's OK / NG buttons.
+
+- On plan approval, Kantoku can set up a v1 script and register the plan as a scenario or Togaki (without overwriting existing files). A v2 script belongs to Sakka: Kantoku only links the plan to a matching scenario.
+- After a plan, and in the background when scenarios are new or edited, Kantoku runs its own watch and the watch → fix → re-watch loop until checks pass. Integrating a part alone never marks a capability passed; only the watch does.
+- In **Settings → Notifications (`ntfy`)**, configure one topic (shared with `DAIHON_NTFY_TOPIC`) to receive Kantoku questions, part reviews and "scenario passed" notices from the watch on your phone, with two-way reply support.
+- Step-by-step guide (Japanese): [docs/daihon-kantoku-workflow.md](docs/daihon-kantoku-workflow.md).
 
 ## Development
 
