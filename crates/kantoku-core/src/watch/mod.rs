@@ -219,6 +219,7 @@ pub struct WatchReport {
 /// Result of one [`Watcher::tick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TickOutcome {
     Ran { report: WatchReport },
     /// The code is unchanged since the last completed run of this target.

@@ -526,10 +526,11 @@ fn scenario_title(plan: &Plan) -> String {
         .unwrap_or_else(|| format!("Kantoku プラン {}", short_plan_id(&plan.id)))
 }
 
+/// v1 steps for daihon-core's scaffold: (step title, (mode, check id, text)).
+type V1Steps = Vec<(String, Vec<(Mode, String, String)>)>;
+
 /// Approved capability items as one v1 step of check lines.
-fn capability_steps(
-    capabilities: &[crate::orchestrator::capabilities::CapabilityItem],
-) -> Vec<(String, Vec<(Mode, String, String)>)> {
+fn capability_steps(capabilities: &[crate::orchestrator::capabilities::CapabilityItem]) -> V1Steps {
     let mut checks = Vec::new();
     let mut next_idx = 1usize;
     for cap in capabilities {

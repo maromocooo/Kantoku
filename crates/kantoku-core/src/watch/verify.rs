@@ -123,9 +123,9 @@ impl CoreWatchRunner {
     fn judge_for(&self, root: &Path, notes: &mut Vec<String>) -> (Arc<dyn Judge>, bool, Thresholds) {
         if let Some((j, is_model, t)) = &self.judge {
             if self.no_model && *is_model {
-                return (heuristic_judge(&JudgeConfig::default()), false, t.clone());
+                return (heuristic_judge(&JudgeConfig::default()), false, *t);
             }
-            return (j.clone(), *is_model, t.clone());
+            return (j.clone(), *is_model, *t);
         }
         let mut cfg = match JudgeConfig::load_for_root(root) {
             Ok(c) => c,
@@ -147,11 +147,11 @@ impl CoreWatchRunner {
         match kantoku_judge::build_judge(&cfg) {
             Ok(j) => {
                 let model = is_model(&cfg);
-                (Arc::from(j), model, cfg.thresholds.clone())
+                (Arc::from(j), model, cfg.thresholds)
             }
             Err(e) => {
                 notes.push(format!("判定モデルを組み立てられないため、決め打ちの判定を使います: {e}"));
-                (heuristic_judge(&cfg), false, cfg.thresholds.clone())
+                (heuristic_judge(&cfg), false, cfg.thresholds)
             }
         }
     }
