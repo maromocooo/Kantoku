@@ -7594,3 +7594,61 @@ input[type="radio"] {
   font-size: 11.5px;
   gap: 4px;
 }
+
+.active-agent-activity {
+  margin: 4px 0 0;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.active-agent-activity.is-quiet {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-elev));
+}
+
+.active-agent-last-time {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+
+.active-agent-activity.is-quiet .active-agent-last-time {
+  color: color-mix(in srgb, var(--warn) 85%, var(--text));
+}
+
+.active-agent-last-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+  font-family: var(--mono);
+}
+
+.stale-daemon-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 20px 10px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--border));
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg-elev));
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.daemon-pill.warn {
+  background: color-mix(in srgb, var(--warn) 18%, var(--bg-elev));
+  color: color-mix(in srgb, var(--warn) 85%, var(--text));
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--border));
+}

@@ -48,6 +48,10 @@ pub struct DaemonStatus {
     pub binary_path: Option<String>,
     pub running_plans: Vec<String>,
     pub last_error: Option<String>,
+    /// True when the running daemon was launched from an older binary than the
+    /// current desktop app (e.g. after rebuilding `Kantoku.app`).
+    #[serde(default)]
+    pub stale_binary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +81,8 @@ pub enum DaemonResponse {
         version: String,
         db_path: String,
         running_plans: Vec<String>,
+        #[serde(default)]
+        binary_mtime_secs: Option<u64>,
     },
     Status {
         pid: u32,
@@ -110,6 +116,23 @@ pub fn pid_path(state_dir: &Path) -> PathBuf {
 
 pub fn log_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOG_NAME)
+}
+
+/// Modification timestamp (Unix seconds) of the current executable, captured at
+/// process startup so a desktop app can detect when a running daemon came from
+/// an older build.
+pub fn current_binary_mtime_secs() -> Option<u64> {
+    let exe = std::env::current_exe().ok()?;
+    let mtime = std::fs::metadata(exe).ok()?.modified().ok()?;
+    mtime.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+pub fn is_daemon_binary_stale(daemon_mtime: Option<u64>, app_mtime: Option<u64>) -> bool {
+    match (daemon_mtime, app_mtime) {
+        (Some(d), Some(a)) => d != a,
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 pub fn launchd_plist_path() -> Option<PathBuf> {
@@ -283,6 +306,7 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
     );
 
     let db_str = db_path.to_string_lossy().into_owned();
+    let started_binary_mtime = current_binary_mtime_secs();
     let handle_conn = |mut stream: UnixStream| {
         // On macOS/BSD, accepted streams inherit non-blocking mode from the
         // listener; switch back to blocking I/O (bounded by RPC_TIMEOUT) so
@@ -303,6 +327,7 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
                 version: env!("CARGO_PKG_VERSION").into(),
                 db_path: db_str.clone(),
                 running_plans: state.running_plans(),
+                binary_mtime_secs: started_binary_mtime,
             },
             Ok(DaemonRequest::Status) => DaemonResponse::Status {
                 pid: std::process::id(),
@@ -419,8 +444,18 @@ impl DaemonClient {
     }
 
     pub fn ping(&self) -> Result<(u32, Vec<String>), String> {
+        let (pid, plans, _) = self.ping_detailed()?;
+        Ok((pid, plans))
+    }
+
+    pub fn ping_detailed(&self) -> Result<(u32, Vec<String>, Option<u64>), String> {
         match self.send(&DaemonRequest::Ping)? {
-            DaemonResponse::Pong { pid, running_plans, .. } => Ok((pid, running_plans)),
+            DaemonResponse::Pong {
+                pid,
+                running_plans,
+                binary_mtime_secs,
+                ..
+            } => Ok((pid, running_plans, binary_mtime_secs)),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }
@@ -645,9 +680,16 @@ pub fn inspect_status(state_dir: &Path, execution_mode: ExecutionMode) -> Daemon
     let binary_path = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
-    let (running, pid, running_plans, last_error) = match DaemonClient::new(state_dir).ping() {
-        Ok((pid, plans)) => (true, Some(pid), plans, None),
-        Err(_) => (false, None, Vec::new(), None),
+    let app_mtime = current_binary_mtime_secs();
+    let (running, pid, running_plans, stale_binary, last_error) = match DaemonClient::new(state_dir).ping_detailed() {
+        Ok((pid, plans, daemon_mtime)) => (
+            true,
+            Some(pid),
+            plans,
+            is_daemon_binary_stale(daemon_mtime, app_mtime),
+            None,
+        ),
+        Err(_) => (false, None, Vec::new(), false, None),
     };
     DaemonStatus {
         execution_mode,
@@ -661,7 +703,28 @@ pub fn inspect_status(state_dir: &Path, execution_mode: ExecutionMode) -> Daemon
         binary_path,
         running_plans,
         last_error,
+        stale_binary,
     }
+}
+
+/// If a daemon is running from an older binary AND has zero active plans,
+/// seamlessly restart it so newly built features (e.g. live raw logs, idle
+/// timeout) take effect immediately. Never interrupts running plans.
+pub fn restart_if_stale_and_idle(
+    binary: &Path,
+    db_path: &Path,
+    state_dir: &Path,
+    execution_mode: ExecutionMode,
+) -> bool {
+    let app_mtime = current_binary_mtime_secs();
+    let Ok((_, running_plans, daemon_mtime)) = DaemonClient::new(state_dir).ping_detailed() else {
+        return false;
+    };
+    if !is_daemon_binary_stale(daemon_mtime, app_mtime) || !running_plans.is_empty() {
+        return false;
+    }
+    let _ = stop_daemon(state_dir, execution_mode);
+    start_daemon(binary, db_path, state_dir, execution_mode).is_ok()
 }
 
 /// Spawn a detached `kantoku --daemon` process (independent of the desktop
@@ -853,5 +916,13 @@ mod tests {
         client.shutdown().unwrap();
         handle.join().unwrap();
         assert!(!socket_path(&state).exists(), "socket is removed on clean shutdown");
+    }
+
+    #[test]
+    fn stale_binary_detection_flags_older_or_legacy_daemons() {
+        assert!(!is_daemon_binary_stale(Some(1000), Some(1000)));
+        assert!(is_daemon_binary_stale(Some(1000), Some(2000)));
+        assert!(is_daemon_binary_stale(None, Some(2000)));
+        assert!(!is_daemon_binary_stale(None, None));
     }
 }

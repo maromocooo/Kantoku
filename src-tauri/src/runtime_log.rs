@@ -120,6 +120,7 @@ impl RuntimeLogBuffer {
         message: &str,
         elapsed: Option<Duration>,
     ) -> RuntimeLogEntry {
+        crate::active_agents::note_current_agent_activity(message);
         let scope = current_log_scope();
         self.push_with_scope(level, source, message, elapsed, scope)
     }

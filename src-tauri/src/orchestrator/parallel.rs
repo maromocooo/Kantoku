@@ -613,6 +613,12 @@ impl Orchestrator {
         let mut attempts = part.attempts;
 
         for round in 1..=max_rounds {
+            let task_label = format!(
+                "パーツ「{}」開発 ({}){}",
+                part.title,
+                part.part_key,
+                if round > 1 { format!(" [再試行 {round}]") } else { String::new() }
+            );
             if round > 1 {
                 attempts += 1;
                 let _ = self.mutate_part(plan_id, &part.part_key, |p| {
@@ -620,13 +626,10 @@ impl Orchestrator {
                     p.attempts = attempts;
                     p.assigned_agent = Some(worker.as_str().into());
                 });
+                guard.reset_attempt(worker.as_str(), format!("worker:{worker}"), task_label);
+            } else {
+                guard.update_task(task_label);
             }
-            guard.update_task(format!(
-                "パーツ「{}」開発 ({}){}",
-                part.title,
-                part.part_key,
-                if round > 1 { format!(" [再試行 {round}]") } else { String::new() }
-            ));
 
             let Some(runner) = self.workers.get(worker) else {
                 return PartWorkerOutcome::Failed(Box::new(PartFailed {
@@ -759,10 +762,8 @@ impl Orchestrator {
                     .clone()
                     .unwrap_or_else(|| tail_lines(&result.stderr, 10));
                 if round < max_rounds {
-                    retry_reason = Some(format!(
-                        "作業エージェント {worker} が異常終了しました (exit {:?}):\n{tail}",
-                        result.exit_code
-                    ));
+                    retry_reason = Some(build_retry_handoff_reason(worker, &result, &accumulated_changes));
+                    // On silent timeout, keep existing partial progress and allow routing to switch if another worker fits.
                     worker = router
                         .route(&RoutingInput {
                             title: &step.title,
@@ -774,8 +775,16 @@ impl Orchestrator {
                         .worker;
                     continue;
                 }
+                let reason_headline = if result.timed_out {
+                    format!(
+                        "作業エージェント {worker} が無応答タイムアウトで中断しました（{}）: {tail}",
+                        secs(took)
+                    )
+                } else {
+                    format!("作業エージェント {worker} が失敗しました (exit {:?}): {tail}", result.exit_code)
+                };
                 return PartWorkerOutcome::Failed(Box::new(PartFailed {
-                    error: format!("作業エージェント {worker} が失敗しました (exit {:?}): {tail}", result.exit_code),
+                    error: reason_headline,
                     verification_results: last_verifications,
                     worktree: Some(wt),
                     attempts,
@@ -1321,5 +1330,101 @@ fn reconstruct_worktree(root: &Path, part: &PartState) -> PartWorktree {
             base_commit: String::new(),
             isolated: false,
         }
+    }
+}
+
+/// Build a rich handoff note for the next retry attempt so partial files and
+/// findings from a timed-out or crashed run are reused instead of re-executed
+/// from scratch.
+fn build_retry_handoff_reason(
+    worker: WorkerKind,
+    result: &crate::workers::WorkerRunResult,
+    accumulated_changes: &[ChangedFile],
+) -> String {
+    let mut sections = Vec::new();
+    let took_secs = result.duration_ms / 1000;
+    if result.timed_out {
+        sections.push(format!(
+            "前回の作業エージェント ({worker}) は無応答タイムアウトにより中断されました（総経過 {took_secs} 秒）。"
+        ));
+    } else if let Some(err) = result.spawn_error.as_deref().filter(|s| !s.trim().is_empty()) {
+        sections.push(format!("前回の作業エージェント ({worker}) を起動できませんでした: {err}"));
+    } else {
+        sections.push(format!(
+            "前回の作業エージェント ({worker}) が異常終了しました (exit {:?}・経過 {took_secs} 秒)。",
+            result.exit_code
+        ));
+    }
+
+    if !accumulated_changes.is_empty() {
+        let mut files: Vec<String> = accumulated_changes
+            .iter()
+            .take(30)
+            .map(|c| format!("- {:?}: {}", c.change, c.path))
+            .collect();
+        if accumulated_changes.len() > 30 {
+            files.push(format!("- …ほか {} 件", accumulated_changes.len() - 30));
+        }
+        sections.push(format!(
+            "### この worktree に残っている前回の途中成果ファイル\n{}",
+            files.join("\n")
+        ));
+    }
+
+    let stdout_tail = tail_lines(&result.stdout, 14);
+    if !stdout_tail.trim().is_empty() {
+        let clipped: String = stdout_tail.chars().rev().take(1600).collect::<String>().chars().rev().collect();
+        sections.push(format!("### 前回の途中出力（末尾）\n{clipped}"));
+    }
+
+    let stderr_tail = tail_lines(&result.stderr, 8);
+    if !stderr_tail.trim().is_empty() {
+        sections.push(format!("### 前回の stderr（末尾）\n{stderr_tail}"));
+    }
+
+    if !accumulated_changes.is_empty() || !stdout_tail.trim().is_empty() || result.timed_out {
+        sections.push(
+            "**重要（途中引き継ぎ）**: この作業ディレクトリ（worktree）には前回の試行で作ったファイルや検証結果がそのまま残っています。\
+             同じ調査・実機実験・実装を最初からやり直さず、まず上記の既存ファイルと前回出力を確認したうえで、未完了の残り作業・ドキュメント・テストだけを仕上げて完了してください。"
+                .into(),
+        );
+    }
+
+    sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::FileChange;
+    use crate::workers::{WorkerMarkers, WorkerRunResult};
+
+    #[test]
+    fn retry_handoff_preserves_prior_stdout_and_changed_files_on_timeout() {
+        let res = WorkerRunResult {
+            worker: WorkerKind::Agy,
+            command: "agy ...".into(),
+            workdir: "/tmp/wt".into(),
+            success: false,
+            exit_code: None,
+            timed_out: true,
+            spawn_error: None,
+            stdout: "実験1完了\n--settings なら確認なしで Read が通ることを確認済み\n残り: docs を書くだけ".into(),
+            stderr: "root agent idle; waiting for 1 background task(s) to finish".into(),
+            changed_files: vec![],
+            duration_ms: 1_800_000,
+            started_at: "2026-12-01T13:06:42Z".into(),
+            finished_at: "2026-12-01T13:36:42Z".into(),
+            markers: WorkerMarkers::default(),
+        };
+        let changes = vec![ChangedFile {
+            path: "fixtures/claude/add-dir-prompt-default-no.txt".into(),
+            change: FileChange::Added,
+        }];
+        let msg = build_retry_handoff_reason(WorkerKind::Agy, &res, &changes);
+        assert!(msg.contains("無応答タイムアウト"), "{msg}");
+        assert!(msg.contains("fixtures/claude/add-dir-prompt-default-no.txt"), "{msg}");
+        assert!(msg.contains("--settings なら確認なしで Read が通る"), "{msg}");
+        assert!(msg.contains("最初からやり直さず"), "{msg}");
     }
 }

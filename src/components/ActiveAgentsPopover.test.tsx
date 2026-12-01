@@ -63,6 +63,30 @@ describe("ActiveAgentsPopover", () => {
     expect(onInspect).toHaveBeenCalledWith(sampleAgents[1]);
     expect(screen.queryByTestId("active-agents-popover")).toBeNull();
   });
+
+  it("shows live last-activity timestamp/message and highlights quiet agents", async () => {
+    const user = userEvent.setup();
+    const agents: ActiveAgent[] = [
+      {
+        ...sampleAgents[0],
+        last_activity_at: new Date(Date.now() - 5_000).toISOString(),
+        last_activity: "🔧 Bash: cargo test -p eddy-cli",
+      },
+      {
+        ...sampleAgents[1],
+        last_activity_at: new Date(Date.now() - 240_000).toISOString(),
+        last_activity: "実機プローブ待機中",
+      },
+    ];
+    render(<ActiveAgentsPopover agents={agents} onInspectLogs={vi.fn()} />);
+    await user.click(screen.getByTestId("active-agents-trigger"));
+    const rows = screen.getAllByTestId("active-agent-activity");
+    expect(rows[0]).toHaveTextContent(/最終活動 \d+s前/);
+    expect(rows[0]).toHaveTextContent("🔧 Bash: cargo test -p eddy-cli");
+    expect(rows[0]).not.toHaveClass("is-quiet");
+    expect(rows[1]).toHaveTextContent(/無出力/);
+    expect(rows[1]).toHaveClass("is-quiet");
+  });
 });
 
 describe("RuntimeLogDrawer non-overlapping role tabs & per-instance filtering", () => {

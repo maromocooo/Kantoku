@@ -433,13 +433,46 @@ pub fn run(spec: &CommandSpec, timeout: Duration) -> Result<ProcessOutput, Proce
     run_with_progress(spec, timeout, None, &mut |_| {})
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TimeoutPolicy {
+    /// Kill after a fixed total wall-clock duration regardless of activity.
+    WallClock(Duration),
+    /// Kill only if no stdout/stderr activity arrives for the given idle
+    /// window (`None` disables timeouts completely). Active processes that keep
+    /// emitting output are never killed for wall-clock duration.
+    Idle(Option<Duration>),
+}
+
 /// Like [`run`], but reports a [`ProcessProgress::Heartbeat`] every
-/// `heartbeat` (if given) and each stderr line as soon as it is written.
+/// `heartbeat` (if given) and each stdout / stderr line as soon as it is written.
 /// `on_progress` is called on the calling thread; the returned output is
-/// identical to [`run`] (stderr is still collected in full).
+/// identical to [`run`] (stdout and stderr are still collected in full).
 pub fn run_with_progress(
     spec: &CommandSpec,
     timeout: Duration,
+    heartbeat: Option<Duration>,
+    on_progress: &mut dyn FnMut(ProcessProgress),
+) -> Result<ProcessOutput, ProcessError> {
+    run_with_policy(spec, TimeoutPolicy::WallClock(timeout), heartbeat, on_progress)
+}
+
+/// Like [`run_with_progress`], but uses an **activity-based idle timeout**
+/// instead of a hard wall-clock limit: every stdout/stderr line resets the
+/// inactivity timer, so a long-running coding agent that is actively making
+/// progress is never killed mid-flight. Pass `None` for completely unlimited
+/// execution.
+pub fn run_with_idle_timeout(
+    spec: &CommandSpec,
+    idle_timeout: Option<Duration>,
+    heartbeat: Option<Duration>,
+    on_progress: &mut dyn FnMut(ProcessProgress),
+) -> Result<ProcessOutput, ProcessError> {
+    run_with_policy(spec, TimeoutPolicy::Idle(idle_timeout), heartbeat, on_progress)
+}
+
+fn run_with_policy(
+    spec: &CommandSpec,
+    timeout_policy: TimeoutPolicy,
     heartbeat: Option<Duration>,
     on_progress: &mut dyn FnMut(ProcessProgress),
 ) -> Result<ProcessOutput, ProcessError> {
@@ -526,8 +559,10 @@ pub fn run_with_progress(
     });
 
     let mut next_beat = heartbeat.map(|h| h.max(Duration::from_millis(10)));
-    let drain = |on_progress: &mut dyn FnMut(ProcessProgress)| {
+    let mut last_activity = started;
+    let drain = |on_progress: &mut dyn FnMut(ProcessProgress), last_activity: &mut Instant| {
         while let Ok((is_stderr, line)) = line_rx.try_recv() {
+            *last_activity = Instant::now();
             let elapsed = started.elapsed();
             if is_stderr {
                 on_progress(ProcessProgress::Stderr { line, elapsed });
@@ -538,7 +573,7 @@ pub fn run_with_progress(
     };
     let mut timed_out = false;
     let status = loop {
-        drain(on_progress);
+        drain(on_progress, &mut last_activity);
         if let (Some(due), Some(every)) = (next_beat, heartbeat) {
             let elapsed = started.elapsed();
             if elapsed >= due {
@@ -546,9 +581,14 @@ pub fn run_with_progress(
                 next_beat = Some(due + every.max(Duration::from_millis(10)));
             }
         }
+        let exceeded = match timeout_policy {
+            TimeoutPolicy::WallClock(limit) => started.elapsed() >= limit,
+            TimeoutPolicy::Idle(Some(limit)) => last_activity.elapsed() >= limit,
+            TimeoutPolicy::Idle(None) => false,
+        };
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= timeout => {
+            Ok(None) if exceeded => {
                 timed_out = true;
                 kill_group(child.id());
                 let _ = child.kill();
@@ -564,7 +604,7 @@ pub fn run_with_progress(
     }
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
-    drain(on_progress);
+    drain(on_progress, &mut last_activity);
     Ok(ProcessOutput {
         exit_code: if timed_out { None } else { status.and_then(|s| s.code()) },
         stdout,
@@ -626,6 +666,28 @@ mod tests {
         let out = run(&spec, Duration::from_millis(200)).unwrap();
         assert!(out.timed_out);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn idle_timeout_allows_long_active_process_but_kills_silent_hang() {
+        // Active process runs ~500ms total (longer than the 250ms idle limit) while
+        // printing a line every 100ms -> MUST succeed without being killed!
+        let active_spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("for i in 1 2 3 4 5; do echo tick-$i; sleep 0.1; done");
+        let active_out =
+            run_with_idle_timeout(&active_spec, Some(Duration::from_millis(300)), None, &mut |_| {}).unwrap();
+        assert!(active_out.success(), "active process must not be killed by idle timeout");
+        assert!(!active_out.timed_out);
+        assert!(active_out.stdout.contains("tick-5"));
+
+        // Silent hung process produces no output -> killed promptly after the idle limit.
+        let hung_spec = CommandSpec::new("sh").arg("-c").arg("echo started; sleep 30");
+        let started = Instant::now();
+        let hung_out =
+            run_with_idle_timeout(&hung_spec, Some(Duration::from_millis(200)), None, &mut |_| {}).unwrap();
+        assert!(hung_out.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

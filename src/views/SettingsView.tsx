@@ -535,12 +535,12 @@ export default function SettingsScreen({ api, onSaved }: Props) {
               </select>
             </label>
             <label>
-              <span>タイムアウト（秒）</span>
+              <span>無応答タイムアウト（秒・0で無制限）</span>
               <input
                 type="number"
-                min={10}
+                min={0}
                 value={b.cli_timeout_secs}
-                onChange={(e) => setBrain({ cli_timeout_secs: Number(e.target.value) || 0 })}
+                onChange={(e) => setBrain({ cli_timeout_secs: Math.max(0, Number(e.target.value) || 0) })}
               />
             </label>
             <p className="wide command-preview">
@@ -817,13 +817,13 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             </select>
           </label>
           <label>
-            <span>作業エージェントのタイムアウト（秒）</span>
+            <span>無応答タイムアウト（秒・出力中は上限なし／0で無制限）</span>
             <input
               type="number"
-              min={30}
+              min={0}
               aria-label="作業エージェントのタイムアウト（秒）"
               value={draft.workers.timeout_secs}
-              onChange={(e) => setWorkers({ timeout_secs: Number(e.target.value) || 0 })}
+              onChange={(e) => setWorkers({ timeout_secs: Math.max(0, Number(e.target.value) || 0) })}
             />
           </label>
         </div>
@@ -895,11 +895,36 @@ export default function SettingsScreen({ api, onSaved }: Props) {
               <span className={`daemon-pill ${daemon.installed ? "installed" : "off"}`} data-testid="daemon-installed-badge">
                 {daemon.installed ? "launchd 登録済み（ログイン時自動起動）" : "launchd 未インストール"}
               </span>
+              {daemon.running && daemon.stale_binary && (
+                <span className="daemon-pill warn" data-testid="daemon-stale-badge">
+                  古いバイナリで稼働中（再起動推奨）
+                </span>
+              )}
               {daemon.running && (
                 <span className="muted daemon-plans-count">実行中プラン: {daemon.running_plans.length} 件</span>
               )}
             </div>
             <div className="daemon-actions">
+              {daemon.running && daemon.stale_binary && (
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  disabled={daemonBusy !== null}
+                  onClick={() =>
+                    void runDaemonAction("start", async () => {
+                      await api.stopDaemon();
+                      return api.startDaemon();
+                    })
+                  }
+                >
+                  {daemonBusy === "start" ? (
+                    <Loader2 size={13} className="spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw size={13} aria-hidden="true" />
+                  )}
+                  最新バイナリで再起動
+                </button>
+              )}
               {!daemon.installed ? (
                 <button
                   type="button"

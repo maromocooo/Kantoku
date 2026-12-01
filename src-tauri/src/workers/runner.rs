@@ -234,7 +234,8 @@ fn execute_spec_streaming(
             logger.log(LogLevel::Warn, source, format!("stderr: {line}"), Some(elapsed));
         }
     };
-    match process::run_with_progress(spec, timeout, heartbeat, &mut on_progress) {
+    let idle_timeout = (!timeout.is_zero()).then_some(timeout);
+    match process::run_with_idle_timeout(spec, idle_timeout, heartbeat, &mut on_progress) {
         Ok(o) => {
             let (final_stdout, trailing) = parser.finalize(&o.stdout);
             let took = Duration::from_millis(o.duration_ms);
@@ -242,6 +243,18 @@ fn execute_spec_streaming(
                 if let StreamEvent::LogLine(msg) = ev {
                     logger.log(LogLevel::Info, source, msg, Some(took));
                 }
+            }
+            if o.timed_out {
+                logger.log(
+                    LogLevel::Error,
+                    source,
+                    format!(
+                        "無応答タイムアウト: {}s 間出力が途絶えたため中断しました（総経過 {}）",
+                        timeout.as_secs(),
+                        crate::runtime_log::secs(took)
+                    ),
+                    Some(took),
+                );
             }
             ExecOutcome {
                 command,

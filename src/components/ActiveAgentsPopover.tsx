@@ -30,6 +30,13 @@ function elapsedSince(startedAt: string, nowMs: number): string {
   return formatElapsed((nowMs - t) / 1000);
 }
 
+function quietSeconds(iso: string | null | undefined, nowMs: number): number | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return null;
+  return Math.max(0, Math.floor((nowMs - t) / 1000));
+}
+
 interface Props {
   agents: ActiveAgent[];
   onInspectLogs: (agent: ActiveAgent) => void;
@@ -124,6 +131,8 @@ export default function ActiveAgentsPopover({ agents, onInspectLogs }: Props) {
             <ul className="active-agents-list">
               {agents.map((a) => {
                 const role = ROLE_META[a.role] ?? { label: a.role, cls: "role-worker" };
+                const idleSec = quietSeconds(a.last_activity_at, now);
+                const isQuiet = idleSec !== null && idleSec >= 180;
                 return (
                   <li key={a.id} className="active-agent-row">
                     <div className="active-agent-top">
@@ -147,6 +156,21 @@ export default function ActiveAgentsPopover({ agents, onInspectLogs }: Props) {
                       {a.project_name && <span className="active-agent-project">{a.project_name}</span>}
                       <span>{a.task}</span>
                     </p>
+                    {(a.last_activity || idleSec !== null) && (
+                      <p
+                        className={`active-agent-activity${isQuiet ? " is-quiet" : ""}`}
+                        data-testid="active-agent-activity"
+                      >
+                        {idleSec !== null && (
+                          <span className="active-agent-last-time">
+                            {isQuiet
+                              ? `無出力 ${formatElapsed(idleSec)}`
+                              : `最終活動 ${formatElapsed(idleSec)}前`}
+                          </span>
+                        )}
+                        {a.last_activity && <span className="active-agent-last-msg">{a.last_activity}</span>}
+                      </p>
+                    )}
                     <div className="active-agent-actions">
                       <button
                         type="button"

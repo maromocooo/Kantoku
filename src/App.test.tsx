@@ -115,4 +115,33 @@ describe("App shell", () => {
       "途中で書いていた大事な要件メモ",
     );
   });
+
+  it("shows stale-daemon warning banner and lets user restart daemon in one click", async () => {
+    const { api } = fakeApi();
+    vi.spyOn(api, "getDaemonStatus").mockResolvedValue({
+      execution_mode: "daemon",
+      supported: true,
+      installed: true,
+      running: true,
+      pid: 62330,
+      socket_path: "/tmp/kantokud.sock",
+      plist_path: "/tmp/com.kantoku.daemon.plist",
+      log_path: "/tmp/kantokud.log",
+      binary_path: "/tmp/kantoku",
+      running_plans: [],
+      last_error: null,
+      stale_binary: true,
+    });
+    const stopSpy = vi.spyOn(api, "stopDaemon");
+    const startSpy = vi.spyOn(api, "startDaemon");
+    const user = userEvent.setup();
+
+    render(<App api={api} />);
+    const banner = await screen.findByTestId("stale-daemon-banner");
+    expect(banner).toHaveTextContent("古いバージョンの常駐デーモン");
+    await user.click(screen.getByTestId("restart-stale-daemon-btn"));
+    expect(stopSpy).toHaveBeenCalled();
+    expect(startSpy).toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByTestId("stale-daemon-banner")).not.toBeInTheDocument());
+  });
 });

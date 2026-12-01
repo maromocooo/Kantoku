@@ -44,7 +44,7 @@ impl CliCompleter {
             effort: b.cli_effort.clone(),
             permission_mode: b.cli_permission_mode.clone(),
             extra_args: b.cli_extra_args.clone(),
-            timeout: Duration::from_secs(b.cli_timeout_secs.max(1)),
+            timeout: Duration::from_secs(b.cli_timeout_secs),
             scratch_dir: std::env::temp_dir().join("kantoku-overseer-session"),
             logger: RuntimeLogger::disabled(),
             heartbeat: CLI_HEARTBEAT,
@@ -252,7 +252,8 @@ impl CliCompleter {
             }
         };
         let heartbeat = log.is_enabled().then_some(self.heartbeat);
-        let out = process::run_with_progress(&spec, self.timeout, heartbeat, &mut on_progress).map_err(|e| {
+        let idle_timeout = (!self.timeout.is_zero()).then_some(self.timeout);
+        let out = process::run_with_idle_timeout(&spec, idle_timeout, heartbeat, &mut on_progress).map_err(|e| {
             log.error(&source, format!("CLI を起動できません: {e}"));
             BrainError::Transport(e.to_string())
         })?;
@@ -261,11 +262,15 @@ impl CliCompleter {
             log.log(
                 LogLevel::Error,
                 &source,
-                format!("CLI タイムアウト: {}s で打ち切りました", self.timeout.as_secs()),
+                format!(
+                    "CLI 無応答タイムアウト: {}s 間出力が途絶えたため打ち切りました（総経過 {}）",
+                    self.timeout.as_secs(),
+                    secs(took)
+                ),
                 Some(took),
             );
             return Err(BrainError::Transport(format!(
-                "`{}` timed out after {}s",
+                "`{}` timed out after {}s of inactivity",
                 self.binary,
                 self.timeout.as_secs()
             )));
@@ -469,7 +474,7 @@ mod tests {
         assert!(c.complete("s", "u").is_err());
         let last = buffer.list().pop().unwrap();
         assert_eq!(last.level, LogLevel::Error);
-        assert!(last.message.starts_with("CLI タイムアウト"));
+        assert!(last.message.starts_with("CLI 無応答タイムアウト"));
     }
 
     #[test]

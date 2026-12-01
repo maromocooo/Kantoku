@@ -6,6 +6,7 @@ import {
   planDetails,
   tauriApi,
   type ActiveAgent,
+  type DaemonStatus,
   type KantokuApi,
   type PartState,
   type Project,
@@ -47,6 +48,8 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsView | null>(null);
+  const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
   const [activeAgents, setActiveAgents] = useState<ActiveAgent[]>([]);
   const [partsBadge, setPartsBadge] = useState<{ running: number; reviewPending: number }>({
     running: 0,
@@ -164,10 +167,15 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
     let cancelled = false;
     (async () => {
       try {
-        const [list, s] = await Promise.all([api.listProjects(), api.getSettings().catch(() => null)]);
+        const [list, s, d] = await Promise.all([
+          api.listProjects(),
+          api.getSettings().catch(() => null),
+          api.getDaemonStatus().catch(() => null),
+        ]);
         if (cancelled) return;
         setProjects(list);
         setSettings(s);
+        setDaemonStatus(d);
         const current = list.find((p) => p.id === s?.settings.current_project_id) ?? list[0] ?? null;
         if (current) {
           setProjectId(current.id);
@@ -257,6 +265,20 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
     [chatDraftKey],
   );
 
+  async function restartStaleDaemon() {
+    setRestartingDaemon(true);
+    setError(null);
+    try {
+      await api.stopDaemon();
+      const next = await api.startDaemon();
+      setDaemonStatus(next);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRestartingDaemon(false);
+    }
+  }
+
   const connection: "online" | "offline" | "mock" = api.mode === "mock" ? "mock" : settings ? "online" : "offline";
   const badge = brainLabel(settings);
 
@@ -305,6 +327,24 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
           <p className="preview-banner" role="note">
             ブラウザプレビュー中です（Tauri 外のためデモデータで動作しています）。
           </p>
+        )}
+        {daemonStatus?.running && daemonStatus.stale_binary && (
+          <div className="stale-daemon-banner" role="status" data-testid="stale-daemon-banner">
+            <span>
+              {daemonStatus.running_plans.length > 0
+                ? `古いバージョンの常駐デーモン（PID ${daemonStatus.pid ?? "-"}）が実行中プランを継続中です。完了後に再起動すると生ログ配信・無応答タイムアウトが有効になります。`
+                : `古いバージョンの常駐デーモン（PID ${daemonStatus.pid ?? "-"}）が稼働中です。最新バイナリへ再起動すると生ログ配信・無応答タイムアウトが有効になります。`}
+            </span>
+            <button
+              type="button"
+              className="btn primary sm"
+              disabled={restartingDaemon}
+              onClick={() => void restartStaleDaemon()}
+              data-testid="restart-stale-daemon-btn"
+            >
+              {restartingDaemon ? "再起動中…" : "最新バイナリで再起動"}
+            </button>
+          </div>
         )}
         {error && (
           <p className="banner error" role="alert">

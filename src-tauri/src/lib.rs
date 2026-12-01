@@ -110,6 +110,20 @@ pub fn run() {
                 }));
             }
             app.manage(state);
+            {
+                let db_for_refresh = db.clone();
+                let state_dir_for_refresh = state_dir.clone();
+                std::thread::spawn(move || {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = daemon::restart_if_stale_and_idle(
+                            &exe,
+                            &db_for_refresh,
+                            &state_dir_for_refresh,
+                            settings::ExecutionMode::Daemon,
+                        );
+                    }
+                });
+            }
             commands::spawn_daemon_event_bridge(app.handle().clone(), state_dir, logs, local_agents, daemon_agents);
             commands::spawn_ntfy_reply_poller(app.handle().clone());
             Ok(())

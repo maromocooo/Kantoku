@@ -382,6 +382,8 @@ export interface DaemonStatus {
   binary_path: string | null;
   running_plans: string[];
   last_error: string | null;
+  /** True when the running daemon was started from an older Kantoku binary. */
+  stale_binary?: boolean;
 }
 
 export interface ChangedFile {
@@ -707,6 +709,8 @@ export interface ActiveAgent {
   task: string;
   runner_mode: "in_app" | "daemon" | string;
   started_at: string;
+  last_activity_at?: string | null;
+  last_activity?: string | null;
 }
 
 /** The app keeps at most this many runtime log entries. */

@@ -173,7 +173,7 @@ impl OrchestratorConfig {
             daihon_watch_after_plan: s.daihon_watch_after_plan,
             daihon_auto_sync: s.daihon_auto_sync,
             max_course_corrections: s.max_course_corrections,
-            worker_timeout: Duration::from_secs(s.workers.timeout_secs.max(1)),
+            worker_timeout: Duration::from_secs(s.workers.timeout_secs),
             verify_timeout: Duration::from_secs(s.verify_timeout_secs.max(1)),
             enabled_workers: s.workers.enabled.clone(),
             default_implementer: Some(s.workers.default_implementer),
