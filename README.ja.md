@@ -26,12 +26,14 @@
 - **非ブロッキングな実行中質問**：作業エージェントが人の判断なしに進められないときだけ該当パーツのみを「回答待ち」で一時停止し、独立した他パーツは裏で並列開発を継続します。
 - **Daihon ＆ Kantoku 統一の双方向スマホ通知（`ntfy`）**：設定画面で 1 つのトピックを設定するだけで、設計前の確認質問・パーツ確認待ち・Daihon の全ステップ通過通知がスマホへ届き、通知ボタンのタップや返信メッセージからそのまま回答・承認できます。
 - **Daihon 連携＆自動修正ループ**：プラン承認時の Daihon 自動初期化・台本登録、バックグラウンド自動見張り、ドリフト検知（`[DRIFT]`）、未達時の自動修正→再見張りループに対応しています。
-- **バックグラウンド常駐（デーモン）＆実行ログ可視化**：`launchd` による常駐実行（`kantoku --daemon`）を選べば、ウィンドウを閉じても自律開発が止まりません。稼働中の全エージェント／サブエージェント一覧と、インスタンス単位の実行ログフィルタを備えています。
+- **常駐デーモンは 1 本＆実行ログ可視化**：常駐実行を選べば、ウィンドウを閉じても自律開発が止まりません。デーモンはアプリからは `kantoku-app --daemon`、画面なしの CLI からは `kantoku daemon start`、`launchd` からも起動でき、どれも同じ 1 本のデーモンです。定期の見張りも同じデーモンが受け持ちます。稼働中の全エージェント／サブエージェント一覧と、インスタンス単位の実行ログフィルタを備えています。
+- **画面なしの CLI（`kantoku`）**：アプリなしでデーモンと見張りを動かせます（画面のない Linux マシンでも）。[画面なしの CLI](#画面なしの-clikantoku) を参照。
 - **プロジェクト横断記憶＆コンテキストグラフ**：SQLite に蓄積したプロジェクト・設計判断・用語・Daihon シナリオの繋がりをインタラクティブな SVG グラフで探索できます。
 
 ## 動作要件
 
-- macOS 11+、Node.js 20+、Rust（stable）、Xcode Command Line Tools
+- デスクトップアプリ：macOS 11+、Node.js 20+、Rust（stable、1.89 以上）、Xcode Command Line Tools
+- 画面なしの CLI だけ：Rust（stable、1.89 以上）。macOS でも Linux でも可
 - ローカル CLI（Finder／Dock 起動時もログインシェルの `PATH` を自動補完して探索します）：`claude`（既定の俯瞰脳・作業役）、`codex`、`agy`、`daihon`
 - または Anthropic / OpenAI の API キー（**設定**画面、または環境変数 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`）
 
@@ -41,21 +43,50 @@
 npm install
 npm run tauri dev                          # ホットリロード付き開発起動
 npm run tauri build -- --bundles app       # リリース用 .app ビルド
-open src-tauri/target/release/bundle/macos/Kantoku.app
+open target/release/bundle/macos/Kantoku.app
 ```
 
 **ブラウザ単体プレビュー（Tauri なし）**：`npm run dev` を起動して <http://localhost:1420> を開くと、組み込みデモデータで全画面を操作できます。URL 末尾に `#parts`・`#graph`・`#memory`・`#daihon`・`#settings` を付けると該当ビューを直接開けます。
 
 データは `~/Library/Application Support/com.kantoku.desktop/kantoku.db` に保存されます（環境変数 `KANTOKU_DB_PATH` で変更可能）。
 
+Rust 側は Cargo ワークスペースです。`crates/kantoku-core`（画面なしで動く部分すべて）、`crates/kantoku-cli`（画面なしの `kantoku` コマンド）、`src-tauri`（デスクトップアプリ。バイナリ名は `kantoku-app`）。ビルド結果はリポジトリ直下の `target/` に出ます。
+
+> **分割前のビルドから更新する場合**：`Kantoku.app` の中のバイナリ名が `kantoku`（旧）から `kantoku-app` に変わりました。`launchd` のデーモンを登録していた場合は、**設定** から（または `kantoku daemon install` で）一度登録し直してください。
+
 ### ウィンドウなしでの疎通確認
 
 ```bash
-src-tauri/target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku \
+target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku-app \
   --headless-chat --project demo --db /tmp/kantoku-check.db "挨拶 CLI が欲しい"
+# .app を作らずに試す場合: cargo run -p kantoku-app -- --headless-chat ...
 ```
 
 GUI と同じ `AppState` を通して 1 ターン実行し、俯瞰エージェントの応答とプランを JSON で出力します（既定は `--provider deterministic` のためログイン不要）。
+
+## 画面なしの CLI（`kantoku`）
+
+`crates/kantoku-cli` が `kantoku` コマンドを作ります。依存は `kantoku-core` だけで Tauri を含まないので、Linux でもビルドできます。
+
+```bash
+cargo install --path crates/kantoku-cli        # または: cargo build -p kantoku-cli --release
+
+# 常駐デーモン（プランの自律実行と定期の見張り）
+kantoku daemon start | stop | status [--json]   # バックグラウンドで起動。status は停止中なら終了コード 3
+kantoku daemon run                              # 前面で実行（launchd や start が実行するもの）
+kantoku daemon install | uninstall              # macOS の launchd に登録／解除
+
+# 見張り（リポジトリだけで動く。DB もアプリも不要）
+kantoku watch  --root ~/projects/xxx --once                 # 1 回だけ
+kantoku watch  --root ~/projects/xxx --interval 15m         # 定期的に
+kantoku watch  --root ~/projects/xxx --stop
+kantoku status --root ~/projects/xxx [--json]
+```
+
+- デーモンの DB と状態フォルダは `--db` / `--state-dir`、なければ `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`、なければアプリと同じ場所です。macOS では CLI とアプリが同じ 1 本のデーモンを使います。Linux の既定の DB は `$XDG_DATA_HOME/kantoku/kantoku.db` です。
+- `kantoku watch` の状態は `<リポジトリ>/.kantoku/` に置きます（このフォルダは自分自身を Git の対象外にします）。前回の見張りからコードが変わっていなければ飛ばし（`--force` で実行）、同じリポジトリで見張りを二重に走らせません。`--interval` のとき、デーモンが動いていればデーモンが定期の見張りを引き受けます。動いていなければ前面でループします（`--foreground` で強制）。
+- 見張りの本体は、今は Daihon の CLI（`daihon watch`、`--daihon-bin` で指定）を呼びます。`daihon` が入っていなければ「見張りの本体は未接続」と表示します（終了コード 4）。次の段で `daihon-core` を使った見張りに差し替えます。
+- `launchd` 関係のパスは、試験用に差し替えられます：`KANTOKU_LAUNCH_AGENTS_DIR`、`KANTOKU_LAUNCHD_LABEL`、`KANTOKU_LAUNCHCTL`（`none` で `launchctl` を呼ばない）。
 
 ## 画面構成
 
@@ -93,8 +124,8 @@ GUI と同じ `AppState` を通して 1 ターン実行し、俯瞰エージェ�
 ```bash
 npm test                                    # Vitest + React Testing Library
 npm run build                               # tsc --noEmit + Vite 本番ビルド
-cd src-tauri && cargo test                  # Rust ユニット / 統合 / E2E テスト
-cd src-tauri && cargo clippy --all-targets -- -D warnings
+cargo test --workspace                      # Rust ユニット / 統合 / E2E テスト（全クレート）
+cargo clippy --workspace --all-targets
 ```
 
 ### ディレクトリ構成
@@ -103,7 +134,9 @@ cd src-tauri && cargo clippy --all-targets -- -D warnings
 - `src/mockApi.ts`: ブラウザプレビュー・UI テスト用のインメモリ実装
 - `src/views/`: Chat / PartsBoard / Graph / Memory / Daihon / Settings の各画面
 - `src/components/`: PlanCard / ClarificationCard / ReportCard / RunStatusBar / ActiveAgentsPopover / RuntimeLogDrawer / Sidebar / Composer / Markdown
-- `src-tauri/src/`: `memory`（SQLite）、`daihon`（連携・自動同期）、`graph`、`llm`（CLI / API / 決定論）、`workers`（ランナー・ルーター・`git worktree`）、`orchestrator`（順次＆並列実行・ヒアリング・検証・軌道修正）、`notify`（双方向 `ntfy`）、`daemon`（`launchd`）、`process`（PATH 補完・プロセスグループ制御）、`commands`（IPC）
+- `crates/kantoku-core/src/`: `memory`（SQLite）、`daihon`（連携・自動同期）、`graph`、`llm`（CLI / API / 決定論）、`workers`（ランナー・ルーター・`git worktree`）、`orchestrator`（順次＆並列実行・ヒアリング・検証・軌道修正）、`notify`（双方向 `ntfy`）、`daemon`（1 本のデーモンと `launchd`）、`watch`（画面なしの見張りの枠組み）、`process`（PATH 補完・プロセスグループ制御）、`app_state`（IPC コマンドの中身）
+- `crates/kantoku-cli/`: 画面なしの `kantoku` コマンド
+- `src-tauri/src/`: `commands`（Tauri IPC の薄い包み）と `run()`（ウィンドウの起動）
 
 ## ドキュメント
 
