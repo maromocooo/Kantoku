@@ -524,12 +524,45 @@ export interface DaihonSnapshot {
   captured_at: string;
 }
 
+export type WatchVerdict = "passed" | "failed" | "not_connected" | "error";
+
+/** One check's outcome in a watch run (Kantoku's own daihon-core watch). */
+export interface WatchCheckOutcome {
+  scenario: string;
+  check: string;
+  /** passed / failed / skipped / needs_model / stale_script / kept / error */
+  result: string;
+  /** script / judge / model / none */
+  via: string;
+  recorded_by?: string | null;
+  exit_code?: number | null;
+  summary?: string | null;
+  script?: string | null;
+}
+
+export interface WatchStatusChange {
+  scenario_id: string;
+  title: string;
+  from: string | null;
+  to: string;
+}
+
+/** Result of `run_daihon_watch` (the in-app watch; no `daihon` command involved). */
 export interface WatchOutcome {
-  success: boolean;
-  exit_code: number | null;
-  stdout: string;
-  stderr: string;
-  new_runs: unknown[];
+  /** The watch ran to the end and examined the code. */
+  completed: boolean;
+  /** null when the run was skipped (another watch running / code unchanged). */
+  verdict: WatchVerdict | null;
+  summary: string;
+  runner: string;
+  scenario: string | null;
+  report: {
+    started_at: string;
+    finished_at: string;
+    verify?: { checks: WatchCheckOutcome[]; model_calls: number } | null;
+  } | null;
+  changes: WatchStatusChange[];
+  started_at: string;
 }
 
 // -- Context graph ----------------------------------------------------------

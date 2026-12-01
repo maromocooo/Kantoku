@@ -115,22 +115,27 @@ pub fn default_runner(spec: &WatchSpec, workers: &WorkerSettings) -> Arc<dyn Wat
             DaihonCliWatchRunner::new(spec.daihon_bin.clone().unwrap_or_else(|| "daihon".into()))
                 .with_timeout(Duration::from_secs(workers.timeout_secs.max(60))),
         ),
-        RunnerKind::Core => {
-            let mut r = CoreWatchRunner::new().no_model(spec.no_model);
-            if !spec.no_model {
-                if let Some(m) = strong_model_from_env(workers) {
-                    r = r.with_strong(m);
-                }
-                if let Some(w) = strong_worker_from_env(workers) {
-                    r = r.with_rehearser(w, agent_timeout(workers));
-                }
-                if spec.rehearse {
-                    r = r.auto_rehearse(Some(true));
-                }
-            }
-            Arc::new(r)
+        RunnerKind::Core => core_runner(workers, spec.no_model, spec.rehearse),
+    }
+}
+
+/// The daihon-core runner as the CLI, the daemon and the app use it: the
+/// strong model (and Yakusha) from [`STRONG_MODEL_ENV`] with the agent CLIs
+/// of `workers`, unless `no_model`.
+pub fn core_runner(workers: &WorkerSettings, no_model: bool, rehearse: bool) -> Arc<dyn WatchRunner> {
+    let mut r = CoreWatchRunner::new().no_model(no_model);
+    if !no_model {
+        if let Some(m) = strong_model_from_env(workers) {
+            r = r.with_strong(m);
+        }
+        if let Some(w) = strong_worker_from_env(workers) {
+            r = r.with_rehearser(w, agent_timeout(workers));
+        }
+        if rehearse {
+            r = r.auto_rehearse(Some(true));
         }
     }
+    Arc::new(r)
 }
 
 impl WatchSpec {

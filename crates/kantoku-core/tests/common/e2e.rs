@@ -10,6 +10,7 @@ use kantoku_core::daihon::SnapshotMode;
 use kantoku_core::llm::{OverseerBrain, PlanDraft, StepDraft};
 use kantoku_core::memory::MemoryStore;
 use kantoku_core::orchestrator::{Orchestrator, OrchestratorConfig, ProgressSink};
+use kantoku_core::watch::{RunnerOutput, WatchRequest, WatchRunner, WatchVerdict};
 use kantoku_core::workers::{AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerSet};
 
 use super::write_script;
@@ -182,6 +183,71 @@ exit 0
     )
 }
 
+/// Stands in for the daihon-core watch in orchestration tests: runs
+/// `./greet.sh Kantoku` for `greet-cli/s1-c1` and records the result through
+/// daihon-core (`by: script`). `$BIN/daihon_fail_once` makes it fail once.
+/// Each run is logged to `<log>.watch` (`watch scenario=<id|all>`).
+pub struct GreetWatchRunner {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+impl GreetWatchRunner {
+    pub fn new(bin: &Path, log: &Path) -> Self {
+        Self {
+            bin: bin.to_path_buf(),
+            log: PathBuf::from(format!("{}.watch", log.display())),
+        }
+    }
+}
+
+impl WatchRunner for GreetWatchRunner {
+    fn name(&self) -> &str {
+        "greet-mock"
+    }
+
+    fn run_once(&self, req: &WatchRequest<'_>) -> RunnerOutput {
+        use kantoku_core::daihon::daihon_core::{By, CheckRecord, Evidence, Project, RecordState};
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.log) {
+            let _ = writeln!(f, "watch scenario={}", req.scenario.unwrap_or("all"));
+        }
+        let fail_flag = self.bin.join("daihon_fail_once");
+        let forced_fail = fail_flag.exists();
+        let _ = std::fs::remove_file(&fail_flag);
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("./greet.sh Kantoku")
+            .current_dir(req.root)
+            .output();
+        let log = out
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let ok = !forced_fail && log == "Hello, Kantoku!";
+        let mut evidence = Evidence {
+            script: Some("greet.sh".into()),
+            exit_code: Some(if ok { 0 } else { 1 }),
+            log: Some(log),
+            ..Default::default()
+        };
+        if !ok {
+            evidence.summary = Some("greet.sh missing option".into());
+        }
+        let state = if ok { RecordState::Passed } else { RecordState::Failed };
+        let recorded = Project::open(req.root).and_then(|mut p| {
+            p.record_check("greet-cli", "s1-c1", CheckRecord::new(state, By::Script).evidence(evidence))
+        });
+        if let Err(e) = recorded {
+            return RunnerOutput::new(WatchVerdict::Error, format!("record failed: {e}"));
+        }
+        RunnerOutput::new(
+            if ok { WatchVerdict::Passed } else { WatchVerdict::Failed },
+            if ok { "通った 1・落ちた 0" } else { "通った 0・落ちた 1" },
+        )
+    }
+}
+
 impl E2e {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -217,6 +283,16 @@ impl E2e {
 
     pub fn worker_log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// The watch runner orchestration tests use (see [`GreetWatchRunner`]).
+    pub fn watch_runner(&self) -> Arc<dyn WatchRunner> {
+        Arc::new(GreetWatchRunner::new(&self.bin, &self.log))
+    }
+
+    /// One line per watch run of [`Self::watch_runner`].
+    pub fn watch_log(&self) -> String {
+        std::fs::read_to_string(format!("{}.watch", self.log.display())).unwrap_or_default()
     }
 
     pub fn daihon_log(&self) -> String {
@@ -273,7 +349,9 @@ impl E2e {
         brain: Arc<dyn OverseerBrain>,
         sink: Arc<dyn ProgressSink>,
     ) -> Orchestrator {
-        Orchestrator::new(store, brain, self.cli_workers(), self.config()).with_sink(sink)
+        Orchestrator::new(store, brain, self.cli_workers(), self.config())
+            .with_sink(sink)
+            .with_watch_runner(self.watch_runner())
     }
 
     pub fn project(&self, store: &Arc<Mutex<MemoryStore>>) -> kantoku_core::memory::Project {

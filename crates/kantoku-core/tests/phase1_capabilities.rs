@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::e2e::E2e;
-use common::write_script;
-use kantoku_core::daihon::{DaihonClient, SnapshotMode, WatchOptions};
+use common::{record_script_check, write_script, FnRunner};
+use kantoku_core::daihon::{DaihonClient, SnapshotMode};
+use kantoku_core::watch::{RunnerOutput, WatchRequest, WatchVerdict};
 use kantoku_core::llm::{CapabilityDraft, MockOverseerBrain, PlanDraft, StepDraft};
 use kantoku_core::memory::MemoryStore;
 use kantoku_core::orchestrator::{
@@ -222,7 +223,7 @@ fn verify_pending_triggers_immediate_daihon_watch_request_and_persists_self_repo
     let root = e.dir.path().join("instant-verify-repo");
     init_git_repo(&root);
 
-    let scen_path = write_user_daihon_scenario(
+    let _scen_path = write_user_daihon_scenario(
         &root,
         r#"---
 id: instant-verify
@@ -240,46 +241,23 @@ status: pending
     );
 
     let watch_log = e.dir.path().join("daihon_watch.log");
-    // Fake `daihon` binary: on `watch`, logs invocation and marks ONLY `s1-c1` passed
-    // once `src/part_a.txt` exists in the repo (leaving `s1-c2` unpassed to prove
-    // merge alone never promotes `s1-c2` to Passed).
-    let fake_daihon = e.bin.join("fake-daihon");
-    write_script(
-        &fake_daihon,
-        &format!(
-            r##"LOG='{log}'
-SCEN='{scen}'
-ROOT='{root}'
-if printf ' %s ' "$*" | grep -q ' watch '; then
-  echo "WATCH $(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"
-  if [ -f "$ROOT/src/part_a.txt" ]; then
-    NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    cat > "$SCEN" <<EOF
----
-id: instant-verify
-title: 即時検証テスト
-priority: P0
-status: failed
-last_checked_at: $NOW
-last_checked_by: fake-daihon
----
-
-## ステップ
-
-### Step 1: できること
-- [x] [auto] s1-c1: 一覧ファイルが出力される
-- [ ] [auto] s1-c2: 入力ハンドラが追加される
-EOF
-  fi
-  exit 0
-fi
-exit 1
-"##,
-            log = watch_log.display(),
-            scen = scen_path.display(),
-            root = root.display(),
-        ),
-    );
+    // Stand-in for the daihon-core watch: logs each run and passes ONLY
+    // `s1-c1` once `src/part_a.txt` exists in the repo (leaving `s1-c2`
+    // unpassed to prove merge alone never promotes `s1-c2` to Passed).
+    let watch_runner = {
+        let log = watch_log.clone();
+        Arc::new(FnRunner(move |req: &WatchRequest<'_>| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            writeln!(f, "WATCH {}", req.scenario.unwrap_or("all")).unwrap();
+            if req.root.join("src/part_a.txt").exists() {
+                record_script_check(req.root, "instant-verify", "s1-c1", true);
+                RunnerOutput::new(WatchVerdict::Passed, "通った 1")
+            } else {
+                RunnerOutput::new(WatchVerdict::Failed, "まだ")
+            }
+        }))
+    };
 
     let worker_script = r##"for a in "$@"; do last="$a"; done
 prompt="${last#--print=}"
@@ -349,10 +327,9 @@ exit 0
         .unwrap();
 
     let mut cfg = OrchestratorConfig::new(&e.state_dir);
-    cfg.daihon_binary = fake_daihon.to_string_lossy().into();
     cfg.daihon_mode = SnapshotMode::FilesOnly;
     cfg.daihon_auto_sync = true;
-    cfg.daihon_watch_after_plan = false; // Explicitly OFF — immediate VerifyPending trigger alone must fire daihon watch!
+    cfg.daihon_watch_after_plan = false; // Explicitly OFF — immediate VerifyPending trigger alone must fire the watch!
     cfg.parallel_parts_mode = true;
     cfg.max_parallel_workers = 2;
 
@@ -363,7 +340,8 @@ exit 0
         worker_set_from_script(&e.bin, worker_script),
         cfg,
     )
-    .with_sink(sink.clone());
+    .with_sink(sink.clone())
+    .with_watch_runner(watch_runner);
 
     let resp = orch
         .handle_message(&project.id, None, "一覧と入力を作って欲しい")
@@ -398,7 +376,7 @@ exit 0
         )),
         "expected CapabilityVerifyRequested for s1-c1, got {events:?}"
     );
-    assert!(watch_log.exists(), "fake daihon watch should have been invoked immediately");
+    assert!(watch_log.exists(), "the watch should have been invoked immediately");
     assert!(
         fs::read_to_string(&watch_log).unwrap().contains("WATCH"),
         "watch log must record immediate watch call"
@@ -488,41 +466,21 @@ last_checked_by: daihon
     );
 
     let allow_reverify = e.dir.path().join("allow_reverify.flag");
-    let fake_daihon = e.bin.join("fake-daihon-reverify");
-    // Until `allow_reverify.flag` exists, `daihon watch` exits 1 without updating `last_checked_at`,
-    // simulating a watch that has NOT re-verified the newly merged code yet.
-    write_script(
-        &fake_daihon,
-        &format!(
-            r##"FLAG='{flag}'
-SCEN='{scen}'
-if printf ' %s ' "$*" | grep -q ' watch '; then
-  if [ -f "$FLAG" ]; then
-    cat > "$SCEN" <<'EOF'
----
-id: stale-pass-check
-title: 再検証テスト
-priority: P0
-status: passed
-last_checked_at: 2099-01-01T00:00:00Z
-last_checked_by: fake-daihon
----
-
-## ステップ
-
-### Step 1: 基本機能
-- [x] [auto] s1-c1: キー入力を処理できる
-EOF
-    exit 0
-  fi
-  exit 1
-fi
-exit 1
-"##,
-            flag = allow_reverify.display(),
-            scen = scen_path.display(),
-        ),
-    );
+    // Until `allow_reverify.flag` exists, the watch cannot run (records
+    // nothing), simulating a watch that has NOT re-verified the newly merged
+    // code yet.
+    let watch_runner = {
+        let flag = allow_reverify.clone();
+        Arc::new(FnRunner(move |req: &WatchRequest<'_>| {
+            if flag.exists() {
+                record_script_check(req.root, "stale-pass-check", "s1-c1", true);
+                RunnerOutput::new(WatchVerdict::Passed, "通った 1")
+            } else {
+                RunnerOutput::new(WatchVerdict::Error, "まだ動かせない")
+            }
+        }))
+    };
+    let _ = &scen_path;
 
     let worker_script = r##"mkdir -p src
 echo "updated" > src/input.txt
@@ -564,7 +522,6 @@ exit 0
         .unwrap();
 
     let mut cfg = OrchestratorConfig::new(&e.state_dir);
-    cfg.daihon_binary = fake_daihon.to_string_lossy().into();
     cfg.daihon_mode = SnapshotMode::FilesOnly;
     cfg.daihon_auto_sync = true;
     cfg.daihon_watch_after_plan = false;
@@ -575,7 +532,8 @@ exit 0
         brain,
         worker_set_from_script(&e.bin, worker_script),
         cfg,
-    );
+    )
+    .with_watch_runner(watch_runner.clone());
 
     let resp = orch
         .handle_message(&project.id, None, "入力処理を改善して欲しい")
@@ -591,9 +549,7 @@ exit 0
 
     // Allow the immediate watch attempt (which exits 1) to complete, then refresh against the stale snapshot.
     std::thread::sleep(Duration::from_millis(300));
-    let client = DaihonClient::new(&root)
-        .with_binary(&fake_daihon)
-        .with_mode(SnapshotMode::FilesOnly);
+    let client = DaihonClient::new(&root).with_mode(SnapshotMode::FilesOnly);
     let stale_snap = client.snapshot().unwrap();
     orch.refresh_capabilities_from_daihon(&plan.id, &stale_snap, None)
         .unwrap();
@@ -607,15 +563,10 @@ exit 0
 
     // Now allow Daihon watch to re-verify AFTER the merge timestamp → promotes back to Passed!
     fs::write(&allow_reverify, "ok").unwrap();
-    let watch_started_at = chrono::Utc::now().to_rfc3339();
-    let watch_out = client
-        .watch(&WatchOptions {
-            scenario: Some("stale-pass-check".into()),
-            dry_run_notify: true,
-            env: vec![],
-        })
-        .unwrap();
-    assert!(watch_out.success);
+    let watch_out =
+        kantoku_core::watch::inproc::run(&root, Some("stale-pass-check"), watch_runner, true, &|_| {}).unwrap();
+    assert!(watch_out.outcome.completed, "{:?}", watch_out.outcome);
+    let watch_started_at = watch_out.outcome.started_at.clone();
     let fresh_snap = client.snapshot().unwrap();
     orch.refresh_capabilities_from_daihon(&plan.id, &fresh_snap, Some(&watch_started_at))
         .unwrap();

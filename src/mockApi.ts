@@ -348,7 +348,7 @@ export function demoData(): MockData {
             title: "watch 実行",
             status: "passed",
             failed_check: null,
-            checks: [check("s1-c1", "passed", "daihon watch が完走する")],
+            checks: [check("s1-c1", "passed", "見張りが完走する")],
           },
           {
             number: 2,
@@ -1455,11 +1455,14 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     async runDaihonWatch(projectRoot, scenario = null) {
       await later(Math.min(delay, 300));
       return {
-        success: true,
-        exit_code: 0,
-        stdout: `daihon watch${scenario ? ` --scenario ${scenario}` : ""} (${projectRoot}): ブラウザプレビューのため模擬実行しました`,
-        stderr: "",
-        new_runs: [],
+        completed: true,
+        verdict: "passed",
+        summary: `見張り${scenario ? `（${scenario}）` : ""}（${projectRoot}）: ブラウザプレビューのため模擬実行しました`,
+        runner: "daihon-core",
+        scenario,
+        report: null,
+        changes: [],
+        started_at: iso(),
       };
     },
     async ensureDaihonWatch() {

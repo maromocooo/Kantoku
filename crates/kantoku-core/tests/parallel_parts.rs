@@ -188,7 +188,8 @@ fn parallel_parts_isolates_in_worktrees_merges_waves_and_runs_daihon_watch() {
         custom_workers(&e),
         cfg,
     )
-    .with_sink(sink.clone());
+    .with_sink(sink.clone())
+    .with_watch_runner(e.watch_runner());
 
     let plan = orch
         .handle_message(&project.id, None, "パーツ並列で作って欲しい")

@@ -343,7 +343,7 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
     let brain = mock_brain();
     let mut config = e.config();
     config.daihon_watch_after_plan = true;
-    let orch = Orchestrator::new(store.clone(), brain.clone(), e.cli_workers(), config);
+    let orch = Orchestrator::new(store.clone(), brain.clone(), e.cli_workers(), config).with_watch_runner(e.watch_runner());
 
     let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
     // The planner saw Daihon's current stop.
@@ -361,10 +361,11 @@ fn s4_c1_daihon_state_drives_planning_execution_and_watch() {
         assert!(prompt.contains("## Daihon の現在地"));
         assert!(prompt.contains("`greet-cli`") && prompt.contains("s1-c1"));
     }
-    // Commands issued to daihon: status per cycle, watch at the end.
+    // Commands issued to daihon: status per cycle; Kantoku's own watch at the end.
     let log = e.daihon_log();
     assert!(log.matches("status --json").count() >= 4, "{log}");
-    assert!(log.contains("watch --scenario greet-cli"), "{log}");
+    assert!(!log.contains("watch"), "the daihon CLI never runs the watch: {log}");
+    assert!(e.watch_log().contains("watch scenario=greet-cli"), "{}", e.watch_log());
     let events = store.lock().unwrap().list_events(&plan.id).unwrap();
     assert!(events.iter().filter(|ev| ev.kind == "daihon_snapshot").count() >= 4);
     assert!(events.iter().any(|ev| ev.kind == "daihon_snapshot" && ev.summary.contains("Daihon（cli）")));
@@ -385,7 +386,7 @@ fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
     let mut config = e.config();
     config.daihon_watch_after_plan = true;
     config.max_daihon_fix_rounds = 2;
-    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), config);
+    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), config).with_watch_runner(e.watch_runner());
 
     let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
     let outcome = orch.approve_and_run_plan(&plan.id).unwrap();
@@ -397,8 +398,8 @@ fn s4_daihon_watch_failure_triggers_autonomous_fix_and_rewatch() {
     assert!(fix_step.title.contains("s1-c1"), "{}", fix_step.title);
     assert_eq!(fix_step.assigned_agent.as_deref(), Some("claude"));
 
-    let log = e.daihon_log();
-    assert_eq!(log.matches("watch --scenario greet-cli").count(), 2, "{log}");
+    let log = e.watch_log();
+    assert_eq!(log.matches("watch scenario=greet-cli").count(), 2, "{log}");
     let report = outcome.report.unwrap();
     assert!(
         report.daihon_watch.as_deref().unwrap().contains("greet-cli: failed → passed"),

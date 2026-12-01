@@ -1099,7 +1099,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
             checked={draft.daihon_watch_after_plan}
             onChange={(e) => setTop({ daihon_watch_after_plan: e.target.checked })}
           />
-          自律実行の完了後に daihon watch を自動実行する
+          自律実行の完了後に見張りを自動で走らせる
         </label>
       </section>
 

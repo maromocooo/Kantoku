@@ -42,13 +42,13 @@ describe("Daihon & workers view", () => {
     expect(screen.getByTestId("next-task")).toHaveTextContent("Step 2: 作業エージェントへの自動タスク振り分けと実行 — s2-c1");
   });
 
-  it("runs daihon watch on demand and shows the outcome", async () => {
+  it("runs Kantoku's own watch on demand and shows the outcome", async () => {
     const { api, user, project } = setup();
     const spy = vi.spyOn(api, "runDaihonWatch");
     await screen.findAllByTestId("scenario-node");
-    await user.click(screen.getByRole("button", { name: "今すぐ daihon watch" }));
+    await user.click(screen.getByRole("button", { name: "今すぐ見張りを走らせる" }));
     expect(spy).toHaveBeenCalledWith(project.root_path, null);
-    expect(await screen.findByText(/daihon watch の結果: 成功/)).toBeInTheDocument();
+    expect(await screen.findByText(/見張りの結果: 合格/)).toBeInTheDocument();
   });
 
   it("lists recent worker runs with agent, exit code, changed files and duration", async () => {
@@ -68,7 +68,7 @@ describe("Daihon & workers view", () => {
     const project = await api.createProject("no-root", null);
     render(<DaihonView api={api} project={project} />);
     expect(await screen.findByText(/リポジトリのパスが設定されていません/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "今すぐ daihon watch" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "今すぐ見張りを走らせる" })).toBeDisabled();
   });
 
   it("shows plan history", async () => {
@@ -158,7 +158,7 @@ describe("Daihon & workers view", () => {
     expect(next).toHaveTextContent("Step 1: 基盤セットアップ — s1-c1 ビルドが通る");
     expect(next.textContent).not.toContain("Step 1: Step 1:");
     const staleBanner = await screen.findByTestId("daihon-stale-banner");
-    expect(staleBanner).toHaveTextContent("裏で最新の見張り（daihon watch）を自動実行しています");
+    expect(staleBanner).toHaveTextContent("裏で見張りを自動で走らせています");
   });
 
   it("lets the user mark a manual check as OK inline from the scenario tree", async () => {

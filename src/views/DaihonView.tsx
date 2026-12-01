@@ -55,6 +55,28 @@ function scenarioPill(s: ScenarioState): { text: string; cls: string } {
   return { text: STATUS_LABEL[s.status] ?? s.status, cls: "pending" };
 }
 
+const VERDICT_LABEL: Record<string, string> = {
+  passed: "合格",
+  failed: "不合格",
+  not_connected: "未接続",
+  error: "エラー",
+};
+
+const CHECK_RESULT_LABEL: Record<string, string> = {
+  passed: "通った",
+  failed: "落ちた",
+  skipped: "この環境では実行できない",
+  needs_model: "モデル待ち",
+  stale_script: "スクリプトの作り直しが要る",
+  kept: "据え置き",
+  error: "エラー",
+};
+
+function statusText(status: string | null): string {
+  if (!status) return "?";
+  return STATUS_LABEL[status] ?? status;
+}
+
 function duration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "-";
   if (ms < 1000) return `${ms}ms`;
@@ -160,7 +182,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {root ? <code>{root}</code> : <span className="muted">このプロジェクトにはリポジトリのパスが設定されていません</span>}
           {snapshot && (
             <span className="muted">
-              取得元: {snapshot.source === "cli" ? "daihon CLI" : ".daihon / scenarios ファイル"} · {formatDate(snapshot.captured_at)}
+              取得元: 台本のファイル（daihon-core） · {formatDate(snapshot.captured_at)}
             </span>
           )}
         </div>
@@ -169,7 +191,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
         </button>
         <button type="button" className="btn primary" onClick={runWatch} disabled={!root || watching}>
           {watching ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-          今すぐ daihon watch
+          今すぐ見張りを走らせる
         </button>
       </div>
 
@@ -199,7 +221,7 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
           {autoWatching && <Loader2 size={15} className="spin" aria-hidden="true" />}
           <span>
             {autoWatching
-              ? `シナリオの更新を検知したため、裏で最新の見張り（daihon watch）を自動実行しています…（完了すると自動で反映されます）`
+              ? `シナリオの更新を検知したため、裏で見張りを自動で走らせています…（終わると自動で反映されます）`
               : `未検証または更新済みのシナリオが ${staleCount} 件あります。見張りを実行すると最新のチェック結果が反映されます。`}
           </span>
         </div>
@@ -223,11 +245,33 @@ export default function DaihonView({ api, project, activeAgents = [] }: Props) {
       )}
 
       {watch && (
-        <details className="watch-output card" open>
+        <details className="watch-output card" open data-testid="watch-outcome">
           <summary>
-            daihon watch の結果: {watch.success ? "成功" : "失敗"}（exit {watch.exit_code ?? "-"}）
+            見張りの結果: {watch.verdict ? VERDICT_LABEL[watch.verdict] ?? watch.verdict : "飛ばした"}
           </summary>
-          <pre>{[watch.stdout, watch.stderr].filter(Boolean).join("\n") || "（出力なし）"}</pre>
+          <p>{watch.summary}</p>
+          {watch.changes.length > 0 && (
+            <ul className="watch-changes">
+              {watch.changes.map((c) => (
+                <li key={c.scenario_id}>
+                  {c.title}（<code>{c.scenario_id}</code>）: {statusText(c.from)} → {statusText(c.to)}
+                </li>
+              ))}
+            </ul>
+          )}
+          {(watch.report?.verify?.checks.length ?? 0) > 0 && (
+            <ul className="watch-checks">
+              {watch.report!.verify!.checks.map((c) => (
+                <li key={`${c.scenario}/${c.check}`}>
+                  <code>
+                    {c.scenario}/{c.check}
+                  </code>{" "}
+                  {CHECK_RESULT_LABEL[c.result] ?? c.result}
+                  {c.summary ? ` — ${c.summary}` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
         </details>
       )}
 

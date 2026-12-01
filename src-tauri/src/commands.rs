@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, State};
 use kantoku_core::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use kantoku_core::app_state::{AppState, PlanRunState, RunStarted};
 use kantoku_core::daemon::{self, DaemonStatus};
-use kantoku_core::daihon::{DaihonClient, DaihonSnapshot, WatchOutcome};
+use kantoku_core::daihon::{DaihonClient, DaihonSnapshot};
 use kantoku_core::graph::{self, ContextGraph, GraphFilter};
 use kantoku_core::memory::{Decision, GlossaryTerm, Message, NewDecision, NewTerm, Plan, Project, SearchHit, Session, WorkerRun};
 use kantoku_core::models::{self, ModelCatalog};
@@ -451,7 +451,7 @@ pub async fn run_daihon_watch(
     app: AppHandle,
     project_root: String,
     scenario: Option<String>,
-) -> Result<WatchOutcome, String> {
+) -> Result<kantoku_core::watch::inproc::AppWatchOutcome, String> {
     use tauri::Manager;
     let app2 = app.clone();
     let event_sink = sink(&app);

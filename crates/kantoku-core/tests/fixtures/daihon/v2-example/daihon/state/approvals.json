@@ -1,0 +1,15 @@
+{
+  "daihon": 2,
+  "personas": {
+    "solo-dev": {
+      "hash": "sha256:5b86f41b018966b208e6b34b39c0ff59ea215da1c5526e8291e9b881ad9969d5",
+      "at": "2026-12-01T21:00:00+09:00",
+      "by": "owner"
+    },
+    "two-machine-dev": {
+      "hash": "sha256:7cc187b744e2603db606b96ec1365d195e5a4b903cc6faeaf2f41bcd0f100014",
+      "at": "2026-12-01T21:00:00+09:00",
+      "by": "owner"
+    }
+  }
+}

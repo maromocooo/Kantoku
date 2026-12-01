@@ -1,0 +1,20 @@
+{
+  "daihon": 2,
+  "spike": "notify-permission",
+  "result": "conditional",
+  "by": "model",
+  "actor": "claude",
+  "at": "2026-12-01T15:00:00+09:00",
+  "def_hash": "sha256:233167a909d582e6e68e7a293dfe76c7b5cee00f6cefc3cc9874d1dee3e65381",
+  "conditions": "端末アプリごとに 1 回ずつ通知の許可が要る。許可していない端末アプリからは通知が出ない",
+  "criteria": {
+    "p1": "met",
+    "p2": "met",
+    "p3": "met"
+  },
+  "evidence": {
+    "summary": "2 つの端末アプリで試し、どちらも許可したあとは 10 回とも表示された。許可は端末アプリごとに別だった",
+    "log_path": ".daihon/logs/2026-12-01T15-00-00-spike-notify-permission.log"
+  },
+  "box": "prototypes/notify-permission/"
+}
