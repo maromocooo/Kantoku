@@ -121,9 +121,9 @@ pub fn parse_interval(raw: &str) -> Result<Duration, WatchError> {
 /// Human form of an interval (`15m`, `90s`, `2h`).
 pub fn format_interval(d: Duration) -> String {
     let s = d.as_secs();
-    if s % 3600 == 0 && s >= 3600 {
+    if s.is_multiple_of(3600) && s >= 3600 {
         format!("{}h", s / 3600)
-    } else if s % 60 == 0 && s >= 60 {
+    } else if s.is_multiple_of(60) && s >= 60 {
         format!("{}m", s / 60)
     } else {
         format!("{s}s")

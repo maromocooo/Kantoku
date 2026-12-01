@@ -141,10 +141,8 @@ fn collect_shallow_files(
 fn hash_file_stat(hash: &mut u64, path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         fnv1a_update(hash, &meta.len().to_le_bytes());
-        if let Ok(dur) = meta.modified().map(|m| m.duration_since(UNIX_EPOCH)) {
-            if let Ok(dur) = dur {
-                fnv1a_update(hash, &dur.as_nanos().to_le_bytes());
-            }
+        if let Ok(Ok(dur)) = meta.modified().map(|m| m.duration_since(UNIX_EPOCH)) {
+            fnv1a_update(hash, &dur.as_nanos().to_le_bytes());
         }
     }
 }
