@@ -101,6 +101,24 @@ kantoku status --root ~/projects/xxx [--json]
 
 Light and dark themes automatically follow macOS appearance.
 
+## Notices, Human Checks, Spikes and the Judge (no model needed)
+
+These read the repository's Daihon v2 script through `daihon-core` and never call a model. Notices go only to the **test sink** `<repo>/.kantoku/notifications.jsonl` (one JSON per line); nothing is sent outside. The existing `ntfy` push is not used by them.
+
+```bash
+kantoku notify --root . --test                 # one fixed-form sample "stuck" notice → test sink; prints where and the text
+kantoku manual --root . [--json]               # checks that need a human, per scenario, with reason / operation / expectation / `daihon check …` command
+kantoku manual --root . --notify               # notify the list once; again only when it changed
+kantoku spike list --root . [--json]           # question, deadline, result, overdue, waiting scenarios; spikes to do first; next actionable scenario
+kantoku spike list --root . --notify           # notify overdue open spikes once
+kantoku judge --root . [--use local|off|cmd:<command>] [--json]   # show / switch the judge (saved to .kantoku/judge.toml)
+kantoku judge log --root . [--json] [--compare <a> <b>]           # judge log summary, or agreement of two judges
+```
+
+- `manual` lists `[manual:…]` checks whose scenario has all auto checks passed and that are not yet confirmed, plus pending foundation checks (once the scenario's spikes have a result), plus virtual-test gaps (`daihon check … --fail --gap <auto-check>`).
+- A stuck notice (design memo 6.2) has a fixed form: the blocked capability (the scenario line), what was tried and why it failed, the suspected cause with its confidence, the three choices (another approach / narrow the scope / drop it) with their impact, and the work still moving. When a part exhausts its attempts in the orchestrator, Kantoku writes one such notice and places the same content as a Sakka finding (`state/findings/`, kind `stuck`), with `sakka consult --finding <id>` in the text. The same stuck is notified only once; other parts keep running. Settings: `<repo>/.kantoku/notices.json`, e.g. `{"stuck": {"enabled": true, "unresolved_minutes": 120}}`.
+- Sent notices are remembered in `<repo>/.kantoku/notices/sent.json`.
+
 ## Typical Workflow
 
 1. Add a project in the sidebar (**+**) with its name and local repository path.

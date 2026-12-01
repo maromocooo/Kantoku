@@ -21,6 +21,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 ureq = { version = "2", features = ["json"] }
+daihon-core = { git = "https://github.com/maromocooo/Daihon", branch = "dev" }
 
 [dev-dependencies]
 tempfile = "3"

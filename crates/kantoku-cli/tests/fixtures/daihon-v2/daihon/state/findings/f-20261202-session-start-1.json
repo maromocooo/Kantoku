@@ -1,0 +1,13 @@
+{
+  "daihon": 2,
+  "id": "f-20261202-session-start-1",
+  "at": "2026-12-02T04:20:00+09:00",
+  "from": "yakusha",
+  "kind": "friction",
+  "scenario": "session-start",
+  "persona": "solo-dev",
+  "rehearsal": "rh-20261202-1",
+  "summary": "セッションが 3 つ以上あると、一覧のどれが新しいか分からない",
+  "detail": "直前に作ったセッションに戻ろうとしたが、一覧は名前順で日時がなく、作った順を思い出せなかった。",
+  "suggestion": "一覧に作成日時を出すか、新しい順に並べる"
+}

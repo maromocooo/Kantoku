@@ -1,0 +1,86 @@
+{
+  "daihon": 2,
+  "scenario": "session-start",
+  "checks": {
+    "s1-c1": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:10:00+09:00",
+        "def_hash": "sha256:2de88d24ac55634f04f84c8434ca7f2c2c29e1c0d151ff421bf52cffde23f520",
+        "evidence": {
+          "script": "daihon/state/scripts/session-start/s1-c1.sh",
+          "exit_code": 0,
+          "log": "initialized session: demo"
+        }
+      },
+      "history": [
+        {
+          "state": "passed",
+          "by": "model",
+          "actor": "claude",
+          "at": "2026-12-01T22:00:00+09:00",
+          "def_hash": "sha256:2de88d24ac55634f04f84c8434ca7f2c2c29e1c0d151ff421bf52cffde23f520",
+          "evidence": {
+            "summary": "手順どおりに実行し、終了コード 0 と出力が期待と一致した。再実行用スクリプトを作った"
+          }
+        }
+      ]
+    },
+    "s1-c2": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:10:00+09:00",
+        "def_hash": "sha256:2b117d37a108741aaf1529e998579faa04af905fa2a004ffdc7d2b59a3a313d9",
+        "evidence": {
+          "script": "daihon/state/scripts/session-start/s1-c2.sh",
+          "exit_code": 0,
+          "log": "demo"
+        }
+      },
+      "history": [
+        {
+          "state": "passed",
+          "by": "model",
+          "actor": "claude",
+          "at": "2026-12-01T22:00:00+09:00",
+          "def_hash": "sha256:2b117d37a108741aaf1529e998579faa04af905fa2a004ffdc7d2b59a3a313d9",
+          "evidence": {
+            "summary": "list の出力に demo の行があった。再実行用スクリプトを作った"
+          }
+        }
+      ]
+    },
+    "s2-c1": {
+      "result": {
+        "state": "passed",
+        "by": "judge",
+        "actor": "local-judge",
+        "at": "2026-12-01T22:40:00+09:00",
+        "def_hash": "sha256:f76187899333958a1e962d94df9ffd904b20e7be8790bb21b568902e1bcf9a62",
+        "evidence": {
+          "probability": 0.94,
+          "log": "$ sample-cli init demo\nalready exists: demo\n(exit 1)",
+          "log_path": ".daihon/logs/2026-12-01T22-40-00-session-start-s2-c1.log"
+        }
+      }
+    }
+  },
+  "rehearsals": [
+    {
+      "id": "rh-20261202-1",
+      "at": "2026-12-02T04:00:00+09:00",
+      "persona": "solo-dev",
+      "actor": "claude",
+      "persona_hash": "sha256:5b86f41b018966b208e6b34b39c0ff59ea215da1c5526e8291e9b881ad9969d5",
+      "purpose_hash": "sha256:43b0c0ff969afe39c8d61997d37043970fdfb693f9097e02be3fd5ce4d63b807",
+      "outcome": "reached",
+      "summary": "--help を頼りにセッションを作り、一覧で確かめられた。セッションが増えると、どれが新しいか分からなかった",
+      "findings": [
+        "f-20261202-session-start-1"
+      ],
+      "transcript": ".daihon/rehearsals/rh-20261202-1.md"
+    }
+  ]
+}
