@@ -466,8 +466,9 @@ fn mark_check_in_files(
     if !passed {
         record = record.summary(clean_reason.unwrap_or("人が確かめて落ちた（理由の記入なし）"));
     }
+    use crate::redact::RedactedWrites;
     project
-        .record_check(scenario_id, check_id, record)
+        .record_check_redacted(scenario_id, check_id, record)
         .map_err(script::core_err)?;
     let new_status = script::scenarios_of(&project)
         .into_iter()

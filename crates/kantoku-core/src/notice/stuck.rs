@@ -18,6 +18,8 @@ use std::path::Path;
 
 use chrono::{DateTime, FixedOffset};
 use daihon_core::{Dependency, Finding, FindingFrom, Project, Version};
+
+use crate::redact::RedactedWrites;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -415,7 +417,7 @@ pub fn raise(
                 }
                 let id = next_finding_id(&project, report.scenario.as_deref(), &today);
                 project
-                    .add_finding(report.to_finding(&id))
+                    .add_finding_redacted(report.to_finding(&id))
                     .map_err(|e| format!("発見を置けません: {e}"))?;
                 report.finding = Some(id);
             }

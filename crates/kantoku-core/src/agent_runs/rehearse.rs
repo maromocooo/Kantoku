@@ -26,6 +26,7 @@ use daihon_core::{
 use serde::{Deserialize, Serialize};
 
 use super::{marker_value, marker_values, next_finding_id, one_line, run_failure, save_transcript, script_changes};
+use crate::redact::RedactedWrites;
 use crate::workers::{run_worker, WorkerRunner, WorkerTask};
 
 pub const OUTCOME_MARKER: &str = "KANTOKU_REHEARSAL_OUTCOME:";
@@ -210,7 +211,8 @@ pub fn build_prompt(project: &Project, root: &Path, scenario: &str, persona: &st
          - 台本ディレクトリ `{dir}/` は読まない・書かない（中身は答えなので、見ると試しにならない）。`.kantoku/` も読まない。\n\
          - リポジトリのファイルを変えない。試すときは一時ディレクトリを使い、後片づけをする。\n\
          - ペルソナの「我慢できないこと」に当たったら、それも発見として書く。ペルソナに要らない機能だと感じたら、それも書く。\n\
-         - 鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
+         - 鍵・トークン・実在のホスト名・個人の情報を書かない。\n\
+         {rules}\n\
          # 答え方（最後に、次の行で答える）\n\
          {OUTCOME_MARKER} reached|not_reached|aborted\n\
          {SUMMARY_MARKER} <何をして、どうなったかを 1〜2 行で>\n\
@@ -221,6 +223,7 @@ pub fn build_prompt(project: &Project, root: &Path, scenario: &str, persona: &st
          - aborted は環境の問題などで試せなかったときだけ。\n",
         ctx = ctx.render_markdown(),
         root = root.display(),
+        rules = super::REPORTING_RULES,
     ))
 }
 
@@ -350,7 +353,7 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
             rehearsal: Some(rid.clone()),
             extra: Default::default(),
         };
-        let path = project.add_finding(finding).map_err(|e| format!("発見を置けません: {e}"))?;
+        let path = project.add_finding_redacted(finding).map_err(|e| format!("発見を置けません: {e}"))?;
         findings.push(FindingRef { id, kind: kind.clone(), summary: summary.clone(), path });
     }
     let mut summary = one_line(&reply.summary, 300);
@@ -358,7 +361,7 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
         summary.push_str(&format!("\nつまずいた箇所: {}", reply.stumbles.join(" / ")));
     }
     project
-        .add_rehearsal(
+        .add_rehearsal_redacted(
             &opts.scenario,
             Rehearsal {
                 id: rid.clone(),

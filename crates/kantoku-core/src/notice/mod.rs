@@ -161,6 +161,20 @@ impl FileSink {
         &self.path
     }
 
+    /// 書く前の伏せ字。出力先が `<リポジトリ>/.kantoku/` の下なら、そのリポジトリを知っている。
+    fn redactor(&self) -> crate::redact::Redactor {
+        let root = self
+            .path
+            .ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == STATE_DIR))
+            .and_then(Path::parent)
+            .and_then(|p| if p.is_absolute() { Some(p.to_path_buf()) } else { std::fs::canonicalize(p).ok() });
+        match root {
+            Some(r) => crate::redact::Redactor::for_repo(&r),
+            None => crate::redact::Redactor::without_repo(),
+        }
+    }
+
     /// 書いた知らせを読み直す（壊れた行は飛ばす）。
     pub fn read_all(&self) -> Vec<Notice> {
         std::fs::read_to_string(&self.path)
@@ -180,7 +194,9 @@ impl NoticeSink for FileSink {
         if let Some(dir) = self.path.parent() {
             ensure_dir(dir)?;
         }
-        let line = serde_json::to_string(notice)
+        // 本文などに入った絶対パス（ホーム・一時フォルダ・リポジトリ）は伏せてから書く。
+        let notice = self.redactor().value(notice.clone());
+        let line = serde_json::to_string(&notice)
             .map_err(|e| format!("知らせを JSON にできません: {e}"))?;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -367,6 +383,22 @@ mod tests {
         assert_eq!(sink.read_all().len(), 2);
         let gi = std::fs::read_to_string(dir.path().join(".kantoku/.gitignore")).unwrap();
         assert_eq!(gi.lines().last(), Some("*"));
+    }
+
+    #[test]
+    fn file_sink_redacts_absolute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let sink = FileSink::for_root(&root);
+        let body = format!("落ちた: {}/src/a.rs と /Users/someone/x と /var/folders/ab/cd/T/y", root.display());
+        let n = Notice::new(NoticeKind::Stuck, "stuck:x", "題名", body)
+            .with_data(serde_json::json!({ "log": "/home/someone/z" }));
+        sink.send(&n).unwrap();
+        let got = &sink.read_all()[0];
+        assert_eq!(got.body, "落ちた: ./src/a.rs と ~/x と $TMPDIR/y");
+        assert_eq!(got.data["log"], "~/z");
+        assert_eq!(got.fingerprint, n.fingerprint, "the dedupe key is unchanged");
     }
 
     #[test]

@@ -44,6 +44,7 @@ use super::runner::{CheckOutcome, CheckResult, RehearsalNote, RunnerOutput, Scen
 use super::strong::{StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
 use super::{WatchRunner, WatchVerdict};
 use crate::process::{self, CommandSpec};
+use crate::redact::RedactedWrites;
 use crate::workers::WorkerRunner;
 
 /// Name recorded in reports for this runner.
@@ -582,7 +583,7 @@ impl Run<'_> {
     }
 
     fn record(&self, project: &mut Project, sid: &str, check: &Check, rec: CheckRecord, o: &mut CheckOutcome) -> bool {
-        match project.record_check(sid, &check.id, rec) {
+        match project.record_check_redacted(sid, &check.id, rec) {
             Ok(()) => true,
             Err(e) => {
                 o.result = CheckResult::Error;
@@ -780,6 +781,13 @@ impl Run<'_> {
             }
         };
         if let Some(body) = reply.script.as_deref().filter(|b| !b.trim().is_empty()) {
+            // The script goes into the (public) script directory as it is:
+            // Kantoku never rewrites it, so one carrying a home / temp /
+            // repository absolute path is not placed at all.
+            if project.redactor().has_private_path(body) {
+                o.summary = Some(format!("{SCRIPT_HAS_ABSOLUTE_PATH}（置かなかった。次の見張りで強いモデルに書き直させる）"));
+                return o;
+            }
             let rel = project.script_path(sid, &check.id);
             let abs = project.abs(&rel);
             if let Err(e) = write_script(&abs, &with_header(body, sid, &check.id, &check.def_hash)) {
@@ -868,6 +876,10 @@ impl WithProjectDir for StrongRequest {
 // ---------------------------------------------------------------------------
 // Scripts
 // ---------------------------------------------------------------------------
+
+/// Why a script from the strong model was not placed.
+pub const SCRIPT_HAS_ABSOLUTE_PATH: &str =
+    "再実行用スクリプトに絶対パス（ホームディレクトリ・一時フォルダ・リポジトリのルート）が入っている";
 
 /// The two header lines a re-run script must carry (scenario-format 18.6).
 pub fn script_header(sid: &str, cid: &str, def_hash: &str) -> String {

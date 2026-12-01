@@ -34,6 +34,7 @@ pub mod notice;
 pub mod notify;
 pub mod orchestrator;
 pub mod process;
+pub mod redact;
 pub mod runtime_log;
 pub mod settings;
 pub mod watch;
