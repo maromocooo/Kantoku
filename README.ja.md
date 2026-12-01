@@ -86,7 +86,7 @@ kantoku status --root ~/projects/xxx [--json]
 
 - デーモンの DB と状態フォルダは `--db` / `--state-dir`、なければ `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`、なければアプリと同じ場所です。macOS では CLI とアプリが同じ 1 本のデーモンを使います。Linux の既定の DB は `$XDG_DATA_HOME/kantoku/kantoku.db` です。
 - `kantoku watch` の状態は `<リポジトリ>/.kantoku/` に置きます（このフォルダは自分自身を Git の対象外にします）。前回の見張りからコードが変わっていなければ飛ばし（`--force` で実行）、同じリポジトリで見張りを二重に走らせません。`--interval` のとき、デーモンが動いていればデーモンが定期の見張りを引き受けます。動いていなければ前面でループします（`--foreground` で強制）。
-- 見張りは、リポジトリの台本（v2 の `daihon/`、または v1 の `scenarios/`）を Daihon の共通クレート `daihon-core` で読み、着手できるシナリオ（依存が満たされている・見送りでない・詳細がある）の `[auto]` のチェックを 3 段で確かめます。(1) モデルなしで `state/scripts/<シナリオ>/<チェック>.sh` を再実行（終了コード 0 は通った、77 はこの環境では実行できない、それ以外は落ちた）。(2) 判定モデル（`kantoku-judge`。設定は `<リポジトリ>/.kantoku/judge.toml`、既定はモデルを使わない決め打ち）。(3) 強いモデル（エージェント CLI。`KANTOKU_STRONG_MODEL=claude|codex|agy|none`）は、初回・古くなったスクリプト・判定が弱いとき・失敗の診断だけ。強いモデルが残した再実行用スクリプトを Kantoku 自身が走らせてから記録します。結果は根拠つき（`by: script`・`judge`・`model`）で台本の `state/` に書きます。見張りが書くのはそれと `.kantoku/` だけです。`[manual]` のチェックは人だけが付けます。
+- 見張りは、リポジトリの台本（v2 の `daihon/`、または v1 の `scenarios/`）を Daihon の共通クレート `daihon-core` で読み、着手できるシナリオ（依存が満たされている・見送りでない・詳細がある）の `[auto]` のチェックを 3 段で確かめます。(1) モデルなしで `state/scripts/<シナリオ>/<チェック>.sh` を再実行（終了コード 0 は通った、77 はこの環境では実行できない、それ以外は落ちた）。(2) 判定モデル（`kantoku-judge`。設定は `<リポジトリ>/.kantoku/judge.toml`、既定はモデルを使わない決め打ち）。(3) 強いモデル（エージェント CLI。`KANTOKU_STRONG_MODEL=claude|codex|agy|none|cmd:<コマンド>`）は、初回・古くなったスクリプト・判定が弱いとき・失敗の診断だけ。強いモデルが残した再実行用スクリプトを Kantoku 自身が走らせてから記録します。結果は根拠つき（`by: script`・`judge`・`model`）で台本の `state/` に書きます。見張りが書くのはそれと `.kantoku/` だけです。`[manual]` のチェックは人だけが付けます。
 - `--no-model` はモデルを一切呼ばず、モデルが要るチェックは状態を変えずに `needs_model` と報告します。`--json` は、チェックごとの結果（`passed`・`failed`・`skipped`・`needs_model`・`stale_script`・`kept`）、`model_calls`、コードが変わっておらず飛ばしたときの `skipped_run: true` を出します（v2 の `state/` と `.kantoku/` の変化は数えず、台本の中身の書き換えは数えます）。
 - `kantoku daemon start` は、すでに動いていれば 2 本目を立ち上げません。`kantoku status --root R --json` の `periodic` に、定期の見張りの間隔・次に走る時刻・最後に走った時刻と、走らせたのがデーモンかが出ます。
 - 作業エージェントはチェックを付けられません。台本（中身でも `state/` でも）を変えたパーツのブランチは統合しません。
@@ -126,19 +126,60 @@ kantoku judge log --root . [--json] [--compare <a> <b>]           # 判定ログ
 
 ## エージェントを動かす流れ（通し稽古・先行調査・修正ループ）
 
-エージェント CLI を呼びます。Yakusha と先行調査は `KANTOKU_STRONG_MODEL`（`claude`（既定）・`codex`・`agy`・`none`）の強いモデル、`fix` の開発役は `--worker`（または `KANTOKU_WORKER`。既定 `claude`）です。終了コード `5` は、条件を満たさず何も走らせなかったことを表します。
+エージェント CLI を呼びます。Yakusha と先行調査は `KANTOKU_STRONG_MODEL`（`claude`（既定）・`codex`・`agy`・`none`・`cmd:<コマンド>`）の強いモデル、`fix` の開発役は `--worker`（または `KANTOKU_WORKER`。既定 `claude`。値は同じ）です。終了コード `5` は、条件を満たさず何も走らせなかったことを表します（条件はモデルを用意する前に確かめます）。
 
 ```bash
 kantoku rehearse --root . <シナリオ> [--persona <id>] [--force] [--json]    # Yakusha がペルソナを演じる。通し稽古と発見を記録
 kantoku spike run --root . [<先行調査>] [--force] [--json]                   # 省くと先に片づけるもの。可・条件つき可・不可と根拠を記録
-kantoku fix --root . [--scenario <id>] [--dry-run] [--yes] [--max-retries 3] [--worker claude|codex|agy] [--no-model] [--json]
+kantoku fix --root . [--scenario <id>] [--dry-run] [--yes] [--max-retries 3] [--worker claude|codex|agy|cmd:<コマンド>] [--no-model] [--json]
 kantoku watch --root . --once --rehearse                                    # auto が全部通ったシナリオで、見張りのあとに通し稽古
 ```
 
 - `rehearse` が Yakusha に渡すのは、ペルソナのファイルとシナリオの 1 行・概要だけ（`daihon_core::yakusha_context`）。手順・要件・チェック・状態・`spec.md` は渡しません。auto が全部通り、ペルソナが承認済み（`daihon approve persona <id>`）になるまでは断ります。結果はシナリオの状態（`rehearsals`）に、発見は `state/findings/`（`from: yakusha`）に置き、`sakka consult --finding <id>` を案内します。見張りのあとの自動の通し稽古は既定で切ってあり、`.kantoku/rehearse.json` の `{"auto": true}` か `kantoku watch --rehearse` で入れます（`--no-model` では走りません）。
 - `spike run` は問い・合格条件・期限を渡し、できるだけ本物の条件で試して試作を `prototypes/<先行調査>/` に残すよう頼み、結果を `record_spike` で記録します。不可・条件つき可なら発見（`spike-result`）と、試験用の出力先への知らせを 1 件出し、`sakka consult --spike <id>` を案内します。期限を過ぎて未決なら、先に「続ける・方式を変える・範囲を縮める」を決めるよう促します（`--force` で続行）。
-- `fix`（`daihon fix` の後継）は `.kantoku/tasks/` にタスクを起票し（作業エージェント向けの文脈と、落ちたチェックの操作・期待・理由。`--dry-run` はここまで）、確認のあと開発役に着手させ、そのシナリオの見張りを回します。`--max-retries` 回まで繰り返します。開発役が台本ディレクトリ（中身でも `state/` でも）を書き換えたら、その回は失敗として見張りを回さず、`script_guard` の知らせを書いて止まります（Kantoku はファイルを戻しません）。全部の試行が通らなければ詰まりの知らせを出します。見張りでも、同じチェックが `unresolved_minutes` 分落ち続けたら詰まりの知らせを出します。
+- `fix`（`daihon fix` の後継）は `.kantoku/tasks/` にタスクを起票し（作業エージェント向けの文脈と、落ちたチェックの操作・期待・理由。`--dry-run` はここまで）、確認のあと開発役に着手させ、そのシナリオの見張りを回します。`--max-retries` 回まで繰り返します。開発役が台本ディレクトリ（中身でも `state/` でも）を書き換えたら、その回は失敗として見張りを回さず、`script_guard` の知らせを書いて止まります（Kantoku はファイルを戻しません）。全部の試行が通らなければ詰まりの知らせを出します。見張りでも、チェックが `unresolved_minutes` 分落ち続けたら詰まりの知らせを出します。知らせは止まっているシナリオ（できること）ごとに 1 件で、落ちているチェックは本文に並べます。重複を防ぐ鍵もシナリオ単位です。
+- `spike list` は、結果が不可の先行調査を「結果待ち」と出しません。待っているシナリオに「先行調査が不可。代替案か見送りを決める」と `sakka consult --spike <id>` の案内を出します。条件つき可は、条件と同じ案内を出します。
 - エージェントとのやりとりは `.kantoku/` に残します（git には載せません）。
+
+### モデルの代わりに外部コマンドを差す（`cmd:`）
+
+`KANTOKU_STRONG_MODEL`・`KANTOKU_WORKER`・`fix --worker` は `cmd:<コマンド行>` も受け付けます（`kantoku judge --use cmd:…` と同じ考え方）。本物のモデルを呼ばずに、初回の検証・通し稽古・先行調査・修正ループ・「開発役が台本を書き換えたら取り込まない」を偽のコマンドで観察するため、またローカルのモデルを差すための口です。デーモンは、これまでどおり自分の環境の `KANTOKU_STRONG_MODEL` を読みます。
+
+- コマンド行はシェルと同じように引用符で区切ります（シェルは通しません）。カレントディレクトリはリポジトリのルートです。
+- プロンプトは標準入力で渡します。同じ中身のファイルの場所を `$KANTOKU_PROMPT_FILE`、ルートを `$KANTOKU_ROOT` で渡します。
+- 標準出力を答えとして読みます。プロンプトが求める `KANTOKU_…:` の行を出してください。書いたファイルはエージェントの変更として扱います（台本ディレクトリを書いたら、答えは使わない・修正の試行は失敗）。
+- エージェントの時間切れで止めます。`actor` には `cmd:<ファイル名>` を記録します。
+
+```bash
+KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # 初回の検証 → 再実行用スクリプト → by: script
+KANTOKU_WORKER="cmd:$PWD/fake-model.sh" kantoku fix --root . --yes
+```
+
+最小の `fake-model.sh`（実行権をつける）:
+
+```sh
+#!/bin/sh
+# fake-model.sh — prints fixed answers instead of calling a model
+prompt=$(cat)                                   # the prompt (also in "$KANTOKU_PROMPT_FILE")
+case "$prompt" in
+  *KANTOKU_VERIFY_RESULT*)                      # the watch's strong model: write the re-run script draft
+    draft=$(printf '%s\n' "$prompt" | sed -n 's/^- 書く場所（リポジトリのルートから）: //p' | head -n 1)
+    mkdir -p "$(dirname "$draft")"
+    { echo '#!/usr/bin/env bash'
+      printf '%s\n' "$prompt" | grep -E '^# (daihon-check|def-hash):' | head -n 2
+      echo 'exit 0'; } > "$draft"
+    echo 'KANTOKU_VERIFY_RESULT: passed'
+    echo 'KANTOKU_VERIFY_SUMMARY: fake: wrote a script that exits 0' ;;
+  *KANTOKU_SPIKE_RESULT*)                       # a spike run
+    echo 'KANTOKU_SPIKE_RESULT: no_go'
+    echo 'KANTOKU_SPIKE_EVIDENCE: fake: did not reach the app' ;;
+  *KANTOKU_REHEARSAL_OUTCOME*)                  # a Yakusha rehearsal
+    echo 'KANTOKU_REHEARSAL_OUTCOME: reached'
+    echo 'KANTOKU_REHEARSAL_SUMMARY: fake: got there' ;;
+  *)                                            # the developer of fix (try: edit daihon/state/… to see the guard)
+    echo 'KANTOKU_SUMMARY: fake: changed nothing' ;;
+esac
+```
 
 ## 基本の使い方
 

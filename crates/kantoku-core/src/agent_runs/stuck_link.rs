@@ -1,7 +1,8 @@
 //! 見張り・修正ループから詰まりの知らせ（`notice::stuck`、設計メモ 6.2）へのつなぎ。
 //!
 //! * 見張り: 同じチェック（同じ定義）が見張りのたびに落ち続け、最初に落ちてから
-//!   `unresolved_minutes` 分たった → 「未解決のまま一定時間」。
+//!   `unresolved_minutes` 分たった → 「未解決のまま一定時間」。知らせは止まっている
+//!   シナリオごとに 1 件で、落ちているチェックは本文に並べる。
 //! * 修正ループ: 上限まで試して通らない → 「試行が全敗」。
 //!
 //! どちらも [`StuckReport`] を組み立てて [`stuck::raise`] を呼ぶ（発見を置き、
@@ -96,50 +97,103 @@ pub fn failing_chain(project: &Project, scenario: &str, check: &str) -> Vec<Reco
     chain
 }
 
-/// 見張りで落ちたチェック 1 つについて、落ち続けていて一定時間たっていれば
-/// 詰まりの知らせを出す。出さなければ `None`。
+/// 落ち続けているチェック 1 つ（見張りの知らせの材料）。
+struct StuckCheck<'a> {
+    outcome: &'a CheckOutcome,
+    chain: Vec<Record>,
+    since: DateTime<FixedOffset>,
+}
+
+/// 見張りで落ちたチェックのうち、シナリオ `scenario` のものについて、落ち続けていて
+/// 一定時間たったものがあれば、そのシナリオ（止まっている「できること」）ごとに
+/// 詰まりの知らせを 1 件出す。落ちているチェックは本文の中に並べる。
+/// 同じ詰まりを見分ける鍵もシナリオ単位（`watch/<scenario>/<いちばん古い落ち始め>`）。
+/// 出さなければ `None`。
 pub fn raise_for_watch(
     root: &Path,
     project: &Project,
-    outcome: &CheckOutcome,
+    scenario: &str,
+    outcomes: &[CheckOutcome],
     cfg: &NoticeConfig,
     now: DateTime<FixedOffset>,
 ) -> Option<Result<RaiseOutcome, String>> {
-    let chain = failing_chain(project, &outcome.scenario, &outcome.check);
-    // 1 回落ちただけでは「落ち続けている」としない。
-    if chain.len() < 2 {
-        return None;
+    let failed: Vec<&CheckOutcome> = outcomes
+        .iter()
+        .filter(|o| o.scenario == scenario && o.result == crate::watch::CheckResult::Failed)
+        .collect();
+    let mut stuck: Vec<StuckCheck> = Vec::new();
+    for o in &failed {
+        let chain = failing_chain(project, scenario, &o.check);
+        // 1 回落ちただけでは「落ち続けている」としない。
+        if chain.len() < 2 {
+            continue;
+        }
+        let Some(since) = parse_at(&chain[0]) else { continue };
+        let situation = StuckSituation { since: Some(since), ..Default::default() };
+        if should_notify(&situation, &cfg.stuck, now).is_none() {
+            continue;
+        }
+        stuck.push(StuckCheck { outcome: o, chain, since });
     }
-    let since = parse_at(&chain[0])?;
+    let since = stuck.iter().map(|s| s.since).min()?;
     let situation = StuckSituation { since: Some(since), ..Default::default() };
     let trigger = should_notify(&situation, &cfg.stuck, now)?;
-    let sid = &outcome.scenario;
-    let attempts: Vec<Attempt> = chain
-        .iter()
+
+    // 試したこと: 見張り 1 回を 1 行に（新しい記録どうしを揃えて、古い順に最大 5 回）。
+    let rounds = stuck.iter().map(|s| s.chain.len()).max().unwrap_or(0).min(5);
+    let attempts: Vec<Attempt> = (0..rounds)
         .rev()
-        .take(5)
-        .rev()
-        .map(|r| Attempt {
-            what: format!(
-                "見張り（{}{}、{}）で {} を確かめた",
-                r.by,
-                r.actor.as_deref().map(|a| format!(" {a}")).unwrap_or_default(),
-                r.at.as_deref().unwrap_or("日時不明"),
-                outcome.check
-            ),
-            why_failed: record_reason(r),
+        .filter_map(|back| {
+            let rows: Vec<(&str, &Record)> = stuck
+                .iter()
+                .filter(|s| s.chain.len() > back)
+                .map(|s| (s.outcome.check.as_str(), &s.chain[s.chain.len() - 1 - back]))
+                .collect();
+            let (_, first) = rows.first()?;
+            let checks: Vec<&str> = rows.iter().map(|(c, _)| *c).collect();
+            Some(Attempt {
+                what: format!(
+                    "見張り（{}{}、{}）で {} を確かめた",
+                    first.by,
+                    first.actor.as_deref().map(|a| format!(" {a}")).unwrap_or_default(),
+                    first.at.as_deref().unwrap_or("日時不明"),
+                    checks.join("・")
+                ),
+                why_failed: if rows.len() == 1 {
+                    record_reason(first)
+                } else {
+                    rows.iter().map(|(c, r)| format!("{c}: {}", record_reason(r))).collect::<Vec<_>>().join(" / ")
+                },
+            })
         })
         .collect();
-    let last = chain.last().map(record_reason).unwrap_or_default();
+    let failing_checks: Vec<String> = failed
+        .iter()
+        .map(|o| {
+            let reason = o
+                .summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| one_line(s, 160))
+                .or_else(|| project.script.state.scenarios.get(scenario).and_then(|st| st.checks.get(&o.check)).and_then(|e| e.result.as_ref()).map(record_reason))
+                .unwrap_or_else(|| "理由の記録なし".into());
+            let note = if stuck.iter().any(|s| s.outcome.check == o.check) { "" } else { "（落ちたのは今回が初めて）" };
+            format!("{}: {reason}{note}", o.check)
+        })
+        .collect();
+    let first = &stuck[0];
+    let last = first.chain.last().map(record_reason).unwrap_or_default();
+    let model = stuck.iter().find_map(|s| s.outcome.diagnosis.as_deref());
     let report = StuckReport {
-        id: format!("watch/{sid}/{}/{}", outcome.check, since.format("%Y%m%dT%H%M%S")),
-        scenario: Some(sid.clone()),
-        capability: scenario_line(project, sid).unwrap_or_else(|| sid.clone()),
+        id: format!("watch/{scenario}/{}", since.format("%Y%m%dT%H%M%S")),
+        scenario: Some(scenario.to_string()),
+        capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
         trigger,
         attempts,
-        diagnosis: diagnosis(outcome.diagnosis.as_deref(), outcome.summary.as_deref().unwrap_or(&last)),
-        choices: default_choices(&dependents(project, sid)),
-        still_moving: still_moving(project, sid),
+        failing_checks,
+        diagnosis: diagnosis(model, first.outcome.summary.as_deref().unwrap_or(&last)),
+        choices: default_choices(&dependents(project, scenario)),
+        still_moving: still_moving(project, scenario),
         finding: None,
     };
     let mut ledger = Ledger::load_for_root(root);
@@ -175,6 +229,7 @@ pub fn raise_for_fix(
         capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
         trigger,
         attempts,
+        failing_checks: Vec::new(),
         diagnosis: diagnosis(model_diagnosis, last_reason),
         choices: default_choices(&dependents(project, scenario)),
         still_moving: still_moving(project, scenario),

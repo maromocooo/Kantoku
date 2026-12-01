@@ -19,7 +19,10 @@
 //! verifies the `[auto]` checks in three tiers (re-run script → judge model →
 //! strong model); see `kantoku_core::watch::verify`. `--no-model` calls no
 //! model at all. The strong model is an agent CLI chosen with
-//! `KANTOKU_STRONG_MODEL` (`claude` (default) | `codex` | `agy` | `none`).
+//! `KANTOKU_STRONG_MODEL` (`claude` (default) | `codex` | `agy` | `none` |
+//! `cmd:<command line>` — an external command in place of a model).
+//! The developer of `kantoku fix` is chosen the same way with `KANTOKU_WORKER`
+//! or `--worker`.
 //!
 //! `kantoku watch` needs only the repository: no database, no project
 //! registration, no app. Its state lives in `<REPO>/.kantoku/`. With
@@ -73,13 +76,16 @@ pub struct RunnerConfig {
 pub type RunnerFactory = Arc<dyn Fn(&RunnerConfig) -> Arc<dyn WatchRunner> + Send + Sync>;
 
 /// Which agent an agent run needs (see [`AgentFactory`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentRole {
     /// The strong model: Yakusha (`rehearse`) and spike runs. Chosen with
     /// `KANTOKU_STRONG_MODEL` by default.
     Strong,
     /// The developer of `kantoku fix` (`--worker`).
     Developer(WorkerKind),
+    /// The developer of `kantoku fix` as an external command
+    /// (`--worker cmd:<command line>`; the line after `cmd:`).
+    DeveloperCommand(String),
 }
 
 /// Builds the agent CLI for an agent run (tests inject mocks).
@@ -125,15 +131,20 @@ impl CliDeps {
         }
         let workers = kantoku_core::settings::WorkerSettings::default();
         match role {
-            AgentRole::Strong => kantoku_core::watch::host::strong_worker_from_env(&workers).ok_or_else(|| {
-                format!(
-                    "強いモデルがありません（{}=none）。claude・codex・agy のどれかを選んでください",
-                    kantoku_core::watch::host::STRONG_MODEL_ENV
-                )
-            }),
+            AgentRole::Strong => {
+                let env = kantoku_core::watch::host::STRONG_MODEL_ENV;
+                match kantoku_core::watch::host::strong_choice_from_env()? {
+                    Some(choice) => choice.runner(&workers),
+                    None => Err(format!(
+                        "強いモデルがありません（{env}={}）。claude・codex・agy・cmd:<コマンド行> のどれかを選んでください",
+                        std::env::var(env).unwrap_or_default().trim()
+                    )),
+                }
+            }
             AgentRole::Developer(kind) => kantoku_core::workers::WorkerSet::from_settings(&workers)
                 .get(kind)
                 .ok_or_else(|| format!("開発役 {kind} がありません")),
+            AgentRole::DeveloperCommand(line) => kantoku_core::workers::AgentChoice::Command(line).runner(&workers),
         }
     }
 

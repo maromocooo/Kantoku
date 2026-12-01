@@ -179,25 +179,33 @@ fn choose(project: &Project, opts: &SpikeRunOptions) -> Result<String, SpikeRunR
     }
 }
 
-/// 先行調査を 1 本走らせ、結果を記録する。
-pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions) -> Result<SpikeRunResult, String> {
-    let mut project = notice::open_project(root)?;
+/// 走らせる前に確かめる条件（強いモデルを用意する前に呼ぶ）: どれを走らせるか、
+/// もう結果があるか、期限を過ぎて未決か。`Ok(Ok(id))` なら走らせてよい。
+/// `Ok(Err(r))` は理由つきの「走らせない」。`rehearse::preconditions` と同じく、
+/// 強いモデルがあるかどうかより先に確かめる。
+pub fn precheck(root: &Path, opts: &SpikeRunOptions) -> Result<Result<String, SpikeRunResult>, String> {
+    let project = notice::open_project(root)?;
+    precheck_project(&project, root, opts)
+}
+
+fn precheck_project(project: &Project, root: &Path, opts: &SpikeRunOptions) -> Result<Result<String, SpikeRunResult>, String> {
     if project.script.version != Version::V2 {
         return Err("先行調査は v2 の台本だけで使えます（daihon migrate）".into());
     }
-    let spike = match choose(&project, opts) {
+    let spike = match choose(project, opts) {
         Ok(id) => id,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(Err(r)),
     };
-    let def = project.script.spike(&spike).cloned().ok_or_else(|| format!("先行調査 `{spike}` は台本にありません"))?;
+    if project.script.spike(&spike).is_none() {
+        return Err(format!("先行調査 `{spike}` は台本にありません"));
+    }
     let report = status_report(&project.script);
-    let view = report.spikes.iter().find(|s| s.id == spike).cloned();
-    if let Some(v) = &view {
+    if let Some(v) = report.spikes.iter().find(|s| s.id == spike) {
         if v.status != SpikeStatus::Open && !opts.force {
-            return Ok(SpikeRunResult::AlreadyDecided { spike, result: v.status.label().to_string() });
+            return Ok(Err(SpikeRunResult::AlreadyDecided { spike, result: v.status.label().to_string() }));
         }
         if v.overdue && !opts.force {
-            return Ok(SpikeRunResult::Overdue {
+            return Ok(Err(SpikeRunResult::Overdue {
                 prompt: spikes::overdue_prompt(&spike, v.deadline.as_deref()),
                 deadline: v.deadline.clone(),
                 choices: vec![
@@ -205,9 +213,22 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
                     format!("方式を変える・範囲を縮める: sakka consult --spike {spike}（台本の先行調査を直してから走らせる）"),
                 ],
                 spike,
-            });
+            }));
         }
     }
+    Ok(Ok(spike))
+}
+
+/// 先行調査を 1 本走らせ、結果を記録する。
+pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions) -> Result<SpikeRunResult, String> {
+    let mut project = notice::open_project(root)?;
+    let spike = match precheck_project(&project, root, opts)? {
+        Ok(id) => id,
+        Err(r) => return Ok(r),
+    };
+    let def = project.script.spike(&spike).cloned().ok_or_else(|| format!("先行調査 `{spike}` は台本にありません"))?;
+    let report = status_report(&project.script);
+    let view = report.spikes.iter().find(|s| s.id == spike).cloned();
     let prompt = build_prompt(&project, root, &spike)?;
     let result = run_worker(
         runner,
@@ -228,7 +249,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     let reply = parse_reply(&result.stdout).ok_or_else(|| {
         format!(
             "強いモデル（{}）の答えに `{RESULT_MARKER}` の行がありません{}",
-            result.worker,
+            runner.name(),
             transcript.as_deref().map(|t| format!("（やりとり: {t}）")).unwrap_or_default()
         )
     })?;
@@ -263,7 +284,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     }
     let box_rel = box_dir(&spike);
     let has_box = root.join(&box_rel).is_dir();
-    let actor = result.worker.to_string();
+    let actor = runner.name();
     project
         .record_spike_redacted(
             &spike,

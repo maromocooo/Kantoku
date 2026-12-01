@@ -20,7 +20,7 @@ fn mock_workers(log: Arc<std::sync::Mutex<Vec<String>>>) -> WorkerSet {
             let file = match kind {
                 WorkerKind::Agy => "README.md".to_string(),
                 WorkerKind::Codex => "tests/test_cli.sh".to_string(),
-                WorkerKind::Claude => "src/main.sh".to_string(),
+                WorkerKind::Claude | WorkerKind::Command => "src/main.sh".to_string(),
             };
             MockResponse {
                 exit_code: 0,

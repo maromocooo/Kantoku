@@ -437,6 +437,42 @@ fn spike_list_shows_questions_results_waiting_and_next() {
 }
 
 #[test]
+fn spike_list_says_what_to_decide_for_no_go_and_conditional() {
+    let (_d, root) = sample_repo();
+    set_deadline(&root, "global-hotkey", "2999-12-31");
+    let mut p = Project::open(&root).unwrap();
+    p.record_spike(
+        "global-hotkey",
+        SpikeResultInput {
+            result: SpikeVerdict::NoGo,
+            by: By::Human,
+            actor: Some("owner".into()),
+            at: None,
+            conditions: None,
+            criteria: BTreeMap::new(),
+            evidence: Evidence { summary: Some("常駐プロセスには届かなかった".into()), ..Default::default() },
+            r#box: None,
+        },
+    )
+    .unwrap();
+    let out = run_ok(&["spike", "list", "--root", s(&root)]);
+    assert!(out.contains("- global-hotkey [不可]"), "{out}");
+    assert!(!out.contains("の結果待ち"), "a no-go spike is not something to wait for:\n{out}");
+    assert!(out.contains("先行調査が不可。代替案か見送りを決める（sakka consult --spike global-hotkey）"), "{out}");
+    assert!(out.contains("着手待ち: hotkey-resume（先行調査 global-hotkey が不可。代替案か見送りを決める"), "{out}");
+    assert!(out.contains("    相談: sakka consult --spike global-hotkey"), "{out}");
+    // Conditional: its conditions and where to talk it over.
+    assert!(out.contains("notify-permission [条件つき可]"), "{out}");
+    assert!(out.contains("  条件: "), "{out}");
+    assert!(out.contains("→ この条件で進めてよいか確かめる（sakka consult --spike notify-permission）"), "{out}");
+
+    let v = json(&["spike", "list", "--root", s(&root), "--json"]);
+    assert_eq!(v["blocked"][0]["no_go"][0], "global-hotkey");
+    let n = v["spikes"].as_array().unwrap().iter().find(|x| x["id"] == "notify-permission").unwrap();
+    assert!(n["prompt"].as_str().unwrap().starts_with("条件つき可（条件: "), "{n}");
+}
+
+#[test]
 fn overdue_spike_prompts_and_notifies_once() {
     let (_d, root) = sample_repo();
     set_deadline(&root, "global-hotkey", "2026-01-01");

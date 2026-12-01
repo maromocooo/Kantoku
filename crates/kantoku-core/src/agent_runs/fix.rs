@@ -287,7 +287,7 @@ pub fn run_fix(
                 Some(&format!("試行 {n} / {max}。前回はまだ通らなかった: {prev}")),
             )?;
         }
-        progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.kind(), task.path));
+        progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.name(), task.path));
         let prompt = developer_prompt(&project, &task);
         let result = run_worker(
             developer,
@@ -298,7 +298,7 @@ pub fn run_fix(
         let mut attempt = FixAttempt {
             n,
             task: task.path.clone(),
-            worker: developer.kind().to_string(),
+            worker: developer.name(),
             worker_summary: result.markers.summary.clone(),
             worker_exit_code: result.exit_code,
             changed_files: changed.clone(),
@@ -319,7 +319,7 @@ pub fn run_fix(
         if !touched.is_empty() {
             attempt.reason = Some(format!("開発役が台本ディレクトリを書き換えた: {}", touched.join(", ")));
             attempts.push(attempt);
-            let notice = script_guard_notice(root, &scenario, developer.kind().as_str(), &touched, &format!("{stamp}-{n}"))?;
+            let notice = script_guard_notice(root, &scenario, &developer.name(), &touched, &format!("{stamp}-{n}"))?;
             return Ok(FixOutcome::ScriptTouched { scenario, attempts, files: touched, notice });
         }
         progress(&format!("試行 {n}/{max}: 見張りで {scenario} を確かめ直します"));

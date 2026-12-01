@@ -133,6 +133,10 @@ pub struct WorkerRunResult {
 
 pub trait WorkerRunner: Send + Sync {
     fn kind(&self) -> WorkerKind;
+    /// Name recorded as `actor` and shown to people (`claude`, `cmd:fake.sh`…).
+    fn name(&self) -> String {
+        self.kind().as_str().to_string()
+    }
     /// Execute the task in `task.workdir` (no diffing; see [`run_worker`]).
     fn execute(&self, task: &WorkerTask) -> ExecOutcome;
     /// Execute the task while streaming live tool/stdout/stderr activity to

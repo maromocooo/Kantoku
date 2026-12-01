@@ -86,7 +86,7 @@ kantoku status --root ~/projects/xxx [--json]
 
 - The daemon uses `--db` / `--state-dir`, else `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`, else the desktop app's database, so on macOS the CLI and the app share one daemon. On Linux the default database is `$XDG_DATA_HOME/kantoku/kantoku.db`.
 - `kantoku watch` keeps its state in `<repo>/.kantoku/` (the folder ignores itself in Git). It skips a run when the code has not changed since the last completed watch (`--force` runs anyway), and never runs two watches on one repository at once. With `--interval`, a running daemon takes the periodic watch over; otherwise the loop runs in the foreground (`--foreground` forces this).
-- The watch reads the repository's Daihon script (v2 `daihon/`, or v1 `scenarios/`) with Daihon's shared crate `daihon-core` and verifies the `[auto]` checks of the scenarios that can be worked on (dependencies met, not declined, detailed), in three tiers: (1) re-run `state/scripts/<scenario>/<check>.sh` without a model (exit 0 passed, 77 cannot run here, else failed); (2) the judge model (`kantoku-judge`, `<repo>/.kantoku/judge.toml`; the built-in heuristic by default); (3) the strong model (an agent CLI, `KANTOKU_STRONG_MODEL=claude|codex|agy|none`) for first-time checks, stale scripts, unsure judges and failure diagnosis — it leaves a re-run script that Kantoku runs itself before recording. Each result is written with its evidence (`by: script` / `judge` / `model`) to the script's `state/`; the watch writes nothing else but `.kantoku/`. `[manual]` checks are for people only.
+- The watch reads the repository's Daihon script (v2 `daihon/`, or v1 `scenarios/`) with Daihon's shared crate `daihon-core` and verifies the `[auto]` checks of the scenarios that can be worked on (dependencies met, not declined, detailed), in three tiers: (1) re-run `state/scripts/<scenario>/<check>.sh` without a model (exit 0 passed, 77 cannot run here, else failed); (2) the judge model (`kantoku-judge`, `<repo>/.kantoku/judge.toml`; the built-in heuristic by default); (3) the strong model (an agent CLI, `KANTOKU_STRONG_MODEL=claude|codex|agy|none|cmd:<command>`) for first-time checks, stale scripts, unsure judges and failure diagnosis — it leaves a re-run script that Kantoku runs itself before recording. Each result is written with its evidence (`by: script` / `judge` / `model`) to the script's `state/`; the watch writes nothing else but `.kantoku/`. `[manual]` checks are for people only.
 - `--no-model` calls no model; checks that need one are reported as `needs_model` and left unchanged. `--json` prints each check's result (`passed`, `failed`, `skipped`, `needs_model`, `stale_script`, `kept`), `model_calls`, and `skipped_run: true` when the code was unchanged (changes under the v2 `state/` and `.kantoku/` do not count; edits to the script's content do).
 - `kantoku daemon start` refuses to start a second daemon. `kantoku status --root R --json` shows the periodic watch (`periodic`: interval, next run, last run and whether the daemon ran it).
 - Work agents cannot mark checks: a part whose branch changes the script (content or `state/`) is not merged.
@@ -126,19 +126,60 @@ kantoku judge log --root . [--json] [--compare <a> <b>]           # judge log su
 
 ## Agent Runs: Rehearsal, Spikes and the Fix Loop
 
-These call an agent CLI. Yakusha and spikes use the strong model chosen with `KANTOKU_STRONG_MODEL` (`claude` default, `codex`, `agy`, `none`); the developer of `fix` is `--worker` (or `KANTOKU_WORKER`, default `claude`). Exit code `5` means a condition was not met and nothing ran.
+These call an agent CLI. Yakusha and spikes use the strong model chosen with `KANTOKU_STRONG_MODEL` (`claude` default, `codex`, `agy`, `none`, `cmd:<command>`); the developer of `fix` is `--worker` (or `KANTOKU_WORKER`, default `claude`; same values). Exit code `5` means a condition was not met and nothing ran (checked before any model is prepared).
 
 ```bash
 kantoku rehearse --root . <scenario> [--persona <id>] [--force] [--json]   # Yakusha plays the persona; records the rehearsal and its findings
 kantoku spike run --root . [<spike>] [--force] [--json]                    # default: the spike to settle first; go / conditional / no-go with evidence
-kantoku fix --root . [--scenario <id>] [--dry-run] [--yes] [--max-retries 3] [--worker claude|codex|agy] [--no-model] [--json]
+kantoku fix --root . [--scenario <id>] [--dry-run] [--yes] [--max-retries 3] [--worker claude|codex|agy|cmd:<command>] [--no-model] [--json]
 kantoku watch --root . --once --rehearse                                   # rehearse after the checks when a scenario's auto checks all pass
 ```
 
 - `rehearse` shows Yakusha only the persona file and the scenario's line and overview (`daihon_core::yakusha_context`); never the steps, requirements, checks, state or `spec.md`. It refuses until the scenario's auto checks all pass and the persona is approved (`daihon approve persona <id>`). The result goes to the scenario state (`rehearsals`), findings to `state/findings/` (`from: yakusha`) → `sakka consult --finding <id>`. Automatic rehearsals after a watch are off by default: `.kantoku/rehearse.json` `{"auto": true}` or `kantoku watch --rehearse` (never with `--no-model`).
 - `spike run` gives the question, criteria and deadline, asks to test under real conditions and to keep the prototype in `prototypes/<spike>/`, and records the verdict with `record_spike`. No-go / conditional also places a finding (`spike-result`) and one notice in the test sink → `sakka consult --spike <id>`. An overdue open spike asks you to continue, change the approach or narrow it first (`--force` continues).
-- `fix` (successor of `daihon fix`) files a task in `.kantoku/tasks/` (the worker context plus each failing check's operation, expectation and reason; `--dry-run` stops here), asks, lets the developer work, then re-runs the watch on that scenario, up to `--max-retries`. If the developer changed the script directory (content or `state/`), that attempt fails, the watch is not run, a `script_guard` notice is written and the loop stops; Kantoku does not revert the files. When every attempt fails, a stuck notice is raised. The watch also raises one when the same check keeps failing for `unresolved_minutes`.
+- `fix` (successor of `daihon fix`) files a task in `.kantoku/tasks/` (the worker context plus each failing check's operation, expectation and reason; `--dry-run` stops here), asks, lets the developer work, then re-runs the watch on that scenario, up to `--max-retries`. If the developer changed the script directory (content or `state/`), that attempt fails, the watch is not run, a `script_guard` notice is written and the loop stops; Kantoku does not revert the files. When every attempt fails, a stuck notice is raised. The watch also raises one when a check keeps failing for `unresolved_minutes`: one notice per stuck scenario (capability), listing its failing checks in the body; it is deduplicated per scenario.
+- `spike list` tells a no-go spike apart from one still open: the waiting scenario shows "先行調査が不可。代替案か見送りを決める" with `sakka consult --spike <id>` instead of "waiting for the result"; a conditional one shows its conditions and the same pointer.
 - Transcripts of agent runs are kept under `.kantoku/` (not in git).
+
+### An external command instead of a model (`cmd:`)
+
+`KANTOKU_STRONG_MODEL`, `KANTOKU_WORKER` and `fix --worker` also take `cmd:<command line>` (like `kantoku judge --use cmd:…`): to watch the first verification, rehearsals, spikes, the fix loop and the script guard with a fake command and no real model, or to plug in a local model. The daemon reads `KANTOKU_STRONG_MODEL` from its environment as before.
+
+- The line is split like a shell would (quotes), but no shell runs it. It starts in the repository root.
+- The prompt comes on stdin; the same text is in the file `$KANTOKU_PROMPT_FILE`, and the root in `$KANTOKU_ROOT`.
+- Stdout is the answer: print the same `KANTOKU_…:` lines the prompt asks for. Files it writes count as the agent's changes (writing the script directory makes the answer unusable / the fix attempt fail).
+- It is killed after the agent timeout. Its name (`cmd:<file name>`) is recorded as `actor`.
+
+```bash
+KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # first verification → re-run script → by: script
+KANTOKU_WORKER="cmd:$PWD/fake-model.sh" kantoku fix --root . --yes
+```
+
+A minimal `fake-model.sh` (make it executable):
+
+```sh
+#!/bin/sh
+# fake-model.sh — prints fixed answers instead of calling a model
+prompt=$(cat)                                   # the prompt (also in "$KANTOKU_PROMPT_FILE")
+case "$prompt" in
+  *KANTOKU_VERIFY_RESULT*)                      # the watch's strong model: write the re-run script draft
+    draft=$(printf '%s\n' "$prompt" | sed -n 's/^- 書く場所（リポジトリのルートから）: //p' | head -n 1)
+    mkdir -p "$(dirname "$draft")"
+    { echo '#!/usr/bin/env bash'
+      printf '%s\n' "$prompt" | grep -E '^# (daihon-check|def-hash):' | head -n 2
+      echo 'exit 0'; } > "$draft"
+    echo 'KANTOKU_VERIFY_RESULT: passed'
+    echo 'KANTOKU_VERIFY_SUMMARY: fake: wrote a script that exits 0' ;;
+  *KANTOKU_SPIKE_RESULT*)                       # a spike run
+    echo 'KANTOKU_SPIKE_RESULT: no_go'
+    echo 'KANTOKU_SPIKE_EVIDENCE: fake: did not reach the app' ;;
+  *KANTOKU_REHEARSAL_OUTCOME*)                  # a Yakusha rehearsal
+    echo 'KANTOKU_REHEARSAL_OUTCOME: reached'
+    echo 'KANTOKU_REHEARSAL_SUMMARY: fake: got there' ;;
+  *)                                            # the developer of fix (try: edit daihon/state/… to see the guard)
+    echo 'KANTOKU_SUMMARY: fake: changed nothing' ;;
+esac
+```
 
 ## Typical Workflow
 

@@ -333,13 +333,21 @@ impl Run<'_> {
             let now = chrono::Local::now().fixed_offset();
             let failed: Vec<CheckOutcome> =
                 self.summary.checks.iter().filter(|c| c.result == CheckResult::Failed).cloned().collect();
+            // 止まっているシナリオ（できること）ごとに 1 件。
+            let mut scenarios: Vec<String> = Vec::new();
             for c in &failed {
-                match crate::agent_runs::stuck_link::raise_for_watch(self.root, project, c, &cfg, now) {
+                if !scenarios.contains(&c.scenario) {
+                    scenarios.push(c.scenario.clone());
+                }
+            }
+            for sid in &scenarios {
+                match crate::agent_runs::stuck_link::raise_for_watch(self.root, project, sid, &failed, &cfg, now) {
                     Some(Ok(crate::notice::stuck::RaiseOutcome::Sent { receipt, finding })) => {
+                        let checks: Vec<&str> =
+                            failed.iter().filter(|c| &c.scenario == sid).map(|c| c.check.as_str()).collect();
                         let line = format!(
-                            "{}/{}: 落ち続けているため詰まりの知らせを出した（{}{}）",
-                            c.scenario,
-                            c.check,
+                            "{sid}（{}）: 落ち続けているため詰まりの知らせを出した（{}{}）",
+                            checks.join("・"),
                             receipt.location,
                             finding.map(|f| format!("、sakka consult --finding {f}")).unwrap_or_default()
                         );
@@ -347,7 +355,7 @@ impl Run<'_> {
                         self.summary.stuck_notices.push(line);
                     }
                     Some(Ok(_)) | None => {}
-                    Some(Err(e)) => self.summary.stuck_notices.push(format!("{}/{}: 知らせを出せない: {e}", c.scenario, c.check)),
+                    Some(Err(e)) => self.summary.stuck_notices.push(format!("{sid}: 知らせを出せない: {e}")),
                 }
             }
             let _ = project.reload();
