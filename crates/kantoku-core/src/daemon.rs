@@ -1,11 +1,18 @@
-//! Optional background daemon (`kantoku --daemon`) and macOS `launchd`
-//! service management.
+//! The one Kantoku background daemon and macOS `launchd` service management.
 //!
-//! When `execution_mode = "daemon"`, autonomous plan loops run inside a
-//! separate `kantoku --daemon` process communicating over a private Unix domain
-//! socket (`<state_dir>/kantokud.sock`). Closing or crashing the desktop app
-//! does not interrupt running workers; reopening the app reads the latest
+//! There is a single implementation ([`serve`]) behind every entry point:
+//! the headless CLI (`kantoku daemon run|start`), the desktop app binary
+//! (`kantoku-app --daemon`, used when `execution_mode = "daemon"`) and the
+//! `launchd` agent. Autonomous plan loops run inside the daemon process and
+//! talk to clients over a private Unix domain socket
+//! (`<state_dir>/kantokud.sock`). Closing or crashing the desktop app does
+//! not interrupt running workers; reopening the app reads the latest
 //! persisted SQLite state and reconnects to live daemon events.
+//!
+//! Every path the service manager touches can be redirected for tests and
+//! sandboxes: `KANTOKU_LAUNCH_AGENTS_DIR` (plist directory),
+//! `KANTOKU_LAUNCHCTL` (`launchctl` executable; `none` disables it) and
+//! `KANTOKU_LAUNCHD_LABEL`. See [`LaunchdConfig`].
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -53,6 +60,9 @@ pub struct DaemonStatus {
     /// current desktop app (e.g. after rebuilding `Kantoku.app`).
     #[serde(default)]
     pub stale_binary: bool,
+    /// Executable the running daemon was launched from (desktop app or CLI).
+    #[serde(default)]
+    pub daemon_binary_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +94,8 @@ pub enum DaemonResponse {
         running_plans: Vec<String>,
         #[serde(default)]
         binary_mtime_secs: Option<u64>,
+        #[serde(default)]
+        binary_path: Option<String>,
     },
     Status {
         pid: u32,
@@ -136,15 +148,77 @@ pub fn is_daemon_binary_stale(daemon_mtime: Option<u64>, app_mtime: Option<u64>)
     }
 }
 
-pub fn launchd_plist_path() -> Option<PathBuf> {
+/// Environment variable overriding the directory holding the `launchd` plist.
+pub const LAUNCH_AGENTS_DIR_ENV: &str = "KANTOKU_LAUNCH_AGENTS_DIR";
+/// Environment variable overriding the `launchctl` executable (`none` or an
+/// empty value disables every `launchctl` call).
+pub const LAUNCHCTL_ENV: &str = "KANTOKU_LAUNCHCTL";
+/// Environment variable overriding the `launchd` label.
+pub const LAUNCHD_LABEL_ENV: &str = "KANTOKU_LAUNCHD_LABEL";
+/// Environment variable overriding the daemon state directory.
+pub const STATE_DIR_ENV: &str = "KANTOKU_STATE_DIR";
+/// Environment variable overriding the SQLite database path.
+pub const DB_PATH_ENV: &str = "KANTOKU_DB_PATH";
+
+/// Where and how the macOS `launchd` user agent is managed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchdConfig {
+    pub label: String,
+    /// The user agent plist (`None` where `launchd` is not available).
+    pub plist_path: Option<PathBuf>,
+    /// `launchctl` executable; `None` disables every `launchctl` call.
+    pub launchctl: Option<PathBuf>,
+}
+
+impl LaunchdConfig {
+    /// `~/Library/LaunchAgents/com.kantoku.daemon.plist` and the system
+    /// `launchctl`, each overridable through [`LAUNCH_AGENTS_DIR_ENV`],
+    /// [`LAUNCHCTL_ENV`] and [`LAUNCHD_LABEL_ENV`].
+    pub fn from_env() -> Self {
+        let label = std::env::var(LAUNCHD_LABEL_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| LAUNCHD_LABEL.to_string());
+        let dir = std::env::var_os(LAUNCH_AGENTS_DIR_ENV)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(default_launch_agents_dir);
+        let launchctl = match std::env::var(LAUNCHCTL_ENV) {
+            Ok(v) if v.trim().is_empty() || v.trim().eq_ignore_ascii_case("none") => None,
+            Ok(v) => Some(PathBuf::from(v)),
+            Err(_) => cfg!(target_os = "macos").then(|| PathBuf::from("launchctl")),
+        };
+        Self {
+            plist_path: dir.map(|d| d.join(format!("{label}.plist"))),
+            label,
+            launchctl,
+        }
+    }
+
+    /// The installed plist, but only when it launches a daemon for
+    /// `state_dir`. A plist written for another state dir (another install,
+    /// another user's sandbox, a test) is never loaded, unloaded or removed.
+    pub fn plist_for(&self, state_dir: &Path) -> Option<PathBuf> {
+        let plist = self.plist_path.as_ref().filter(|p| p.is_file())?;
+        let xml = std::fs::read_to_string(plist).ok()?;
+        let target = plist_state_dir(&xml)?;
+        same_path(&target, state_dir).then(|| plist.clone())
+    }
+
+    /// The state dir of an installed plist that belongs to a *different*
+    /// state dir than `state_dir`.
+    pub fn foreign_state_dir(&self, state_dir: &Path) -> Option<PathBuf> {
+        let plist = self.plist_path.as_ref().filter(|p| p.is_file())?;
+        let xml = std::fs::read_to_string(plist).ok()?;
+        let target = plist_state_dir(&xml)?;
+        (!same_path(&target, state_dir)).then_some(target)
+    }
+}
+
+fn default_launch_agents_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join("Library")
-                .join("LaunchAgents")
-                .join(format!("{LAUNCHD_LABEL}.plist"))
-        })
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("LaunchAgents"))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -152,8 +226,51 @@ pub fn launchd_plist_path() -> Option<PathBuf> {
     }
 }
 
+pub fn launchd_plist_path() -> Option<PathBuf> {
+    LaunchdConfig::from_env().plist_path
+}
+
+/// How to launch the daemon process: the executable plus the arguments that
+/// select daemon mode, followed by `--db <path> --state-dir <dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonLaunch {
+    pub binary: PathBuf,
+    pub mode_args: Vec<String>,
+}
+
+impl DaemonLaunch {
+    /// The desktop app binary: `kantoku-app --daemon --db … --state-dir …`.
+    pub fn app(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            mode_args: vec!["--daemon".into()],
+        }
+    }
+
+    /// The headless CLI: `kantoku daemon run --db … --state-dir …`.
+    pub fn cli(binary: impl Into<PathBuf>) -> Self {
+        Self {
+            binary: binary.into(),
+            mode_args: vec!["daemon".into(), "run".into()],
+        }
+    }
+
+    pub fn args(&self, db_path: &Path, state_dir: &Path) -> Vec<String> {
+        let mut out = self.mode_args.clone();
+        out.push("--db".into());
+        out.push(db_path.to_string_lossy().into_owned());
+        out.push("--state-dir".into());
+        out.push(state_dir.to_string_lossy().into_owned());
+        out
+    }
+}
+
+/// Database location: `$KANTOKU_DB_PATH`; else the desktop app's data dir on
+/// macOS (`~/Library/Application Support/com.kantoku.desktop/kantoku.db`, so
+/// the CLI and the app share one daemon); else
+/// `$XDG_DATA_HOME/kantoku/kantoku.db` (`~/.local/share/kantoku/…`).
 pub fn default_db_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("KANTOKU_DB_PATH") {
+    if let Some(p) = std::env::var_os(DB_PATH_ENV).filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
     #[cfg(target_os = "macos")]
@@ -164,7 +281,46 @@ pub fn default_db_path() -> PathBuf {
             .join("com.kantoku.desktop")
             .join("kantoku.db");
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")));
+        if let Some(d) = data_home {
+            return d.join("kantoku").join("kantoku.db");
+        }
+    }
     std::env::temp_dir().join("kantoku").join("kantoku.db")
+}
+
+/// State directory for a database: `<db dir>/state` (what the desktop app uses).
+pub fn state_dir_for_db(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .map(|p| p.join("state"))
+        .unwrap_or_else(|| PathBuf::from("state"))
+}
+
+/// Resolve the daemon database and state directory from explicit flags, then
+/// [`DB_PATH_ENV`] / [`STATE_DIR_ENV`], then the defaults.
+pub fn resolve_daemon_paths(db: Option<PathBuf>, state_dir: Option<PathBuf>) -> (PathBuf, PathBuf) {
+    let db = db.unwrap_or_else(default_db_path);
+    let state_dir = state_dir
+        .or_else(|| std::env::var_os(STATE_DIR_ENV).filter(|p| !p.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| state_dir_for_db(&db));
+    (db, state_dir)
+}
+
+/// Details a running daemon reports in reply to `Ping`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingInfo {
+    pub pid: u32,
+    pub version: String,
+    pub db_path: String,
+    pub running_plans: Vec<String>,
+    pub binary_mtime_secs: Option<u64>,
+    pub binary_path: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,12 +349,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<DaemonArgs>, String> {
             other => return Err(format!("unknown daemon flag: {other}")),
         }
     }
-    let db = db.unwrap_or_else(default_db_path);
-    let state_dir = state_dir.unwrap_or_else(|| {
-        db.parent()
-            .map(|p| p.join("state"))
-            .unwrap_or_else(|| PathBuf::from("state"))
-    });
+    let (db, state_dir) = resolve_daemon_paths(db, state_dir);
     Ok(Some(DaemonArgs { db, state_dir }))
 }
 
@@ -281,6 +432,14 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
     std::fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
     let sock = socket_path(state_dir);
     let pid_file = pid_path(state_dir);
+    // `sockaddr_un.sun_path` holds 104 bytes on macOS (108 on Linux).
+    if sock.as_os_str().len() >= 104 {
+        return Err(format!(
+            "ソケットのパスが長すぎます（{} バイト、上限 103）: {}。--state-dir を短いパスにしてください",
+            sock.as_os_str().len(),
+            sock.display()
+        ));
+    }
 
     // Do not clobber a live daemon already bound to this socket.
     if sock.exists() {
@@ -308,6 +467,9 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
 
     let db_str = db_path.to_string_lossy().into_owned();
     let started_binary_mtime = current_binary_mtime_secs();
+    let started_binary_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     let handle_conn = |mut stream: UnixStream| {
         // On macOS/BSD, accepted streams inherit non-blocking mode from the
         // listener; switch back to blocking I/O (bounded by RPC_TIMEOUT) so
@@ -329,6 +491,7 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
                 db_path: db_str.clone(),
                 running_plans: state.running_plans(),
                 binary_mtime_secs: started_binary_mtime,
+                binary_path: started_binary_path.clone(),
             },
             Ok(DaemonRequest::Status) => DaemonResponse::Status {
                 pid: std::process::id(),
@@ -450,13 +613,27 @@ impl DaemonClient {
     }
 
     pub fn ping_detailed(&self) -> Result<(u32, Vec<String>, Option<u64>), String> {
+        let info = self.ping_info()?;
+        Ok((info.pid, info.running_plans, info.binary_mtime_secs))
+    }
+
+    pub fn ping_info(&self) -> Result<PingInfo, String> {
         match self.send(&DaemonRequest::Ping)? {
             DaemonResponse::Pong {
                 pid,
+                version,
+                db_path,
                 running_plans,
                 binary_mtime_secs,
-                ..
-            } => Ok((pid, running_plans, binary_mtime_secs)),
+                binary_path,
+            } => Ok(PingInfo {
+                pid,
+                version,
+                db_path,
+                running_plans,
+                binary_mtime_secs,
+                binary_path,
+            }),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }
@@ -630,6 +807,14 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Capture a rich PATH (login+interactive shell + current process + standard
 /// Homebrew / Cargo / nvm / Claude locations) so `launchd`-spawned agents can
 /// locate `claude`, `codex`, `agy`, `daihon`, `uv`, `node`, `cargo`, etc.
@@ -637,7 +822,7 @@ pub fn capture_runtime_path() -> String {
     process::runtime_path().to_string()
 }
 
-/// Render a macOS `launchd` user agent plist for `kantoku --daemon`.
+/// Render a macOS `launchd` user agent plist for `kantoku-app --daemon`.
 pub fn render_launchd_plist(
     binary: &Path,
     db_path: &Path,
@@ -645,7 +830,24 @@ pub fn render_launchd_plist(
     path_env: &str,
     home_env: &str,
 ) -> String {
+    render_launchd_plist_with(&DaemonLaunch::app(binary), LAUNCHD_LABEL, db_path, state_dir, path_env, home_env)
+}
+
+/// Render a macOS `launchd` user agent plist for any [`DaemonLaunch`]
+/// (desktop app or headless CLI) under `label`.
+pub fn render_launchd_plist_with(
+    launch: &DaemonLaunch,
+    label: &str,
+    db_path: &Path,
+    state_dir: &Path,
+    path_env: &str,
+    home_env: &str,
+) -> String {
     let log = log_path(state_dir);
+    let program_args: String = std::iter::once(launch.binary.to_string_lossy().into_owned())
+        .chain(launch.args(db_path, state_dir))
+        .map(|a| format!("    <string>{}</string>\n", xml_escape(&a)))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -655,13 +857,7 @@ pub fn render_launchd_plist(
   <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{bin}</string>
-    <string>--daemon</string>
-    <string>--db</string>
-    <string>{db}</string>
-    <string>--state-dir</string>
-    <string>{state}</string>
-  </array>
+{program_args}  </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -680,14 +876,37 @@ pub fn render_launchd_plist(
 </dict>
 </plist>
 "#,
-        label = xml_escape(LAUNCHD_LABEL),
-        bin = xml_escape(&binary.to_string_lossy()),
-        db = xml_escape(&db_path.to_string_lossy()),
-        state = xml_escape(&state_dir.to_string_lossy()),
+        label = xml_escape(label),
         path = xml_escape(path_env),
         home = xml_escape(home_env),
         log = xml_escape(&log.to_string_lossy()),
     )
+}
+
+/// The `--state-dir` a rendered plist launches the daemon with, if any.
+pub fn plist_state_dir(plist_xml: &str) -> Option<PathBuf> {
+    let mut strings = Vec::new();
+    let mut rest = plist_xml;
+    while let Some(start) = rest.find("<string>") {
+        let after = &rest[start + "<string>".len()..];
+        let Some(end) = after.find("</string>") else {
+            break;
+        };
+        strings.push(xml_unescape(&after[..end]));
+        rest = &after[end + "</string>".len()..];
+    }
+    let idx = strings.iter().position(|s| s == "--state-dir")?;
+    strings.get(idx + 1).map(PathBuf::from)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -701,16 +920,19 @@ fn gui_domain() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn launchctl_bootout(plist: &Path) {
+fn launchctl_bootout(cfg: &LaunchdConfig, plist: &Path) {
+    let Some(launchctl) = cfg.launchctl.as_deref() else {
+        return;
+    };
     if let Some(domain) = gui_domain() {
-        let _ = Command::new("launchctl")
+        let _ = Command::new(launchctl)
             .args(["bootout", &domain])
             .arg(plist)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-    let _ = Command::new("launchctl")
+    let _ = Command::new(launchctl)
         .args(["unload", "-w"])
         .arg(plist)
         .stdout(Stdio::null())
@@ -719,9 +941,13 @@ fn launchctl_bootout(plist: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn launchctl_bootstrap(plist: &Path) -> Result<(), String> {
+fn launchctl_bootstrap(cfg: &LaunchdConfig, plist: &Path) -> Result<(), String> {
+    let launchctl = cfg
+        .launchctl
+        .as_deref()
+        .ok_or_else(|| format!("launchctl の呼び出しが無効化されています（{LAUNCHCTL_ENV}）"))?;
     if let Some(domain) = gui_domain() {
-        let out = Command::new("launchctl")
+        let out = Command::new(launchctl)
             .args(["bootstrap", &domain])
             .arg(plist)
             .output()
@@ -730,7 +956,7 @@ fn launchctl_bootstrap(plist: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    let out = Command::new("launchctl")
+    let out = Command::new(launchctl)
         .args(["load", "-w"])
         .arg(plist)
         .output()
@@ -762,23 +988,40 @@ fn wait_for_daemon(state_dir: &Path, timeout: Duration) -> Result<(u32, Vec<Stri
     Err(last_err)
 }
 
+/// True when the daemon answering `info` should be restarted to pick up the
+/// current executable: it runs the same binary path but from an older build.
+/// A daemon launched from a *different* binary (e.g. the headless `kantoku`
+/// CLI while this is the desktop app) is never considered stale, so the app
+/// and the CLI do not keep restarting each other's daemon.
+pub fn is_daemon_stale_for(info: &PingInfo, current_exe: Option<&Path>, current_mtime: Option<u64>) -> bool {
+    if let (Some(daemon_bin), Some(exe)) = (info.binary_path.as_deref(), current_exe) {
+        if !same_path(Path::new(daemon_bin), exe) {
+            return false;
+        }
+    }
+    is_daemon_binary_stale(info.binary_mtime_secs, current_mtime)
+}
+
 pub fn inspect_status(state_dir: &Path, execution_mode: ExecutionMode) -> DaemonStatus {
-    let plist = launchd_plist_path();
-    let installed = plist.as_ref().is_some_and(|p| p.is_file());
-    let binary_path = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+    inspect_status_with(state_dir, execution_mode, &LaunchdConfig::from_env())
+}
+
+pub fn inspect_status_with(state_dir: &Path, execution_mode: ExecutionMode, launchd: &LaunchdConfig) -> DaemonStatus {
+    let installed = launchd.plist_for(state_dir).is_some();
+    let exe = std::env::current_exe().ok();
+    let binary_path = exe.as_ref().map(|p| p.to_string_lossy().into_owned());
     let app_mtime = current_binary_mtime_secs();
-    let (running, pid, running_plans, stale_binary, last_error) = match DaemonClient::new(state_dir).ping_detailed() {
-        Ok((pid, plans, daemon_mtime)) => (
-            true,
-            Some(pid),
-            plans,
-            is_daemon_binary_stale(daemon_mtime, app_mtime),
-            None,
-        ),
-        Err(_) => (false, None, Vec::new(), false, None),
-    };
+    let (running, pid, running_plans, stale_binary, daemon_binary_path) =
+        match DaemonClient::new(state_dir).ping_info() {
+            Ok(info) => (
+                true,
+                Some(info.pid),
+                info.running_plans.clone(),
+                is_daemon_stale_for(&info, exe.as_deref(), app_mtime),
+                info.binary_path.clone(),
+            ),
+            Err(_) => (false, None, Vec::new(), false, None),
+        };
     DaemonStatus {
         execution_mode,
         supported: cfg!(unix),
@@ -786,18 +1029,20 @@ pub fn inspect_status(state_dir: &Path, execution_mode: ExecutionMode) -> Daemon
         running,
         pid,
         socket_path: socket_path(state_dir).to_string_lossy().into_owned(),
-        plist_path: plist.map(|p| p.to_string_lossy().into_owned()),
+        plist_path: launchd.plist_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         log_path: log_path(state_dir).to_string_lossy().into_owned(),
         binary_path,
         running_plans,
-        last_error,
+        last_error: None,
         stale_binary,
+        daemon_binary_path,
     }
 }
 
-/// If a daemon is running from an older binary AND has zero active plans,
-/// seamlessly restart it so newly built features (e.g. live raw logs, idle
-/// timeout) take effect immediately. Never interrupts running plans.
+/// If a daemon is running from an older build of this binary AND has zero
+/// active plans, seamlessly restart it so newly built features (e.g. live raw
+/// logs, idle timeout) take effect immediately. Never interrupts running
+/// plans, and never replaces a daemon launched from another binary.
 pub fn restart_if_stale_and_idle(
     binary: &Path,
     db_path: &Path,
@@ -805,33 +1050,53 @@ pub fn restart_if_stale_and_idle(
     execution_mode: ExecutionMode,
 ) -> bool {
     let app_mtime = current_binary_mtime_secs();
-    let Ok((_, running_plans, daemon_mtime)) = DaemonClient::new(state_dir).ping_detailed() else {
+    let Ok(info) = DaemonClient::new(state_dir).ping_info() else {
         return false;
     };
-    if !is_daemon_binary_stale(daemon_mtime, app_mtime) || !running_plans.is_empty() {
+    if !is_daemon_stale_for(&info, Some(binary), app_mtime) || !info.running_plans.is_empty() {
         return false;
     }
     let _ = stop_daemon(state_dir, execution_mode);
     start_daemon(binary, db_path, state_dir, execution_mode).is_ok()
 }
 
-/// Spawn a detached `kantoku --daemon` process (independent of the desktop
-/// app lifecycle, so quitting the desktop app does not kill it).
+/// Spawn a detached `kantoku-app --daemon` process (independent of the
+/// desktop app lifecycle, so quitting the desktop app does not kill it).
 pub fn start_daemon(
     binary: &Path,
     db_path: &Path,
     state_dir: &Path,
     execution_mode: ExecutionMode,
 ) -> Result<DaemonStatus, String> {
+    start_daemon_with(
+        &DaemonLaunch::app(binary),
+        db_path,
+        state_dir,
+        execution_mode,
+        &LaunchdConfig::from_env(),
+    )
+}
+
+/// Start the daemon described by `launch` unless one already answers on
+/// `state_dir`. Uses the `launchd` agent when one is installed for this
+/// `state_dir`, otherwise spawns a detached process (own process group) that
+/// logs to `<state_dir>/kantokud.log`.
+pub fn start_daemon_with(
+    launch: &DaemonLaunch,
+    db_path: &Path,
+    state_dir: &Path,
+    execution_mode: ExecutionMode,
+    launchd: &LaunchdConfig,
+) -> Result<DaemonStatus, String> {
     if DaemonClient::new(state_dir).ping().is_ok() {
-        return Ok(inspect_status(state_dir, execution_mode));
+        return Ok(inspect_status_with(state_dir, execution_mode, launchd));
     }
     std::fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
 
     #[cfg(target_os = "macos")]
-    if let Some(plist) = launchd_plist_path().filter(|p| p.is_file()) {
-        if launchctl_bootstrap(&plist).is_ok() && wait_for_daemon(state_dir, Duration::from_secs(3)).is_ok() {
-            return Ok(inspect_status(state_dir, execution_mode));
+    if let Some(plist) = launchd.plist_for(state_dir) {
+        if launchctl_bootstrap(launchd, &plist).is_ok() && wait_for_daemon(state_dir, Duration::from_secs(3)).is_ok() {
+            return Ok(inspect_status_with(state_dir, execution_mode, launchd));
         }
     }
 
@@ -842,12 +1107,8 @@ pub fn start_daemon(
         .map_err(|e| format!("open daemon log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| format!("clone daemon log: {e}"))?;
 
-    let mut cmd = Command::new(binary);
-    cmd.arg("--daemon")
-        .arg("--db")
-        .arg(db_path)
-        .arg("--state-dir")
-        .arg(state_dir)
+    let mut cmd = Command::new(&launch.binary);
+    cmd.args(launch.args(db_path, state_dir))
         .env("PATH", capture_runtime_path())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
@@ -858,16 +1119,26 @@ pub fn start_daemon(
         cmd.process_group(0);
     }
     cmd.spawn()
-        .map_err(|e| format!("デーモンを起動できません ({}): {e}", binary.display()))?;
-    wait_for_daemon(state_dir, Duration::from_secs(4))
-        .map_err(|e| format!("デーモンが応答しませんでした: {e}"))?;
-    Ok(inspect_status(state_dir, execution_mode))
+        .map_err(|e| format!("デーモンを起動できません ({}): {e}", launch.binary.display()))?;
+    wait_for_daemon(state_dir, Duration::from_secs(4)).map_err(|e| format!("デーモンが応答しませんでした: {e}"))?;
+    Ok(inspect_status_with(state_dir, execution_mode, launchd))
 }
 
 pub fn stop_daemon(state_dir: &Path, execution_mode: ExecutionMode) -> Result<DaemonStatus, String> {
+    stop_daemon_with(state_dir, execution_mode, &LaunchdConfig::from_env())
+}
+
+/// Ask the daemon on `state_dir` to shut down (over its socket). When a
+/// `launchd` agent is installed *for this state dir* it is booted out first so
+/// `KeepAlive` does not respawn it; agents for other state dirs are left alone.
+pub fn stop_daemon_with(
+    state_dir: &Path,
+    execution_mode: ExecutionMode,
+    launchd: &LaunchdConfig,
+) -> Result<DaemonStatus, String> {
     #[cfg(target_os = "macos")]
-    if let Some(plist) = launchd_plist_path().filter(|p| p.is_file()) {
-        launchctl_bootout(&plist);
+    if let Some(plist) = launchd.plist_for(state_dir) {
+        launchctl_bootout(launchd, &plist);
     }
     let client = DaemonClient::new(state_dir);
     let _ = client.shutdown();
@@ -878,7 +1149,7 @@ pub fn stop_daemon(state_dir: &Path, execution_mode: ExecutionMode) -> Result<Da
         }
         std::thread::sleep(Duration::from_millis(60));
     }
-    Ok(inspect_status(state_dir, execution_mode))
+    Ok(inspect_status_with(state_dir, execution_mode, launchd))
 }
 
 pub fn install_daemon(
@@ -887,50 +1158,94 @@ pub fn install_daemon(
     state_dir: &Path,
     execution_mode: ExecutionMode,
 ) -> Result<DaemonStatus, String> {
+    install_daemon_with(
+        &DaemonLaunch::app(binary),
+        db_path,
+        state_dir,
+        execution_mode,
+        &LaunchdConfig::from_env(),
+    )
+}
+
+/// Write the `launchd` user agent plist for `launch` and load it (macOS).
+/// Refuses to overwrite a plist that launches a daemon for another state dir.
+pub fn install_daemon_with(
+    launch: &DaemonLaunch,
+    db_path: &Path,
+    state_dir: &Path,
+    execution_mode: ExecutionMode,
+    launchd: &LaunchdConfig,
+) -> Result<DaemonStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        let plist = launchd_plist_path()
+        let plist = launchd
+            .plist_path
+            .clone()
             .ok_or_else(|| "HOME 環境変数が取得できないため LaunchAgents に登録できません".to_string())?;
+        if let Some(other) = launchd.foreign_state_dir(state_dir) {
+            return Err(format!(
+                "{} は別の状態フォルダ（{}）のデーモン用です。上書きしません",
+                plist.display(),
+                other.display()
+            ));
+        }
         if let Some(parent) = plist.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create LaunchAgents dir: {e}"))?;
         }
         std::fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
         let home = std::env::var("HOME").unwrap_or_default();
         let path_env = capture_runtime_path();
-        let xml = render_launchd_plist(binary, db_path, state_dir, &path_env, &home);
+        let xml = render_launchd_plist_with(launch, &launchd.label, db_path, state_dir, &path_env, &home);
         // Stop any previous standalone or launchd instance cleanly before reloading.
-        launchctl_bootout(&plist);
+        if plist.is_file() {
+            launchctl_bootout(launchd, &plist);
+        }
         let _ = DaemonClient::new(state_dir).shutdown();
         std::thread::sleep(Duration::from_millis(120));
         std::fs::write(&plist, xml).map_err(|e| format!("write {}: {e}", plist.display()))?;
-        launchctl_bootstrap(&plist)?;
+        launchctl_bootstrap(launchd, &plist)?;
         wait_for_daemon(state_dir, Duration::from_secs(4))
             .map_err(|e| format!("launchd 登録後にデーモンが応答しませんでした: {e}"))?;
-        Ok(inspect_status(state_dir, execution_mode))
+        Ok(inspect_status_with(state_dir, execution_mode, launchd))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (binary, db_path, state_dir, execution_mode);
+        let _ = (launch, db_path, state_dir, execution_mode, launchd);
         Err("launchd インストールは macOS でのみ対応しています".into())
     }
 }
 
 pub fn uninstall_daemon(state_dir: &Path, execution_mode: ExecutionMode) -> Result<DaemonStatus, String> {
+    uninstall_daemon_with(state_dir, execution_mode, &LaunchdConfig::from_env())
+}
+
+/// Unload and remove the `launchd` agent installed for `state_dir` (macOS),
+/// then stop the daemon. A plist belonging to another state dir is left alone.
+pub fn uninstall_daemon_with(
+    state_dir: &Path,
+    execution_mode: ExecutionMode,
+    launchd: &LaunchdConfig,
+) -> Result<DaemonStatus, String> {
     #[cfg(target_os = "macos")]
     {
-        if let Some(plist) = launchd_plist_path() {
-            if plist.is_file() {
-                launchctl_bootout(&plist);
-                let _ = std::fs::remove_file(&plist);
-            }
+        if let Some(plist) = launchd.plist_for(state_dir) {
+            launchctl_bootout(launchd, &plist);
+            let _ = std::fs::remove_file(&plist);
         }
         let _ = DaemonClient::new(state_dir).shutdown();
         std::thread::sleep(Duration::from_millis(100));
-        Ok(inspect_status(state_dir, execution_mode))
+        let mut status = inspect_status_with(state_dir, execution_mode, launchd);
+        if let Some(other) = launchd.foreign_state_dir(state_dir) {
+            status.last_error = Some(format!(
+                "LaunchAgents の plist は別の状態フォルダ（{}）用なので残しました",
+                other.display()
+            ));
+        }
+        Ok(status)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (state_dir, execution_mode);
+        let _ = (state_dir, execution_mode, launchd);
         Err("launchd アンインストールは macOS でのみ対応しています".into())
     }
 }
@@ -965,7 +1280,7 @@ mod tests {
     #[test]
     fn renders_valid_launchd_plist_with_escaped_paths_and_env() {
         let xml = render_launchd_plist(
-            Path::new("/Applications/Kantoku.app/Contents/MacOS/kantoku"),
+            Path::new("/Applications/Kantoku.app/Contents/MacOS/kantoku-app"),
             Path::new("/Users/test/Library/Application Support/Kantoku & Co/kantoku.db"),
             Path::new("/Users/test/Library/Application Support/Kantoku & Co/state"),
             "/opt/homebrew/bin:/usr/bin",
@@ -1012,5 +1327,79 @@ mod tests {
         assert!(is_daemon_binary_stale(Some(1000), Some(2000)));
         assert!(is_daemon_binary_stale(None, Some(2000)));
         assert!(!is_daemon_binary_stale(None, None));
+    }
+
+    #[test]
+    fn cli_launch_and_plist_round_trip_the_state_dir() {
+        let launch = DaemonLaunch::cli("/usr/local/bin/kantoku");
+        assert_eq!(
+            launch.args(Path::new("/d/k.db"), Path::new("/s & t")),
+            vec!["daemon", "run", "--db", "/d/k.db", "--state-dir", "/s & t"]
+        );
+        let xml = render_launchd_plist_with(
+            &launch,
+            "com.example.test",
+            Path::new("/d/k.db"),
+            Path::new("/s & t"),
+            "/usr/bin",
+            "/home/x",
+        );
+        assert!(xml.contains("<string>com.example.test</string>"));
+        assert!(xml.contains("<string>daemon</string>\n    <string>run</string>"));
+        assert_eq!(plist_state_dir(&xml), Some(PathBuf::from("/s & t")));
+        let app_xml = render_launchd_plist(
+            Path::new("/A/kantoku-app"),
+            Path::new("/d/k.db"),
+            Path::new("/state"),
+            "/usr/bin",
+            "/home/x",
+        );
+        assert_eq!(plist_state_dir(&app_xml), Some(PathBuf::from("/state")));
+    }
+
+    #[test]
+    fn launchd_config_only_claims_its_own_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        let other = dir.path().join("other");
+        let cfg = LaunchdConfig {
+            label: "com.example.test".into(),
+            plist_path: Some(dir.path().join("agents/com.example.test.plist")),
+            launchctl: None,
+        };
+        assert_eq!(cfg.plist_for(&mine), None, "no plist yet");
+        std::fs::create_dir_all(dir.path().join("agents")).unwrap();
+        let xml = render_launchd_plist_with(
+            &DaemonLaunch::cli("/bin/kantoku"),
+            &cfg.label,
+            Path::new("/d/k.db"),
+            &other,
+            "/usr/bin",
+            "/home/x",
+        );
+        std::fs::write(cfg.plist_path.as_ref().unwrap(), xml).unwrap();
+        assert_eq!(cfg.plist_for(&mine), None, "a plist for another state dir is not ours");
+        assert_eq!(cfg.foreign_state_dir(&mine), Some(other.clone()));
+        assert_eq!(cfg.plist_for(&other), cfg.plist_path.clone());
+        assert_eq!(cfg.foreign_state_dir(&other), None);
+    }
+
+    #[test]
+    fn a_daemon_from_another_binary_is_never_stale() {
+        let info = PingInfo {
+            pid: 1,
+            version: "0".into(),
+            db_path: String::new(),
+            running_plans: Vec::new(),
+            binary_mtime_secs: Some(1000),
+            binary_path: Some("/somewhere/kantoku".into()),
+        };
+        assert!(!is_daemon_stale_for(&info, Some(Path::new("/elsewhere/kantoku-app")), Some(2000)));
+        assert!(is_daemon_stale_for(&info, Some(Path::new("/somewhere/kantoku")), Some(2000)));
+        let legacy = PingInfo {
+            binary_path: None,
+            ..info
+        };
+        assert!(is_daemon_stale_for(&legacy, Some(Path::new("/elsewhere/kantoku-app")), Some(2000)));
     }
 }
