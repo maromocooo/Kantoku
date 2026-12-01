@@ -31,6 +31,8 @@ use crate::orchestrator::{InvestigationRequest, OrchestratorEvent, ProgressSink}
 use crate::process;
 use crate::runtime_log::RuntimeLogBuffer;
 use crate::settings::ExecutionMode;
+use crate::watch::host::{HostedWatchInfo, RunnerFactory, WatchHost, WatchSpec};
+use crate::watch::{DaihonCliWatchRunner, TickOutcome, WatchRunner};
 
 pub const LAUNCHD_LABEL: &str = "com.kantoku.daemon";
 pub const SOCKET_NAME: &str = "kantokud.sock";
@@ -63,6 +65,9 @@ pub struct DaemonStatus {
     /// Executable the running daemon was launched from (desktop app or CLI).
     #[serde(default)]
     pub daemon_binary_path: Option<String>,
+    /// Periodic watches hosted by the running daemon.
+    #[serde(default)]
+    pub watches: Vec<HostedWatchInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +86,15 @@ pub enum DaemonRequest {
     PollEvents { after_id: u64 },
     ListActiveAgents,
     NotifyPartDecision { plan_id: String, part_key: String },
+    /// Host a periodic watch in this daemon (see [`crate::watch::host`]).
+    WatchAdd { spec: WatchSpec },
+    /// Stop hosting the periodic watch of `root` (+ `scenario`).
+    WatchRemove {
+        root: String,
+        #[serde(default)]
+        scenario: Option<String>,
+    },
+    WatchList,
     Shutdown,
 }
 
@@ -112,6 +126,15 @@ pub enum DaemonResponse {
     },
     ActiveAgents {
         agents: Vec<ActiveAgent>,
+    },
+    Watches {
+        watches: Vec<HostedWatchInfo>,
+    },
+    WatchAdded {
+        watch: HostedWatchInfo,
+    },
+    WatchRemoved {
+        removed: bool,
     },
     Ack,
     Error {
@@ -424,10 +447,80 @@ impl ProgressSink for DaemonEventHub {
 // Unix socket server & client
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
+/// Options for [`serve_with`].
+#[derive(Clone)]
+pub struct DaemonOptions {
+    pub db_path: PathBuf,
+    pub state_dir: PathBuf,
+    /// Builds the runner of each hosted periodic watch. Default: the v1
+    /// `daihon watch` bridge using the `daihon_binary` setting.
+    pub watch_runner: Option<RunnerFactory>,
+}
+
+impl DaemonOptions {
+    pub fn new(db_path: impl Into<PathBuf>, state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            db_path: db_path.into(),
+            state_dir: state_dir.into(),
+            watch_runner: None,
+        }
+    }
+
+    pub fn with_watch_runner(mut self, factory: RunnerFactory) -> Self {
+        self.watch_runner = Some(factory);
+        self
+    }
+}
+
+/// Run the daemon until `shutdown` is set or a `Shutdown` request arrives.
 pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    serve_with(DaemonOptions::new(db_path, state_dir), shutdown)
+}
+
+/// Default runner factory for hosted watches: the v1 `daihon watch` bridge.
+fn default_watch_runner(state: Arc<AppState>) -> RunnerFactory {
+    Arc::new(move |_spec: &WatchSpec| {
+        let settings = state.settings().ok();
+        let binary = settings.as_ref().map(|s| s.daihon_binary.clone()).unwrap_or_else(|| "daihon".into());
+        let timeout = Duration::from_secs(settings.map(|s| s.workers.timeout_secs.max(60)).unwrap_or(900));
+        Arc::new(DaihonCliWatchRunner::new(binary).with_timeout(timeout)) as Arc<dyn WatchRunner>
+    })
+}
+
+/// After a hosted watch ran: log it, and when the v1 daihon bridge actually
+/// verified the repository, reconcile plan capabilities of projects rooted
+/// there and tell connected apps (same as the in-app `daihon watch`).
+fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec, outcome: &TickOutcome) {
+    let sink: Arc<dyn ProgressSink> = hub.clone();
+    let logger = state.runtime_logger(sink.clone());
+    logger.info("watch", format!("定期見張り（{}）: {}", spec.label(), outcome.summary_ja()));
+    let TickOutcome::Ran { report } = outcome else {
+        return;
+    };
+    if report.runner != crate::watch::runner::DAIHON_CLI_RUNNER || !report.verdict.completed() {
+        return;
+    }
+    let binary = state.settings().map(|s| s.daihon_binary).unwrap_or_else(|_| "daihon".into());
+    if let Ok(fresh) = crate::daihon::DaihonClient::new(&spec.root).with_binary(binary).snapshot() {
+        let brief = crate::orchestrator::brief_from_snapshot(&fresh);
+        sink.emit(&OrchestratorEvent::DaihonChecked {
+            plan_id: String::new(),
+            headline: brief.headline(),
+            drift_warnings: fresh.drift_warnings.len(),
+        });
+        for plan in state.reconcile_root_capabilities(&spec.root, &fresh, Some(report.started_at.as_str())) {
+            sink.emit(&OrchestratorEvent::PlanUpdated { plan });
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    let db_path = opts.db_path.as_path();
+    let state_dir = opts.state_dir.as_path();
 
     std::fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
     let sock = socket_path(state_dir);
@@ -453,6 +546,18 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
     let state = Arc::new(AppState::new_with_mode(store, state_dir, "daemon").with_db_path(db_path));
     let hub = Arc::new(DaemonEventHub::default());
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    let watch_shutdown = Arc::new(AtomicBool::new(false));
+    let watches = {
+        let factory = opts.watch_runner.clone().unwrap_or_else(|| default_watch_runner(state.clone()));
+        let tick_state = state.clone();
+        let tick_hub = hub.clone();
+        let progress_logger = state.runtime_logger(hub.clone());
+        WatchHost::new(state_dir, factory, watch_shutdown.clone())
+            .with_tick_hook(Arc::new(move |spec, outcome| on_hosted_tick(&tick_state, &tick_hub, spec, outcome)))
+            .with_progress_hook(Arc::new(move |spec, line| {
+                progress_logger.info("watch", format!("[{}] {line}", spec.label()))
+            }))
+    };
     let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     listener
         .set_nonblocking(true)
@@ -464,6 +569,9 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
         db_path.display(),
         sock.display()
     );
+    for (spec, e) in watches.restore() {
+        eprintln!("[kantokud] could not resume watch {}: {e}", spec.id());
+    }
 
     let db_str = db_path.to_string_lossy().into_owned();
     let started_binary_mtime = current_binary_mtime_secs();
@@ -521,6 +629,19 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
                 state.part_signal.notify();
                 DaemonResponse::Ack
             }
+            Ok(DaemonRequest::WatchAdd { spec }) => match watches.add(spec) {
+                Ok(watch) => DaemonResponse::WatchAdded { watch },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Ok(DaemonRequest::WatchRemove { root, scenario }) => {
+                match watches.remove(Path::new(&root), scenario.as_deref()) {
+                    Ok(removed) => DaemonResponse::WatchRemoved { removed },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            Ok(DaemonRequest::WatchList) => DaemonResponse::Watches {
+                watches: watches.list(),
+            },
             Ok(DaemonRequest::Shutdown) => {
                 shutdown.store(true, Ordering::SeqCst);
                 if !state.running_plans().is_empty() {
@@ -549,17 +670,21 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
         }
     }
 
-    if !state.running_plans().is_empty() {
+    // Stop accepting first so clients see the daemon gone immediately, then
+    // give hosted watch loops a moment to finish before killing children.
+    drop(listener);
+    let _ = std::fs::remove_file(&sock);
+    let watch_busy = watches.shutdown(Duration::from_secs(2));
+    if watch_busy || !state.running_plans().is_empty() {
         process::kill_all_active_children();
     }
-    let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(&pid_file);
     eprintln!("[kantokud] stopped pid={}", std::process::id());
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub fn serve(_db_path: &Path, _state_dir: &Path, _shutdown: Arc<AtomicBool>) -> Result<(), String> {
+pub fn serve_with(_opts: DaemonOptions, _shutdown: Arc<AtomicBool>) -> Result<(), String> {
     Err("background daemon is only supported on Unix/macOS".into())
 }
 
@@ -694,6 +819,33 @@ impl DaemonClient {
             part_key: part_key.to_string(),
         })? {
             DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn watch_add(&self, spec: WatchSpec) -> Result<HostedWatchInfo, String> {
+        match self.send(&DaemonRequest::WatchAdd { spec })? {
+            DaemonResponse::WatchAdded { watch } => Ok(watch),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn watch_remove(&self, root: &Path, scenario: Option<&str>) -> Result<bool, String> {
+        match self.send(&DaemonRequest::WatchRemove {
+            root: root.to_string_lossy().into_owned(),
+            scenario: scenario.map(str::to_string),
+        })? {
+            DaemonResponse::WatchRemoved { removed } => Ok(removed),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn watch_list(&self) -> Result<Vec<HostedWatchInfo>, String> {
+        match self.send(&DaemonRequest::WatchList)? {
+            DaemonResponse::Watches { watches } => Ok(watches),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }
@@ -1011,8 +1163,9 @@ pub fn inspect_status_with(state_dir: &Path, execution_mode: ExecutionMode, laun
     let exe = std::env::current_exe().ok();
     let binary_path = exe.as_ref().map(|p| p.to_string_lossy().into_owned());
     let app_mtime = current_binary_mtime_secs();
+    let client = DaemonClient::new(state_dir);
     let (running, pid, running_plans, stale_binary, daemon_binary_path) =
-        match DaemonClient::new(state_dir).ping_info() {
+        match client.ping_info() {
             Ok(info) => (
                 true,
                 Some(info.pid),
@@ -1036,6 +1189,8 @@ pub fn inspect_status_with(state_dir: &Path, execution_mode: ExecutionMode, laun
         last_error: None,
         stale_binary,
         daemon_binary_path,
+        // Older daemons answer `WatchList` with an error: treat as none.
+        watches: if running { client.watch_list().unwrap_or_default() } else { Vec::new() },
     }
 }
 
