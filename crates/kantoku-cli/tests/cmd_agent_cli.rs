@@ -160,6 +160,80 @@ fn a_fake_developer_that_edits_the_script_fails_the_fix_and_raises_a_notice() {
     assert_eq!(bad.status.code(), Some(EXIT_USAGE), "{}{}", stdout(&bad), stderr(&bad));
 }
 
+/// The fake strong model for a failing re-run script: it blames the script
+/// (only when asked for the cause) and leaves a rewrite that checks what the
+/// definition says (a line has `demo`).
+const FAKE_DIAGNOSER: &str = r#"#!/bin/sh
+prompt=$(cat)
+if ! printf '%s\n' "$prompt" | grep -q 'KANTOKU_VERIFY_CAUSE'; then
+  echo 'KANTOKU_VERIFY_RESULT: cannot'
+  echo 'KANTOKU_VERIFY_SUMMARY: 診断ではない'
+  exit 0
+fi
+draft=$(printf '%s\n' "$prompt" | sed -n 's/^- 書く場所（リポジトリのルートから）: //p' | head -n 1)
+mkdir -p "$(dirname "$draft")"
+{
+  echo '#!/usr/bin/env bash'
+  echo 'set -euo pipefail'
+  echo "cat list.txt | grep -qw 'demo'"
+} > "$draft"
+echo 'KANTOKU_VERIFY_CAUSE: script'
+echo 'KANTOKU_VERIFY_RESULT: passed'
+echo 'KANTOKU_VERIFY_SUMMARY: 行全体の完全一致は定義にない'
+"#;
+
+#[test]
+fn the_fix_loop_rebuilds_a_too_strict_script_with_a_fake_strong_model() {
+    let sb = Sandbox::new();
+    let root = hello_repo(&sb);
+    std::fs::write(
+        root.join("daihon/scenarios/hello.md"),
+        "---\nid: hello\n---\n\n## 概要\n一覧。\n\n## 要件\n- r1: 出る\n\n## ステップ\n\n### Step 1: 一覧\n\
+         - [auto] s1-c1: `cat list.txt` を実行する → 出力の行に `demo` がある\n  - covers: r1\n\
+         - [auto] s1-c2: `cat list.txt` を実行する → 各行に作成日時（`2026-`）が出る\n  - covers: r1\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("list.txt"), "demo\n").unwrap();
+    let project = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();
+    for (check, body) in [("s1-c1", "cat list.txt | grep -qx 'demo'"), ("s1-c2", "cat list.txt | grep -q '2026-'")] {
+        let hash = project.script.scenario("hello").unwrap().check(check).unwrap().def_hash.clone();
+        let script = root.join(format!("daihon/state/scripts/hello/{check}.sh"));
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        write_script(&script, &format!("#!/usr/bin/env bash\n# daihon-check: hello/{check}\n# def-hash: {hash}\nset -euo pipefail\n{body}\n"));
+    }
+    commit_all(&root);
+    let watch = sb.cmd().args(["watch", "--root", root.to_str().unwrap(), "--once", "--no-model", "--json"]).output().unwrap();
+    let st = read_json(&root.join("daihon/state/scenarios/hello.json"));
+    assert_eq!(st["checks"]["s1-c1"]["result"]["state"], "passed", "{}", stdout(&watch));
+    assert_eq!(st["checks"]["s1-c2"]["result"]["state"], "failed", "{}", stdout(&watch));
+    commit_all(&root);
+
+    // The developer adds the dates; that breaks the strict s1-c1 script.
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\nprintf 'demo  2026-12-02T01:00:00\\n' > list.txt\necho 'KANTOKU_SUMMARY: 一覧の各行に作成日時を出した'\n");
+    let strong = sb.dir.path().join("fake-diagnoser.sh");
+    write_script(&strong, FAKE_DIAGNOSER);
+    let out = sb
+        .cmd()
+        .env("KANTOKU_WORKER", format!("cmd:{}", dev.display()))
+        .env("KANTOKU_STRONG_MODEL", format!("cmd:{}", strong.display()))
+        .args(["fix", "--root", root.to_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["outcome"], "resolved", "{v}");
+    assert_eq!(v["attempts"][0]["repaired_scripts"][0], "s1-c1: 行全体の完全一致は定義にない", "{v}");
+    let st = read_json(&root.join("daihon/state/scenarios/hello.json"));
+    let r1 = &st["checks"]["s1-c1"]["result"];
+    assert_eq!(r1["state"], "passed", "{r1}");
+    assert_eq!(r1["by"], "script", "{r1}");
+    assert!(r1["evidence"]["x-kantoku-script-repair"]["previous"].as_str().unwrap().starts_with(".kantoku/watch/replaced-scripts/"), "{r1}");
+    assert_eq!(st["checks"]["s1-c2"]["result"]["state"], "passed");
+    let script = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(script.contains("grep -qw 'demo'") && script.contains("# def-hash: "), "{script}");
+}
+
 #[test]
 fn a_fake_strong_model_settles_a_spike() {
     let sb = Sandbox::new();

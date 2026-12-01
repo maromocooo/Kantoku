@@ -258,6 +258,9 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                 if at.passed { "通った".to_string() } else { format!("通らない — {}", at.reason.clone().unwrap_or_default()) },
                 at.worker_summary.as_deref().map(|s| format!("（開発役: {s}）")).unwrap_or_default()
             );
+            for r in &at.repaired_scripts {
+                let _ = writeln!(out, "    再実行用スクリプトを作り直した: {r}");
+            }
         }
     };
     match r {

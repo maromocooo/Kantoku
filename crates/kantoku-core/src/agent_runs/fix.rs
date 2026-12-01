@@ -11,6 +11,11 @@
 //!    `script_guard`（実行の前後の `git status` の比較）。書き換えられたファイルを
 //!    Kantoku が戻すことはしない。
 //! 4. 上限まで試して通らなければ、詰まりの知らせ（[`super::stuck_link::raise_for_fix`]）を出す。
+//!
+//! 開発役は台本ディレクトリ（再実行用スクリプトを含む）を変えられないので、定義より
+//! 厳しいスクリプトのせいで落ちたチェックは、見張りの中で強いモデルが切り分けて作り直す
+//! （`watch/verify.rs`・`watch/repair.rs`）。作り直したチェックは試行の
+//! `repaired_scripts` に出る。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -81,6 +86,9 @@ pub struct FixAttempt {
     pub diagnosis: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// この試行の見張りで再実行用スクリプトを作り直したチェック（`<チェック>: <古いスクリプトの誤り>`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repaired_scripts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -306,6 +314,7 @@ pub fn run_fix(
             reason: None,
             diagnosis: None,
             transcript,
+            repaired_scripts: Vec::new(),
         };
         if let Some(e) = run_failure("開発役", &result) {
             attempt.reason = Some(e.clone());
@@ -333,6 +342,20 @@ pub fn run_fix(
                 continue;
             }
         };
+        attempt.repaired_scripts = verify
+            .iter()
+            .flat_map(|v| &v.checks)
+            .filter(|c| c.scenario == scenario)
+            .filter_map(|c| {
+                c.repair
+                    .as_ref()
+                    .filter(|r| r.outcome == crate::watch::RepairOutcome::Replaced)
+                    .map(|r| format!("{}: {}", c.check, r.why))
+            })
+            .collect();
+        for line in &attempt.repaired_scripts {
+            progress(&format!("試行 {n}/{max}: 再実行用スクリプトを作り直した — {line}"));
+        }
         project.reload().map_err(|e| e.to_string())?;
         let still: Vec<FailedCheck> = failed_checks(&project, &scenario);
         let report = status_report(&project.script);

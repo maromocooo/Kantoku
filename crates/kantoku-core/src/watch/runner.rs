@@ -120,6 +120,38 @@ pub struct CheckOutcome {
     /// The strong model's diagnosis of a failure (not recorded as a result).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<String>,
+    /// The strong model said the re-run script (not the product) was wrong
+    /// and Kantoku tried to rebuild it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<ScriptRepair>,
+}
+
+/// What became of rebuilding a wrong re-run script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairOutcome {
+    /// The rewrite passed when Kantoku ran it: it replaced the old script
+    /// (moved under `.kantoku/`) and the check was recorded passed.
+    Replaced,
+    /// The rewrite did not pass: the old script stays, the check is failed.
+    RewriteFailed,
+    /// Rebuilt too often for the same definition: not rebuilt, the check is
+    /// failed and a stuck notice is raised.
+    Limited,
+}
+
+/// [`CheckOutcome::repair`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRepair {
+    pub outcome: RepairOutcome,
+    /// One line: why the old script was wrong (the strong model's answer).
+    pub why: String,
+    /// Where the old script was moved (relative to the repository root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// Rebuilds of this definition counted in the recent watches (a
+    /// replacement counts itself; a refused or failed rebuild does not).
+    pub recent_repairs: u32,
 }
 
 /// A scenario the run did not verify, and why.

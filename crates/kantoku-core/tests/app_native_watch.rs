@@ -63,6 +63,7 @@ fn the_app_watch_records_script_results_in_the_v2_state_without_the_daihon_binar
             verdict: StrongVerdict::Passed,
             summary: format!("{} を確かめた", req.check),
             script: Some("#!/usr/bin/env bash\nset -euo pipefail\nprintf 'newer\\nolder\\n'\n".into()),
+            cause: None,
         })
     }));
     let state = app(&root, &dir.path().join("state"), CoreWatchRunner::new().with_strong(mock.clone()));

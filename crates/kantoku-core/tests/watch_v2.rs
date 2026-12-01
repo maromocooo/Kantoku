@@ -87,12 +87,14 @@ fn first_verify_mock() -> Arc<MockStrongModel> {
                 summary: "echo hi を実行し hi が出た".into(),
                 // No header on purpose: Kantoku adds it.
                 script: Some("#!/usr/bin/env bash\nset -euo pipefail\nout=\"$(echo hi)\"\ntest \"$out\" = hi\necho \"$out\"\n".into()),
+                cause: None,
             },
             _ => StrongReply {
                 actor: "mock-strong".into(),
                 verdict: StrongVerdict::Passed,
                 summary: "出力は親しみのある言い回しだった".into(),
                 script: None,
+                cause: None,
             },
         })
     }))
@@ -207,6 +209,7 @@ fn failing_and_unrunnable_scripts() {
             verdict: StrongVerdict::Failed,
             summary: "echo が消えている".into(),
             script: None,
+            cause: None,
         })
     }));
     let s = tick(&root, CoreWatchRunner::new().with_strong(diag.clone()));
@@ -253,4 +256,243 @@ fn v1_scripts_are_verified_and_written_back_into_the_scenario_file() {
     assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
     assert_eq!(s.model_calls, 0);
     assert_eq!(mock.calls(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// A re-run script stricter than its definition: diagnosis and rebuild
+// ---------------------------------------------------------------------------
+
+/// s1-c1: "a line of the output has `demo`" (the definition does not ask for
+/// the whole line to be `demo`); s1-c2: each line shows a date.
+const LIST: &str = "---\nid: hello\n---\n\n## 概要\n一覧を出す。\n\n## 要件\n- r1: 出る\n\n## ステップ\n\n### Step 1: 一覧\n- [auto] s1-c1: `cat list.txt` を実行する → 出力の行に `demo` がある\n  - covers: r1\n- [auto] s1-c2: `cat list.txt` を実行する → 各行に作成日時（`2026-`）が出る\n  - covers: r1\n";
+
+/// The script written before the dates came: `grep -qx` (whole line).
+const STRICT: &str = "cat list.txt | grep -qx 'demo'";
+/// What a correct script checks: a line has `demo`.
+const LOOSE: &str = "cat list.txt | grep -qw 'demo'";
+
+fn def_hash(root: &Path, check: &str) -> String {
+    let p = kantoku_core::notice::daihon_core::Project::open(root).unwrap();
+    p.script.scenario("hello").unwrap().check(check).unwrap().def_hash.clone()
+}
+
+fn put_script(root: &Path, check: &str, body: &str) -> PathBuf {
+    let hash = def_hash(root, check);
+    let p = root.join(format!("daihon/state/scripts/hello/{check}.sh"));
+    write(root, &format!("daihon/state/scripts/hello/{check}.sh"), &format!("#!/usr/bin/env bash\n# daihon-check: hello/{check}\n# def-hash: {hash}\nset -euo pipefail\n{body}\n"));
+    p
+}
+
+/// `list.txt` says `demo`; s1-c1 has the strict script (passing for now),
+/// s1-c2 checks for a date (failing). One watch without a model records both.
+fn strict_repo(parent: &Path) -> PathBuf {
+    let root = v2_repo(parent);
+    write(&root, "daihon/scenarios/hello.md", LIST);
+    write(&root, "list.txt", "demo\n");
+    put_script(&root, "s1-c1", STRICT);
+    put_script(&root, "s1-c2", "cat list.txt | grep -q '2026-'");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "list"]);
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert_eq!(result_of(&s, "s1-c2"), CheckResult::Failed);
+    root
+}
+
+/// The feature lands: each line now carries a date.
+fn add_dates(root: &Path) {
+    write(root, "list.txt", "demo  2026-12-02T01:00:00\n");
+}
+
+/// A strong model that blames the script and leaves `rewrite` as its rewrite.
+fn blames_the_script(rewrite: &'static str) -> Arc<MockStrongModel> {
+    Arc::new(MockStrongModel::new(move |req| {
+        assert_eq!(req.purpose, StrongPurpose::Diagnose, "{req:?}");
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: "行全体が demo と一致することは定義にない（行に demo があればよい）".into(),
+            script: Some(format!("#!/usr/bin/env bash\nset -euo pipefail\n{rewrite}\n")),
+            cause: Some(kantoku_core::watch::strong::FailureCause::Script),
+        })
+    }))
+}
+
+fn s1c1(root: &Path) -> String {
+    std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap()
+}
+
+fn record(root: &Path, check: &str) -> serde_json::Value {
+    state_json(root)["checks"][check]["result"].clone()
+}
+
+#[test]
+fn a_script_stricter_than_its_definition_is_rebuilt_when_the_rewrite_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = strict_repo(dir.path());
+    add_dates(&root);
+    let model = blames_the_script(LOOSE);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(model.clone()));
+
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    assert_eq!(c.recorded_by.as_deref(), Some("script"));
+    let rep = c.repair.as_ref().expect("marked as rebuilt");
+    assert_eq!(rep.outcome, kantoku_core::watch::RepairOutcome::Replaced);
+    assert!(rep.why.contains("定義にない"), "{rep:?}");
+    assert!(c.summary.as_deref().unwrap().contains("スクリプトを作り直した"), "{c:?}");
+    assert_eq!(result_of(&s, "s1-c2"), CheckResult::Passed);
+
+    // The model saw the definition, the failing script, its output and exit code.
+    let req = &model.seen()[0];
+    assert_eq!(req.check, "s1-c1");
+    assert!(req.expect.contains("`demo` がある"), "{req:?}");
+    assert!(req.previous_script.as_deref().unwrap().contains("grep -qx"), "{req:?}");
+    assert_eq!(req.previous_exit_code, Some(1));
+
+    // The new script (with the header) replaced the old one, which was moved under .kantoku/.
+    let body = s1c1(&root);
+    assert!(body.contains("grep -qw 'demo'") && body.contains("# daihon-check: hello/s1-c1"), "{body}");
+    let previous = rep.previous.clone().unwrap();
+    assert!(previous.starts_with(".kantoku/watch/replaced-scripts/hello/s1-c1-"), "{previous}");
+    assert!(std::fs::read_to_string(root.join(&previous)).unwrap().contains("grep -qx"));
+
+    // The state says passed by script, with the rebuild marked in the evidence.
+    let r = record(&root, "s1-c1");
+    assert_eq!(r["state"], "passed");
+    assert_eq!(r["by"], "script");
+    assert!(r["evidence"]["summary"].as_str().unwrap().contains("スクリプトを作り直した"), "{r}");
+    assert_eq!(r["evidence"]["x-kantoku-script-repair"]["previous"], previous.as_str(), "{r}");
+    assert!(r["evidence"]["x-kantoku-script-repair"]["why"].as_str().unwrap().contains("定義にない"));
+    let p = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();
+    assert_eq!(p.report.errors(), 0, "the unknown evidence key is valid");
+
+    // .kantoku/ keeps the log of the rebuild.
+    let mem: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".kantoku/watch/repairs.json")).unwrap()).unwrap();
+    assert_eq!(mem["checks"]["hello/s1-c1"]["log"][0]["outcome"], "replaced", "{mem}");
+
+    // The next watch re-runs the new script without a model.
+    let s = tick(&root, CoreWatchRunner::new().with_strong(model.clone()));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert_eq!(model.calls(), 1);
+}
+
+#[test]
+fn a_rewrite_that_does_not_pass_replaces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = strict_repo(dir.path());
+    add_dates(&root);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(blames_the_script("cat list.txt | grep -qx 'demo 2026'")));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed, "{c:?}");
+    assert_eq!(c.repair.as_ref().unwrap().outcome, kantoku_core::watch::RepairOutcome::RewriteFailed);
+    assert!(s1c1(&root).contains(STRICT), "the old script stays");
+    let r = record(&root, "s1-c1");
+    assert_eq!(r["state"], "failed");
+    assert!(r["evidence"]["summary"].as_str().unwrap().contains("スクリプトの作り直しを試したが通らなかった"), "{r}");
+    assert!(r["evidence"].get("x-kantoku-script-repair").is_none());
+    assert!(!root.join(".kantoku/watch/replaced-scripts").exists());
+}
+
+#[test]
+fn a_product_at_fault_is_failed_as_before_and_no_model_rebuilds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = strict_repo(dir.path());
+    // The product breaks for real: `demo` is gone from the list.
+    write(&root, "list.txt", "2026-12-02\n");
+
+    // --no-model: no diagnosis, no rebuild.
+    let model = blames_the_script(LOOSE);
+    let s = tick(&root, CoreWatchRunner::new().no_model(true).with_strong(model.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed);
+    assert!(c.repair.is_none() && c.diagnosis.is_none(), "{c:?}");
+    assert_eq!(model.calls(), 0);
+    assert!(s1c1(&root).contains(STRICT));
+
+    // A new failure (exit code changes) with a model that blames the product.
+    put_script(&root, "s1-c1", &format!("{STRICT} || exit 4"));
+    let product = Arc::new(MockStrongModel::new(|req| {
+        assert_eq!(req.purpose, StrongPurpose::Diagnose);
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Failed,
+            summary: "一覧に demo の行がない".into(),
+            script: Some("#!/usr/bin/env bash\nexit 0\n".into()),
+            cause: Some(kantoku_core::watch::strong::FailureCause::Product),
+        })
+    }));
+    let s = tick(&root, CoreWatchRunner::new().with_strong(product.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed);
+    assert_eq!(c.diagnosis.as_deref(), Some("一覧に demo の行がない"));
+    assert!(c.repair.is_none());
+    assert!(s1c1(&root).contains(STRICT), "a product failure never touches the script");
+    let r = record(&root, "s1-c1");
+    assert_eq!(r["state"], "failed");
+    assert!(r["evidence"]["summary"].as_str().unwrap().contains("診断: 一覧に demo の行がない"), "{r}");
+}
+
+#[test]
+fn rebuilding_the_same_definition_again_soon_is_refused_and_raises_a_stuck_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = strict_repo(dir.path());
+    add_dates(&root);
+    let model = blames_the_script(LOOSE);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(model.clone()));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+
+    // The rebuilt script turns out wrong again in the next watch.
+    put_script(&root, "s1-c1", "cat list.txt | grep -qx 'demo  2026-12-01T01:00:00'");
+    let s = tick(&root, CoreWatchRunner::new().with_strong(model.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed, "{c:?}");
+    let rep = c.repair.as_ref().unwrap();
+    assert_eq!(rep.outcome, kantoku_core::watch::RepairOutcome::Limited);
+    assert_eq!(rep.recent_repairs, 1);
+    assert!(c.summary.as_deref().unwrap().contains("作り直しが続いている"), "{c:?}");
+    assert!(s1c1(&root).contains("2026-12-01"), "not rebuilt");
+    assert_eq!(model.calls(), 2);
+    assert!(!s.stuck_notices.is_empty(), "a stuck notice right away: {s:?}");
+    let notices = std::fs::read_to_string(root.join(".kantoku/notifications.jsonl")).unwrap();
+    assert!(notices.contains("作り直しが続いた"), "{notices}");
+}
+
+#[test]
+fn the_fix_loop_rebuilds_a_script_broken_by_the_new_feature() {
+    use kantoku_core::agent_runs::fix::{run_fix, FixOptions, FixOutcome};
+    use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = strict_repo(dir.path());
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "watched"]);
+    // The developer adds the dates (s1-c2), which breaks the strict s1-c1 script.
+    let dev = MockWorkerRunner::new(WorkerKind::Claude, |_, _| MockResponse {
+        stdout: "KANTOKU_SUMMARY: 一覧の各行に作成日時を出した\n".into(),
+        writes: vec![("list.txt".into(), "demo  2026-12-02T01:00:00\n".into())],
+        ..Default::default()
+    });
+    let model = blames_the_script(LOOSE);
+    let watch = Arc::new(CoreWatchRunner::new().with_strong(model.clone()));
+    let opts = FixOptions {
+        scenario: Some("hello".into()),
+        dry_run: false,
+        yes: true,
+        max_retries: 2,
+        timeout: std::time::Duration::from_secs(30),
+    };
+    let out = run_fix(&root, &dev, watch, &opts, &mut |_| true, &|_| {}).unwrap();
+    match out {
+        FixOutcome::Resolved { attempts, .. } => {
+            assert_eq!(attempts.len(), 1, "{attempts:?}");
+            assert_eq!(attempts[0].repaired_scripts.len(), 1, "{attempts:?}");
+            assert!(attempts[0].repaired_scripts[0].starts_with("s1-c1: "), "{attempts:?}");
+        }
+        other => panic!("not resolved: {other:?}"),
+    }
+    assert_eq!(record(&root, "s1-c1")["state"], "passed");
+    assert_eq!(record(&root, "s1-c2")["state"], "passed");
+    assert!(s1c1(&root).contains(LOOSE));
 }

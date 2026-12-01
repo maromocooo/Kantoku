@@ -564,6 +564,9 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
                         c.summary.as_deref().map(|s| format!(" — {s}")).unwrap_or_default(),
                         c.diagnosis.as_deref().map(|s| format!("（診断: {s}）")).unwrap_or_default()
                     );
+                    if let Some(p) = c.repair.as_ref().and_then(|r| r.previous.as_deref()) {
+                        let _ = writeln!(out, "      古い再実行用スクリプトは {p} に退避した");
+                    }
                 }
                 for n in &v.not_verified {
                     let _ = writeln!(out, "    {}: 確かめていない — {}", n.scenario, n.reason);
