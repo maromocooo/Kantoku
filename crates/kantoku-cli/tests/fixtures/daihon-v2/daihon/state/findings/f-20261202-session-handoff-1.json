@@ -1,0 +1,12 @@
+{
+  "daihon": 2,
+  "id": "f-20261202-session-handoff-1",
+  "at": "2026-12-02T03:05:00+09:00",
+  "from": "watcher",
+  "kind": "virtual-gap",
+  "scenario": "session-handoff",
+  "check": "s2-c1",
+  "summary": "仮想の 2 台では通ったが、実機の 2 台では引き継ぎの記録が届かない",
+  "detail": "仮想のスクリプトは作業コピーの中に SAMPLE_CLI_HOME を置いていた。実機の既定の置き場所はリポジトリの外なので、git では運ばれない。",
+  "suggestion": "要件 r2 の「git のリポジトリを通して届く」を満たす置き場所をシナリオに書き、仮想のスクリプトも既定の置き場所で試す"
+}

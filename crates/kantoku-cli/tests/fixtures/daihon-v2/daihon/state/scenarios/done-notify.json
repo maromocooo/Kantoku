@@ -1,0 +1,60 @@
+{
+  "daihon": 2,
+  "scenario": "done-notify",
+  "checks": {
+    "s1-c1": {
+      "foundation": {
+        "state": "passed",
+        "by": "human",
+        "actor": "owner",
+        "at": "2026-12-01T21:30:00+09:00",
+        "def_hash": "sha256:a115eda2a5a3dfb8d7b67a8ec4f36e5276316f310abf5225ca3e7df5036e861f",
+        "evidence": {
+          "target": "prototypes/notify-permission/",
+          "device": "macOS のノート PC",
+          "summary": "試作で、初回に許可の確認が出て、許可したあと通知が出た"
+        }
+      }
+    },
+    "s1-c2": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:30:00+09:00",
+        "def_hash": "sha256:5864d203c85b1bc2ce7c9533d76121e8ff58c9203955fb2e166c79907d81fd42",
+        "evidence": {
+          "script": "daihon/state/scripts/done-notify/s1-c2.sh",
+          "exit_code": 0
+        }
+      }
+    },
+    "s1-c3": {
+      "result": {
+        "state": "passed",
+        "by": "judge",
+        "actor": "local-judge",
+        "at": "2026-12-02T01:32:00+09:00",
+        "def_hash": "sha256:9d248abb26c283414e5b5ddb2814c6668904c9d7c550f7583dbe113ff87bf366",
+        "evidence": {
+          "probability": 0.97,
+          "log": "通知の許可がありません\n(exit 0)"
+        }
+      }
+    },
+    "s2-c1": {
+      "result": {
+        "state": "passed",
+        "by": "script",
+        "at": "2026-12-02T01:31:00+09:00",
+        "def_hash": "sha256:ef56157b7d76b175cf47986c300b0f0e90a77f93b2517790b0c2775a6ac40055",
+        "evidence": {
+          "script": "daihon/state/scripts/done-notify/s2-c1.sh",
+          "exit_code": 0
+        }
+      }
+    }
+  },
+  "notified": {
+    "ready_for_manual": "2026-12-02T01:35:00+09:00"
+  }
+}

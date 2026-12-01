@@ -39,6 +39,8 @@ use kantoku_core::watch::{
 
 pub use kantoku_core::watch::host::{default_runner, RunnerKind};
 
+mod extra;
+
 /// Exit code: success.
 pub const EXIT_OK: i32 = 0;
 /// Exit code: the command ran but failed (or a watch found failures).
@@ -120,6 +122,8 @@ enum Command {
     Watch(WatchArgs),
     /// Show the watch state of a repository.
     Status(StatusArgs),
+    #[command(flatten)]
+    Extra(extra::ExtraCommand),
 }
 
 /// Where to find the daemon from `watch` / `status`.
@@ -290,6 +294,7 @@ where
         Command::Daemon { action } => run_daemon(action, out, err),
         Command::Watch(args) => run_watch(&args, deps, out, err),
         Command::Status(args) => run_status(&args, out, err),
+        Command::Extra(cmd) => extra::run(cmd, out, err),
     }
 }
 

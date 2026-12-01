@@ -29,6 +29,7 @@ pub mod headless;
 pub mod llm;
 pub mod memory;
 pub mod models;
+pub mod notice;
 pub mod notify;
 pub mod orchestrator;
 pub mod process;

@@ -1,0 +1,10 @@
+{
+  "daihon": 2,
+  "id": "f-20261201-notify-permission-1",
+  "at": "2026-12-01T15:05:00+09:00",
+  "from": "spike",
+  "kind": "spike-result",
+  "spike": "notify-permission",
+  "summary": "通知は条件つき可。端末アプリごとに 1 回ずつ許可が要る",
+  "suggestion": "許可の確認を、人が実機で確かめる土台のチェックにする"
+}

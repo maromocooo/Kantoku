@@ -105,6 +105,24 @@ kantoku status --root ~/projects/xxx [--json]
 
 ライト／ダークモードは macOS の外観設定に自動追従します。
 
+## 知らせ・人の確認・先行調査・判定モデル（モデルを使わない部分）
+
+リポジトリの Daihon v2 の台本を `daihon-core` で読み、モデルは呼びません。知らせは**試験用の出力先** `<リポジトリ>/.kantoku/notifications.jsonl`（1 行 1 件の JSON）にだけ書き、外部には送りません（既存の `ntfy` は使いません）。
+
+```bash
+kantoku notify --root . --test                 # 決まった形の詰まりの知らせ（見本）を試験用の出力先に 1 件。出した先と本文を表示
+kantoku manual --root . [--json]               # 人の確認が要る項目をシナリオごとに。理由・操作・期待・記録する `daihon check …`
+kantoku manual --root . --notify               # リストを 1 回だけ知らせる。中身が変わったときだけ次を出す
+kantoku spike list --root . [--json]           # 先行調査の問い・期限・結果・期限切れ・待っているシナリオ、先に片づける先行調査、次に着手できるシナリオ
+kantoku spike list --root . --notify           # 期限を過ぎて未決の先行調査を 1 回だけ知らせる
+kantoku judge --root . [--use local|off|cmd:<コマンド>] [--json]   # 判定モデルの表示・切り替え（.kantoku/judge.toml に保存）
+kantoku judge log --root . [--json] [--compare <a> <b>]           # 判定ログの要約、2 つの判定器の一致率
+```
+
+- `manual` に載るのは、auto が全部通ったシナリオの未確認の `[manual:…]` のチェック、土台確認待ちのチェック（そのシナリオの先行調査の結果が出てから）、仮想テストの穴（`daihon check … --fail --gap <auto のチェック>`）です。
+- 詰まりの知らせ（設計メモ 6.2）は形が決まっています。止まっている「できること」（シナリオの 1 行）、試したこととだめだった理由、原因の見立てと確からしさ、選択肢（別方式で続行・範囲を縮める・見送り）とその影響、止まっている間も進んでいる作業。オーケストレータでパーツが試行を使い切って失敗すると、この知らせを 1 件書き、同じ内容を Sakka への発見（`state/findings/`、kind `stuck`）にも置いて、本文に `sakka consult --finding <id>` を入れます。同じ詰まりは 1 回だけで、ほかのパーツは止めません。設定は `<リポジトリ>/.kantoku/notices.json`（例: `{"stuck": {"enabled": true, "unresolved_minutes": 120}}`）。
+- 送った知らせは `<リポジトリ>/.kantoku/notices/sent.json` に記録します。
+
 ## 基本の使い方
 
 1. サイドバーの **+** からプロジェクト名とローカルリポジトリのパスを登録します。

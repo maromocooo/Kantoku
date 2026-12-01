@@ -1967,6 +1967,7 @@ dependencies = [
  "chrono",
  "clap",
  "kantoku-core",
+ "kantoku-judge",
  "serde_json",
  "tempfile",
 ]

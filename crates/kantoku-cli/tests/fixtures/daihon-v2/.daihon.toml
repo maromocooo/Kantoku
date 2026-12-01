@@ -1,0 +1,3 @@
+# Daihon v2 の見本（docs/scenario-format.md の 23 章）。
+# script_dir を省略したときの既定も "daihon"。
+script_dir = "daihon"

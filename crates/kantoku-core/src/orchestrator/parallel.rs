@@ -542,6 +542,13 @@ impl Orchestrator {
                 );
                 self.logger.error("orchestrator", &msg);
                 self.post(session_id, "progress", &msg)?;
+                // 詰まりの知らせ（設計メモ 6.2）: 試験用の出力先と発見に置くだけ。ほかのパーツは止めない。
+                if let Some(root) = self.db(|s| s.get_project(&plan.project_id)).ok().and_then(|p| p.root_path) {
+                    let details = PlanDetails::from_plan(&plan);
+                    if let Err(e) = crate::notice::stuck::notify_failed_part(Path::new(&root), plan_id, &details, &part) {
+                        self.logger.error("notice", &e);
+                    }
+                }
             }
         }
         Ok(())
