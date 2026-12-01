@@ -34,6 +34,22 @@ export interface Message {
   created_at: string;
 }
 
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  path: string;
+  mime_type: string;
+  size_bytes: number;
+  is_image: boolean;
+}
+
+export interface SaveAttachmentInput {
+  name: string;
+  mimeType?: string | null;
+  dataBase64?: string | null;
+  sourcePath?: string | null;
+}
+
 export type WorkerKind = "claude" | "codex" | "agy";
 
 export interface PlanStep {
@@ -782,7 +798,15 @@ export interface KantokuApi {
   listSessions(projectId: string): Promise<Session[]>;
   createSession(projectId: string, title?: string | null): Promise<Session>;
   getMessages(sessionId: string): Promise<Message[]>;
-  sendMessage(projectId: string, sessionId: string | null, content: string): Promise<ChatResponse>;
+  sendMessage(
+    projectId: string,
+    sessionId: string | null,
+    content: string,
+    attachments?: AttachmentRef[] | null,
+  ): Promise<ChatResponse>;
+  saveAttachment(projectId: string, input: SaveAttachmentInput): Promise<AttachmentRef>;
+  readAttachmentDataUrl(path: string): Promise<string>;
+  pasteClipboardAttachments(projectId: string): Promise<AttachmentRef[]>;
   // plans & autonomous execution
   getActivePlan(projectId: string): Promise<Plan | null>;
   listPlans(projectId: string): Promise<Plan[]>;
@@ -846,8 +870,23 @@ export const tauriApi: KantokuApi = {
   listSessions: (projectId) => invoke("list_sessions", { projectId }),
   createSession: (projectId, title = null) => invoke("create_session", { projectId, title }),
   getMessages: (sessionId) => invoke("get_messages", { sessionId }),
-  sendMessage: (projectId, sessionId, content) =>
-    invoke("send_message", { projectId, sessionId, content }),
+  sendMessage: (projectId, sessionId, content, attachments = null) =>
+    invoke(
+      "send_message",
+      attachments && attachments.length > 0
+        ? { projectId, sessionId, content, attachments }
+        : { projectId, sessionId, content },
+    ),
+  saveAttachment: (projectId, input) =>
+    invoke("save_attachment", {
+      projectId,
+      name: input.name,
+      mimeType: input.mimeType ?? null,
+      dataBase64: input.dataBase64 ?? null,
+      sourcePath: input.sourcePath ?? null,
+    }),
+  readAttachmentDataUrl: (path) => invoke("read_attachment_data_url", { path }),
+  pasteClipboardAttachments: (projectId) => invoke("paste_clipboard_attachments", { projectId }),
   getActivePlan: (projectId) => invoke("get_active_plan", { projectId }),
   listPlans: (projectId) => invoke("list_plans", { projectId }),
   approvePlan: (planId, autoRun) => invoke("approve_plan", { planId, autoRun }),

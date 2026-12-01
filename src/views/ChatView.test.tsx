@@ -638,4 +638,92 @@ describe("chat — optimistic send, live thinking status and the runtime log", (
     expect(await screen.findByRole("region", { name: "プラン承認カード" })).toBeInTheDocument();
     expect(screen.queryByTestId("thinking-status")).toBeNull();
   });
+
+  it("supports pasting a screenshot from clipboard, sending without text, and opening the full-size image lightbox", async () => {
+    const { api, user } = setup();
+    const sendSpy = vi.spyOn(api, "sendMessage");
+    const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "image.png", { type: "image/png" });
+    const textarea = input();
+
+    // Simulate Cmd+V with a clipboard screenshot item.
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => pngFile }],
+        files: [pngFile],
+        getData: () => "",
+      },
+    });
+    await act(async () => {
+      textarea.dispatchEvent(pasteEvent);
+    });
+
+    // Thumbnail chip appears in the Composer even with no text entered.
+    const chip = await screen.findByTestId("composer-attachment-chip");
+    expect(chip).toHaveTextContent(/screenshot-\d+-\d+\.png/);
+    expect(screen.getByRole("button", { name: "送信" })).not.toBeDisabled();
+
+    // Send screenshot-only message.
+    await user.click(screen.getByRole("button", { name: "送信" }));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      null,
+      "",
+      [expect.objectContaining({ mime_type: "image/png", is_image: true })],
+    );
+
+    // User bubble renders clickable thumbnail (not raw `[添付ファイル]` markup).
+    const imgBtn = await screen.findByTestId("message-attachment-image");
+    expect(screen.queryByText("[添付ファイル]")).not.toBeInTheDocument();
+
+    // Clicking the screenshot opens the lightbox modal; Escape closes it.
+    await user.click(imgBtn);
+    const lightbox = await screen.findByTestId("image-lightbox");
+    expect(lightbox).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("image-lightbox")).toBeNull();
+  });
+
+  it("supports file picker upload, removing an attachment, and macOS native clipboard fallback", async () => {
+    const { api, user } = setup();
+    const logFile = new File(["ERROR: timeout\n"], "app.log", { type: "text/plain" });
+    const fileInput = screen.getByTestId("composer-file-input") as HTMLInputElement;
+
+    await user.upload(fileInput, logFile);
+    const chip = await screen.findByTestId("composer-attachment-chip");
+    expect(chip).toHaveTextContent("app.log");
+
+    // Removing the chip clears the pending attachment.
+    await user.click(screen.getByRole("button", { name: "app.log の添付を取り消す" }));
+    expect(screen.queryByTestId("composer-attachment-chip")).toBeNull();
+
+    // Empty clipboard paste triggers native macOS pasteboard fallback.
+    const pasteSpy = vi.spyOn(api, "pasteClipboardAttachments").mockResolvedValueOnce([
+      {
+        id: "att-native-1",
+        name: "finder-screenshot.png",
+        path: "/tmp/kantoku/attachments/p-kantoku/finder-screenshot.png",
+        mime_type: "image/png",
+        size_bytes: 2048,
+        is_image: true,
+      },
+    ]);
+    vi.spyOn(api, "readAttachmentDataUrl").mockResolvedValue("data:image/png;base64,AAAA");
+    const textarea = input();
+    const emptyPaste = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(emptyPaste, "clipboardData", {
+      value: { items: [], files: [], getData: () => "" },
+    });
+    await act(async () => {
+      textarea.dispatchEvent(emptyPaste);
+    });
+    await waitFor(() => expect(pasteSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId("composer-attachment-chip")).toHaveTextContent("finder-screenshot.png");
+
+    // Send with accompanying text and verify file + text render cleanly.
+    await user.type(textarea, "このエラー画面を直して");
+    await user.click(screen.getByRole("button", { name: "送信" }));
+    expect(await screen.findByTestId("message-attachment-image")).toBeInTheDocument();
+  });
 });

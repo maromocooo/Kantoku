@@ -16,6 +16,7 @@ import { createMockApi } from "./mockApi";
 import kantokuLogo from "./assets/kantoku-logo.png";
 import kantokuLogoDark from "./assets/kantoku-logo-dark.png";
 import ActiveAgentsPopover from "./components/ActiveAgentsPopover";
+import type { PendingAttachment } from "./components/attachmentFormat";
 import Sidebar, { NAV_ITEMS, type ViewId } from "./components/Sidebar";
 import ProjectForm from "./components/ProjectForm";
 import ChatView from "./views/ChatView";
@@ -53,6 +54,7 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
   });
   const [logFocus, setLogFocus] = useState<{ agentId: string; role: ActiveAgent["role"]; seq: number } | null>(null);
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  const [chatAttachments, setChatAttachments] = useState<Record<string, PendingAttachment[]>>({});
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -223,6 +225,13 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
           delete next[newKey];
           return next;
         });
+        setChatAttachments((prev) => {
+          const newKey = `${projectId}:__new__`;
+          if (!(newKey in prev)) return prev;
+          const next = { ...prev };
+          delete next[newKey];
+          return next;
+        });
         void loadSessions(projectId, id);
       }
     },
@@ -237,6 +246,13 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
         if ((prev[chatDraftKey] ?? "") === value) return prev;
         return { ...prev, [chatDraftKey]: value };
       });
+    },
+    [chatDraftKey],
+  );
+  const handleChatAttachmentsChange = useCallback(
+    (next: PendingAttachment[]) => {
+      if (!chatDraftKey) return;
+      setChatAttachments((prev) => ({ ...prev, [chatDraftKey]: next }));
     },
     [chatDraftKey],
   );
@@ -331,6 +347,8 @@ export default function App({ api: apiProp }: { api?: KantokuApi }) {
                 notifyEnabled={settings?.settings.notify?.enabled ?? false}
                 draft={chatDrafts[chatDraftKey] ?? ""}
                 onDraftChange={handleChatDraftChange}
+                attachments={chatAttachments[chatDraftKey] ?? []}
+                onAttachmentsChange={handleChatAttachmentsChange}
               />
             )
           )}

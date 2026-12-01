@@ -76,6 +76,18 @@ impl ApiCompleter {
 
     /// Request URL, headers and JSON body (exposed for tests).
     pub fn request(&self, system: &str, user: &str) -> (String, Vec<(String, String)>, Value) {
+        let extracted = crate::attachments::extract_existing_attachments(user);
+        let mut user_text = user.to_string();
+        let mut images: Vec<(String, String)> = Vec::new();
+        for att in &extracted {
+            if att.is_image {
+                if let Some(pair) = crate::attachments::read_image_base64(&att.path, &att.mime_type) {
+                    images.push(pair);
+                }
+            } else if let Some(excerpt) = crate::attachments::read_text_excerpt(&att.path, &att.mime_type) {
+                user_text.push_str(&format!("\n\n### 添付ファイル内容: {}\n```\n{}\n```", att.name, excerpt));
+            }
+        }
         match self.flavor {
             ApiFlavor::Anthropic => {
                 let mut headers = vec![
@@ -83,11 +95,30 @@ impl ApiCompleter {
                     ("anthropic-version".to_string(), ANTHROPIC_VERSION.to_string()),
                     ("content-type".to_string(), "application/json".to_string()),
                 ];
+                let user_content = if images.is_empty() {
+                    json!(user_text)
+                } else {
+                    let mut blocks: Vec<Value> = images
+                        .iter()
+                        .map(|(mime, data)| {
+                            json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime,
+                                    "data": data,
+                                }
+                            })
+                        })
+                        .collect();
+                    blocks.push(json!({ "type": "text", "text": user_text }));
+                    Value::Array(blocks)
+                };
                 let mut body = json!({
                     "model": self.model,
                     "max_tokens": self.max_tokens,
                     "system": system,
-                    "messages": [{"role": "user", "content": user}],
+                    "messages": [{"role": "user", "content": user_content}],
                     "thinking": {"type": "adaptive"},
                 });
                 if !self.effort.trim().is_empty() {
@@ -104,11 +135,23 @@ impl ApiCompleter {
                     ("authorization".to_string(), format!("Bearer {}", self.api_key)),
                     ("content-type".to_string(), "application/json".to_string()),
                 ];
+                let user_content = if images.is_empty() {
+                    json!(user_text)
+                } else {
+                    let mut blocks = vec![json!({ "type": "text", "text": user_text })];
+                    for (mime, data) in &images {
+                        blocks.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{data}") }
+                        }));
+                    }
+                    Value::Array(blocks)
+                };
                 let mut body = json!({
                     "model": self.model,
                     "messages": [
                         {"role": "system", "content": system},
-                        {"role": "user", "content": user}
+                        {"role": "user", "content": user_content}
                     ],
                 });
                 if !self.effort.trim().is_empty() && (self.model.starts_with("gpt-5") || self.model.starts_with('o')) {
@@ -286,5 +329,45 @@ mod tests {
         assert!(l[0].message.starts_with("API 呼び出し: POST http://127.0.0.1:9/v1/messages"));
         assert_eq!(l.last().unwrap().level, LogLevel::Error);
         assert!(l.last().unwrap().message.starts_with("API エラー"));
+    }
+
+    #[test]
+    fn multimodal_request_embeds_image_blocks_and_text_excerpts() {
+        let dir = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let img = crate::attachments::save_attachment_bytes(dir.path(), "p1", "ui.png", Some("image/png"), png).unwrap();
+        let log = crate::attachments::save_attachment_bytes(
+            dir.path(),
+            "p1",
+            "err.log",
+            Some("text/plain"),
+            b"ERROR: keyboard event dropped\n",
+        )
+        .unwrap();
+        let user = crate::attachments::append_attachments_to_message("確認して", &[img, log]);
+
+        let anthropic = ApiCompleter::anthropic(&BrainSettings::default(), "sk".into());
+        let (_, _, abody) = anthropic.request("sys", &user);
+        let ablocks = abody["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(ablocks[0]["type"], "image");
+        assert_eq!(ablocks[0]["source"]["media_type"], "image/png");
+        assert!(ablocks[1]["text"].as_str().unwrap().contains("ERROR: keyboard event dropped"));
+
+        let openai = ApiCompleter::openai(&BrainSettings::default(), "sk".into());
+        let (_, _, obody) = openai.request("sys", &user);
+        let oblocks = obody["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(oblocks[0]["type"], "text");
+        assert!(oblocks[0]["text"].as_str().unwrap().contains("ERROR: keyboard event dropped"));
+        assert_eq!(oblocks[1]["type"], "image_url");
+        assert!(oblocks[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 }

@@ -74,10 +74,22 @@ pub fn requested_worker_hint(text: &str) -> Option<WorkerKind> {
 /// Classify a user message. `plan_pending` is true when the current project
 /// has a plan waiting for approval.
 pub fn classify_intent(text: &str, plan_pending: bool) -> Intent {
-    let t = crate::memory::normalize_text(text.trim());
+    let has_attachments = crate::attachments::has_attachments_block(text);
+    let stripped = if has_attachments {
+        crate::attachments::strip_attachments_block(text)
+    } else {
+        text.to_string()
+    };
+    let t = crate::memory::normalize_text(stripped.trim());
+    if t.is_empty() && has_attachments {
+        // Attachment-only message (e.g., pasted screenshot without text) should be
+        // inspected by the overseer in chat (or refine a pending plan).
+        return if plan_pending { Intent::RefinePlan } else { Intent::Chat };
+    }
     let is_question_form = t.ends_with('?') || t.ends_with('？');
 
     if plan_pending
+        && !has_attachments
         && t.chars().count() <= 40
         && !is_question_form
         && APPROVAL_PREFIXES.iter().any(|p| t.starts_with(p))
@@ -100,7 +112,15 @@ pub fn classify_intent(text: &str, plan_pending: bool) -> Intent {
         return Intent::Investigate;
     }
 
-    if question && (!dev || (is_question_form && has_any(&t, STRONG_QUESTION_MARKERS))) {
+    // When screenshots or files are attached, route questions like
+    // 「このエラー教えて」 to the multimodal overseer (Chat / RefinePlan)
+    // instead of SQLite-only memory search — unless the user explicitly asks
+    // about cross-project recorded terminology / decisions.
+    let explicit_memory_lookup = has_any(&t, &["プロジェクト", "だっけ", "でしたっけ", "どういう意味"]);
+    if question
+        && (!has_attachments || explicit_memory_lookup)
+        && (!dev || (is_question_form && has_any(&t, STRONG_QUESTION_MARKERS)))
+    {
         if !plan_pending || has_any(&t, MEMORY_LOOKUP_MARKERS) {
             return Intent::MemoryQuestion;
         }
@@ -167,5 +187,15 @@ mod tests {
         assert_eq!(classify_intent("続きを進めて", false), Intent::DevRequest);
         assert_eq!(classify_intent("シナリオを通し切って", false), Intent::DevRequest);
         assert_eq!(classify_intent("不足分を自動で仕上げて", false), Intent::DevRequest);
+
+        // Attachment-only message and screenshot questions go to the multimodal overseer,
+        // never falsely triggering ApprovePlan or SQLite-only MemoryQuestion.
+        let att_only = "[添付ファイル]\n- [image/png | 12KB] ok-screen.png (`/tmp/ok-screen.png`)";
+        assert_eq!(classify_intent(att_only, false), Intent::Chat);
+        assert_eq!(classify_intent(att_only, true), Intent::RefinePlan);
+        let att_q = format!("このエラーの原因教えて\n\n{att_only}");
+        assert_eq!(classify_intent(&att_q, false), Intent::Chat);
+        let att_dev = format!("この画面崩れを直して欲しい\n\n{att_only}");
+        assert_eq!(classify_intent(&att_dev, false), Intent::DevRequest);
     }
 }

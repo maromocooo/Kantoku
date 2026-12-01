@@ -8,6 +8,7 @@
  */
 import type {
   ActiveAgent,
+  AttachmentRef,
   CapabilityItem,
   ChatResponse,
   Citation,
@@ -43,6 +44,7 @@ import type {
   RuntimeLogLevel,
 } from "./api";
 import { RUNTIME_LOG_CAPACITY } from "./api";
+import { appendAttachmentBlock, isImageMime } from "./components/attachmentFormat";
 import { BUILTIN_MODEL_CATALOG } from "./components/ModelSelect";
 
 export interface MockOptions {
@@ -679,6 +681,7 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
   const runtimeLogs: RuntimeLogEntry[] = [];
   let runtimeLogId = 0;
   const activeRuns = new Set<string>();
+  const attachmentDataUrls = new Map<string, string>();
   const daemonState = { installed: false, running: false, pid: null as number | null };
   const daemonStatus = (): DaemonStatus => ({
     execution_mode: data.settings.execution_mode ?? "in_app",
@@ -1032,8 +1035,10 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
     async getMessages(sessionId) {
       return clone(data.messages.filter((m) => m.session_id === sessionId));
     },
-    async sendMessage(projectId, sessionId, content) {
+    async sendMessage(projectId, sessionId, content, attachments = null) {
       project(projectId);
+      const fullContent =
+        attachments && attachments.length > 0 ? appendAttachmentBlock(content, attachments) : content;
       const b = data.settings.brain;
       log("info", "orchestrator", "メッセージ受信: 俯瞰エージェントへ問い合わせます");
       if (b.provider === "cli") {
@@ -1047,11 +1052,12 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
       let body: string;
       let plan: Plan | null = null;
       let qa: ChatResponse["qa"] = null;
-      if (isQuestion(content)) {
+      const hasAtt = Boolean(attachments && attachments.length > 0);
+      if (!hasAtt && isQuestion(content)) {
         intent = "memory_question";
         kind = "qa";
         ({ body, qa } = answer(content));
-      } else if (pending && isApproval(content)) {
+      } else if (!hasAtt && pending && isApproval(content)) {
         intent = "approve_plan";
         pending.status = "approved";
         syncToDaihon(pending);
@@ -1062,13 +1068,16 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         intent = "dev_request";
         kind = "plan";
         if (pending) pending.status = "superseded";
-        plan = makePlan(projectId, session.id, content, data.settings);
+        plan = makePlan(projectId, session.id, fullContent, data.settings);
         data.plans.push(plan);
         body = `## プラン案: ${plan.goal}\n\n${plan.summary}\n\n内容を確認し、よければ **承認して自律開発を開始** を押してください。`;
+      } else if (hasAtt) {
+        const names = (attachments ?? []).map((a) => a.name).join("、");
+        body = `添付ファイル（${names}）を確認しました。この内容をもとに進めたい修正や要望があればお知らせください。`;
       } else {
         body = "俯瞰エージェントです。作りたい物を「〜が欲しい」と伝えてもらえれば、まずプランを一緒に整理します。";
       }
-      const userMessage = post(session, "user", kind === "qa" ? "qa" : "chat", content);
+      const userMessage = post(session, "user", kind === "qa" ? "qa" : "chat", fullContent);
       const reply = post(session, "assistant", kind, body);
       return clone({
         session_id: session.id,
@@ -1082,6 +1091,48 @@ export function createMockApi(options: MockOptions = {}, seed?: MockData): Kanto
         notices: [],
         pending_question: null,
       });
+    },
+    async saveAttachment(projectId, input) {
+      project(projectId);
+      const id = uid("att");
+      const name = input.name.trim() || "attachment.bin";
+      const dataUrl = input.dataBase64?.startsWith("data:") ? input.dataBase64 : null;
+      const inferredMime =
+        input.mimeType?.trim() ||
+        (dataUrl ? dataUrl.slice(5).split(";")[0] : "") ||
+        (/\.(png)$/i.test(name)
+          ? "image/png"
+          : /\.(jpe?g)$/i.test(name)
+            ? "image/jpeg"
+            : /\.(webp)$/i.test(name)
+              ? "image/webp"
+              : /\.(gif)$/i.test(name)
+                ? "image/gif"
+                : "text/plain");
+      const isImage = isImageMime(inferredMime);
+      const path = `/tmp/kantoku/attachments/${projectId}/${id}-${name}`;
+      const rawB64 = dataUrl ? (dataUrl.split(",")[1] ?? "") : (input.dataBase64 ?? "");
+      const sizeBytes = rawB64 ? Math.max(1, Math.floor((rawB64.length * 3) / 4)) : 128;
+      if (isImage) {
+        attachmentDataUrls.set(path, dataUrl ?? `data:${inferredMime};base64,${rawB64}`);
+      }
+      const att: AttachmentRef = {
+        id,
+        name,
+        path,
+        mime_type: inferredMime,
+        size_bytes: sizeBytes,
+        is_image: isImage,
+      };
+      return clone(att);
+    },
+    async readAttachmentDataUrl(path) {
+      const found = attachmentDataUrls.get(path);
+      if (!found) throw new Error(`添付ファイルが見つかりません: ${path}`);
+      return found;
+    },
+    async pasteClipboardAttachments() {
+      return [];
     },
     async listPendingQuestions(projectId = null) {
       const list = data.pendingQuestions ?? [];

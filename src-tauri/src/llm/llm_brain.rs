@@ -39,8 +39,9 @@ impl<C: TextCompleter> LlmBrain<C> {
         &self.completer
     }
 
-    fn preamble(&self, repo_root: Option<&Path>) -> &'static str {
-        if self.completer.supports_repo_read() && repo_root.is_some_and(Path::is_dir) {
+    fn preamble(&self, repo_root: Option<&Path>, user: &str) -> &'static str {
+        let has_att = crate::attachments::has_attachments_block(user);
+        if self.completer.supports_repo_read() && (repo_root.is_some_and(Path::is_dir) || has_att) {
             SYSTEM_PREAMBLE_WITH_REPO_READ
         } else {
             SYSTEM_PREAMBLE
@@ -58,7 +59,7 @@ impl<C: TextCompleter> LlmBrain<C> {
         user: &str,
         repo_root: Option<&Path>,
     ) -> BrainResult<T> {
-        let preamble = self.preamble(repo_root);
+        let preamble = self.preamble(repo_root, user);
         let system = format!("{preamble}\n\n## タスク\n{task}\n\n## 出力形式（この JSON オブジェクトだけを出力）\n{schema}");
         let text = self.completer.complete_with_repo(&system, user, repo_root)?;
         let json = extract_json_object(&text)
@@ -78,6 +79,7 @@ const SYSTEM_PREAMBLE_WITH_REPO_READ: &str = "あなたは開発支援デスク�
 ユーザーとの唯一の対話窓口として全体方針・設計判断・プラン立案・進行管理を担い、\
 ファイルの編集・コード変更・コマンド実行は一切行わず作業エージェント（claude / codex / agy）に任せます。\
 ただし、正確な手順案内・設計確認・プラン作成のために必要なときは、与えられたプロジェクトのルートディレクトリ配下のファイル（README・docs・設定ファイル・CLI エントリポイント等）を読み取り専用（Read / Glob / Grep）で直接参照して構いません。\
+また、ユーザーメッセージに `[添付ファイル]` としてスクリーンショット画像やファイルのパスが含まれている場合は、必ず `Read` ツールでその画像・ファイルを直接確認したうえで回答・設計してください。\
 リポジトリ全体を網羅的に読むのではなく、必要最小限（目安 3〜5 ファイル以内）だけ素早く確認して長時間の探索をせず要点を答えてください。\
 記憶の出典（どのプロジェクト・どの記録か）を混同しないこと。読んでいない内容や与えられていない事実を推測で作らないこと。日本語で書くこと。";
 
@@ -643,20 +645,6 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
 
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         let repo_root = req.project_root.as_deref().map(Path::new);
-        let preamble = self.preamble(repo_root);
-        let can_read_repo = self.completer.supports_repo_read() && repo_root.is_some_and(Path::is_dir);
-        let repo_hint = if can_read_repo {
-            "使い方・動作確認手順・コマンド・現在の実装内容について質問された場合は、推測せず対象リポジトリの README・docs・設定ファイル・CLI エントリポイントなどを読み取り専用で素早く確認し、そのままコピペして実行できる具体的な手順や正確な答えをその場で返してください（手順を案内するためだけに不要な「手順書作成プラン」を提案しないこと）。"
-        } else {
-            ""
-        };
-        let system = format!(
-            "{preamble}\n\n## タスク\nユーザーと自然に会話してください。\
-             {repo_hint}\
-             開発や実装の要望であれば、すぐ実装せずプランを提案できることを伝えます。\
-             「## 現在稼働中のエージェント」に記載された実プロセスだけを事実として扱い、稼働中が 0 台なら「今動いているエージェントはいない」と正直に答えること。\
-             起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキスト（必要なら Markdown の箇条書きやコードブロック）で答えます。"
-        );
         let running_section = if req.active_agents.is_empty() {
             "現在稼働中の作業エージェント・サブエージェントは 0 台です。".to_string()
         } else {
@@ -672,6 +660,26 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
             memories_section(&req.memories),
             conversation_section(&req.conversation),
             req.message
+        );
+        let preamble = self.preamble(repo_root, &user);
+        let can_read_repo = self.completer.supports_repo_read() && repo_root.is_some_and(Path::is_dir);
+        let has_att = crate::attachments::has_attachments_block(&user);
+        let repo_hint = if can_read_repo {
+            "使い方・動作確認手順・コマンド・現在の実装内容について質問された場合は、推測せず対象リポジトリの README・docs・設定ファイル・CLI エントリポイントなどを読み取り専用で素早く確認し、そのままコピペして実行できる具体的な手順や正確な答えをその場で返してください（手順を案内するためだけに不要な「手順書作成プラン」を提案しないこと）。"
+        } else {
+            ""
+        };
+        let att_hint = if has_att {
+            "添付されたスクリーンショットやファイルがある場合は、必ず中身を読み取って具体的な状況・要点を踏まえて回答してください。"
+        } else {
+            ""
+        };
+        let system = format!(
+            "{preamble}\n\n## タスク\nユーザーと自然に会話してください。\
+             {repo_hint}{att_hint}\
+             開発や実装の要望であれば、すぐ実装せずプランを提案できることを伝えます。\
+             「## 現在稼働中のエージェント」に記載された実プロセスだけを事実として扱い、稼働中が 0 台なら「今動いているエージェントはいない」と正直に答えること。\
+             起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキスト（必要なら Markdown の箇条書きやコードブロック）で答えます。"
         );
         let text = self.completer.complete_with_repo(&system, &user, repo_root)?;
         let text = text.trim();

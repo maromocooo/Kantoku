@@ -956,14 +956,65 @@ pub async fn send_message(
     project_id: String,
     session_id: Option<String>,
     content: String,
+    attachments: Option<Vec<crate::attachments::AttachmentRef>>,
 ) -> Result<ChatResponse, String> {
     use tauri::Manager;
     let app2 = app.clone();
+    let combined = match attachments {
+        Some(atts) if !atts.is_empty() => crate::attachments::append_attachments_to_message(&content, &atts),
+        _ => content,
+    };
     blocking(move || {
         let state = app2.state::<AppState>();
-        state.send_message(&project_id, session_id.as_deref(), &content, sink(&app2))
+        state.send_message(&project_id, session_id.as_deref(), &combined, sink(&app2))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn save_attachment(
+    app: AppHandle,
+    project_id: String,
+    name: String,
+    mime_type: Option<String>,
+    data_base64: Option<String>,
+    source_path: Option<String>,
+) -> Result<crate::attachments::AttachmentRef, String> {
+    use tauri::Manager;
+    let state_dir = app.state::<AppState>().state_dir.clone();
+    blocking(move || {
+        if let Some(src) = source_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::attachments::import_attachment_from_path(&state_dir, &project_id, std::path::Path::new(src))
+        } else if let Some(b64) = data_base64.as_deref() {
+            crate::attachments::save_attachment_base64(
+                &state_dir,
+                &project_id,
+                &name,
+                mime_type.as_deref(),
+                b64,
+            )
+        } else {
+            Err("添付データまたはファイルパスを指定してください".into())
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn read_attachment_data_url(app: AppHandle, path: String) -> Result<String, String> {
+    use tauri::Manager;
+    let state_dir = app.state::<AppState>().state_dir.clone();
+    blocking(move || crate::attachments::read_attachment_data_url(&state_dir, std::path::Path::new(&path))).await
+}
+
+#[tauri::command]
+pub async fn paste_clipboard_attachments(
+    app: AppHandle,
+    project_id: String,
+) -> Result<Vec<crate::attachments::AttachmentRef>, String> {
+    use tauri::Manager;
+    let state_dir = app.state::<AppState>().state_dir.clone();
+    blocking(move || crate::attachments::paste_clipboard_attachments(&state_dir, &project_id)).await
 }
 
 // ---------------------------------------------------------------------------

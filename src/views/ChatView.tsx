@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Compass, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, ScrollText } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Compass, FileText, ImageIcon, Lightbulb, ListChecks, Maximize2, MessageCircleQuestion, ScrollText, X } from "lucide-react";
 import kantokuIcon from "../assets/kantoku-icon.png";
 import kantokuSquircle from "../assets/kantoku-squircle.png";
 import {
   errorText,
+  isTauri,
   planDetails,
   type ActiveAgent,
   type AgentRole,
@@ -22,6 +24,14 @@ import {
   RUNTIME_LOG_CAPACITY,
 } from "../api";
 import ActivityLogModal, { activityPreviewLine } from "../components/ActivityLogModal";
+import {
+  appendAttachmentBlock,
+  fileToDataUrl,
+  normalizeAttachmentFileName,
+  parseMessageAttachments,
+  type ParsedAttachment,
+  type PendingAttachment,
+} from "../components/attachmentFormat";
 import ClarificationCard from "../components/ClarificationCard";
 import Markdown from "../components/Markdown";
 import PlanCard from "../components/PlanCard";
@@ -54,6 +64,9 @@ interface Props {
   /** Controlled composer draft preserved across tab/project switches. */
   draft?: string;
   onDraftChange?: (value: string) => void;
+  /** Controlled pending attachments preserved across tab/project switches. */
+  attachments?: PendingAttachment[];
+  onAttachmentsChange?: (next: PendingAttachment[]) => void;
 }
 
 const RUNNING = new Set(["approved", "executing", "verifying"]);
@@ -98,6 +111,8 @@ export default function ChatView({
   notifyEnabled = false,
   draft,
   onDraftChange,
+  attachments: attachmentsProp,
+  onAttachmentsChange,
 }: Props) {
   const autoSync = daihonAutoSync && !!project.root_path;
   const [messages, setMessages] = useState<Message[]>([]);
@@ -123,6 +138,23 @@ export default function ChatView({
     },
     [isControlledDraft, onDraftChange],
   );
+  const [localAttachments, setLocalAttachments] = useState<PendingAttachment[]>([]);
+  const isControlledAttachments = attachmentsProp !== undefined && onAttachmentsChange !== undefined;
+  const pendingAttachments = isControlledAttachments ? attachmentsProp : localAttachments;
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const setPendingAttachments = useCallback(
+    (next: PendingAttachment[] | ((prev: PendingAttachment[]) => PendingAttachment[])) => {
+      const value = typeof next === "function" ? next(pendingAttachmentsRef.current) : next;
+      if (isControlledAttachments) onAttachmentsChange!(value);
+      else setLocalAttachments(value);
+    },
+    [isControlledAttachments, onAttachmentsChange],
+  );
+  const [attaching, setAttaching] = useState(false);
+  const [externalDragOver, setExternalDragOver] = useState(false);
+  const [previewCache, setPreviewCache] = useState<Record<string, string>>({});
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [approving, setApproving] = useState(false);
   const [updatingOptions, setUpdatingOptions] = useState(false);
@@ -407,21 +439,159 @@ export default function ChatView({
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages, plan, report, busy, pending, remoteOverseer?.id]);
 
+  const attachFiles = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      setAttaching(true);
+      setError(null);
+      try {
+        const added: PendingAttachment[] = [];
+        const newPreviews: Record<string, string> = {};
+        for (let i = 0; i < files.length; i += 1) {
+          const f = files[i];
+          const dataUrl = await fileToDataUrl(f);
+          const name = normalizeAttachmentFileName(f, i);
+          const ref = await api.saveAttachment(project.id, {
+            name,
+            mimeType: f.type || null,
+            dataBase64: dataUrl,
+          });
+          const previewUrl = ref.is_image ? dataUrl : null;
+          if (previewUrl) newPreviews[ref.path] = previewUrl;
+          added.push({ ref, previewUrl });
+        }
+        if (Object.keys(newPreviews).length > 0) {
+          setPreviewCache((prev) => ({ ...prev, ...newPreviews }));
+        }
+        setPendingAttachments((prev) => [...prev, ...added]);
+      } catch (e) {
+        setError(errorText(e));
+      } finally {
+        setAttaching(false);
+      }
+    },
+    [api, project.id, setPendingAttachments],
+  );
+
+  const attachNativePaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      setAttaching(true);
+      setError(null);
+      try {
+        const added: PendingAttachment[] = [];
+        const newPreviews: Record<string, string> = {};
+        for (const p of paths) {
+          const base = p.split(/[\\/]/).pop() || "attachment";
+          const ref = await api.saveAttachment(project.id, { name: base, sourcePath: p });
+          let previewUrl: string | null = null;
+          if (ref.is_image) {
+            previewUrl = await api.readAttachmentDataUrl(ref.path).catch(() => null);
+            if (previewUrl) newPreviews[ref.path] = previewUrl;
+          }
+          added.push({ ref, previewUrl });
+        }
+        if (Object.keys(newPreviews).length > 0) {
+          setPreviewCache((prev) => ({ ...prev, ...newPreviews }));
+        }
+        setPendingAttachments((prev) => [...prev, ...added]);
+      } catch (e) {
+        setError(errorText(e));
+      } finally {
+        setAttaching(false);
+      }
+    },
+    [api, project.id, setPendingAttachments],
+  );
+
+  const pasteEmptyClipboard = useCallback(async () => {
+    setAttaching(true);
+    setError(null);
+    try {
+      const refs = await api.pasteClipboardAttachments(project.id);
+      if (refs.length === 0) return;
+      const added: PendingAttachment[] = [];
+      const newPreviews: Record<string, string> = {};
+      for (const ref of refs) {
+        let previewUrl: string | null = null;
+        if (ref.is_image) {
+          previewUrl = await api.readAttachmentDataUrl(ref.path).catch(() => null);
+          if (previewUrl) newPreviews[ref.path] = previewUrl;
+        }
+        added.push({ ref, previewUrl });
+      }
+      if (Object.keys(newPreviews).length > 0) {
+        setPreviewCache((prev) => ({ ...prev, ...newPreviews }));
+      }
+      setPendingAttachments((prev) => [...prev, ...added]);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setAttaching(false);
+    }
+  }, [api, project.id, setPendingAttachments]);
+
+  const removeAttachment = useCallback(
+    (id: string) => {
+      setPendingAttachments((prev) => prev.filter((item) => item.ref.id !== id));
+    },
+    [setPendingAttachments],
+  );
+
+  // Tauri v2 native Finder drag-and-drop support (intercepts OS file drops).
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((ev) => {
+          if (disposed) return;
+          if (ev.payload.type === "enter" || ev.payload.type === "over") {
+            setExternalDragOver(true);
+          } else if (ev.payload.type === "leave") {
+            setExternalDragOver(false);
+          } else if (ev.payload.type === "drop") {
+            setExternalDragOver(false);
+            if (ev.payload.paths.length > 0) {
+              void attachNativePaths(ev.payload.paths);
+            }
+          }
+        }),
+      )
+      .then((u) => {
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch(() => {
+        /* ignore outside Tauri webview */
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [attachNativePaths]);
+
   async function send(text?: string) {
     const content = (text ?? input).trim();
-    if (!content || busy) return;
+    const attached = text === undefined ? pendingAttachments : [];
+    const attachedRefs = attached.map((a) => a.ref);
+    if ((!content && attachedRefs.length === 0) || busy) return;
     // Optimistic: clear the input and show the user's bubble immediately.
     const tempId = `pending-${Date.now()}`;
+    const displayContent =
+      attachedRefs.length > 0 ? appendAttachmentBlock(content, attachedRefs) : content;
     const optimistic: Message = {
       id: tempId,
       session_id: currentSession ?? "",
       role: "user",
       kind: "chat",
-      content,
+      content: displayContent,
       created_at: new Date().toISOString(),
     };
     const wasEmpty = messages.length === 0;
     setInput("");
+    if (text === undefined && attached.length > 0) setPendingAttachments([]);
     setMessages((prev) => [...prev, optimistic]);
     const mark = logsRef.current.length ? logsRef.current[logsRef.current.length - 1].id : 0;
     setPending({ startedAt: Date.now(), logMark: mark });
@@ -430,7 +600,10 @@ export default function ChatView({
     setNotice(null);
     setFailedDraft(null);
     try {
-      const resp = await api.sendMessage(project.id, currentSession, content);
+      const resp =
+        attachedRefs.length > 0
+          ? await api.sendMessage(project.id, currentSession, content, attachedRefs)
+          : await api.sendMessage(project.id, currentSession, content);
       sessionRef.current = resp.session_id;
       setCurrentSession(resp.session_id);
       setMessages((prev) => {
@@ -451,10 +624,13 @@ export default function ChatView({
       if (resp.notices?.length) setNotice(resp.notices.join(" / "));
       if (resp.session_id !== currentSession || wasEmpty) onSessionUsed?.(resp.session_id);
     } catch (e) {
-      // Take the optimistic bubble back and keep the text for a resend.
+      // Take the optimistic bubble back and keep the text + attachments for a resend.
       setMessages((prev) => prev.filter((x) => x.id !== tempId));
       setInput((cur) => (cur.trim() ? cur : content));
-      setFailedDraft(content);
+      if (attached.length > 0) {
+        setPendingAttachments((cur) => (cur.length > 0 ? cur : attached));
+      }
+      setFailedDraft(content || null);
       setError(errorText(e));
     } finally {
       setBusy(false);
@@ -584,7 +760,22 @@ export default function ChatView({
 
   function renderMessage(m: Message, index: number): ReactNode {
     const isUser = m.role === "user";
-    let body: ReactNode = <Markdown text={m.content} />;
+    const parsed = parseMessageAttachments(m.content);
+    let body: ReactNode =
+      parsed.attachments.length > 0 ? (
+        <div className="msg-with-attachments">
+          {parsed.text && <Markdown text={parsed.text} />}
+          <MessageAttachments
+            api={api}
+            attachments={parsed.attachments}
+            previewCache={previewCache}
+            onCachePreview={(path, src) => setPreviewCache((prev) => ({ ...prev, [path]: src }))}
+            onOpenImage={(src, name) => setLightboxImage({ src, name })}
+          />
+        </div>
+      ) : (
+        <Markdown text={m.content} />
+      );
     if (!isUser && m.kind === "plan" && index === lastPlanIdx && plan) {
       body = (
         <>
@@ -637,7 +828,15 @@ export default function ChatView({
   }
 
   return (
-    <section className="chat" aria-label="俯瞰エージェントとのチャット">
+    <section className={`chat${externalDragOver ? " is-external-drag" : ""}`} aria-label="俯瞰エージェントとのチャット">
+      {externalDragOver && (
+        <div className="chat-drop-overlay" aria-live="polite" data-testid="chat-drop-overlay">
+          <div className="chat-drop-card">
+            <ImageIcon size={24} aria-hidden="true" />
+            <span>ここにドロップしてスクリーンショットやファイルを共有</span>
+          </div>
+        </div>
+      )}
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 && !plan && pendingQuestions.length === 0 && !remoteOverseer ? (
           <div className="chat-empty">
@@ -783,13 +982,125 @@ export default function ChatView({
           onChange={setInput}
           onSubmit={() => void send()}
           busy={busy}
+          attachments={pendingAttachments}
+          onAttachFiles={(files) => void attachFiles(files)}
+          onPasteEmptyClipboard={() => void pasteEmptyClipboard()}
+          onRemoveAttachment={removeAttachment}
+          attaching={attaching}
           accessory={
             <RuntimeLogToggle open={logsOpen} errorCount={errorCount} onToggle={() => setLogsOpen((v) => !v)} />
           }
-          placeholder="作りたい物や質問を入力（例: 〜が欲しい / 〇〇プロジェクトの△△ってどういう意味だっけ？）"
+          placeholder="作りたい物や質問を入力（⌘V でスクショ貼付・ドラッグ＆ドロップでファイル共有も可）"
         />
       </div>
+      {lightboxImage && (
+        <ImageLightbox
+          src={lightboxImage.src}
+          name={lightboxImage.name}
+          onClose={() => setLightboxImage(null)}
+        />
+      )}
     </section>
+  );
+}
+
+function MessageAttachments({
+  api,
+  attachments,
+  previewCache,
+  onCachePreview,
+  onOpenImage,
+}: {
+  api: KantokuApi;
+  attachments: ParsedAttachment[];
+  previewCache: Record<string, string>;
+  onCachePreview: (path: string, src: string) => void;
+  onOpenImage: (src: string, name: string) => void;
+}) {
+  useEffect(() => {
+    let cancelled = false;
+    for (const att of attachments) {
+      if (!att.isImage || previewCache[att.path]) continue;
+      api
+        .readAttachmentDataUrl(att.path)
+        .then((url) => {
+          if (!cancelled && url) onCachePreview(att.path, url);
+        })
+        .catch(() => {
+          /* fallback chip will stay visible */
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [api, attachments, previewCache, onCachePreview]);
+
+  return (
+    <div className="msg-attachments" data-testid="message-attachments">
+      {attachments.map((att, i) => {
+        const src = att.isImage ? previewCache[att.path] : undefined;
+        if (att.isImage && src) {
+          return (
+            <button
+              key={`${att.path}-${i}`}
+              type="button"
+              className="msg-att-img-btn"
+              onClick={() => onOpenImage(src, att.name)}
+              title={`${att.name} を拡大表示`}
+              data-testid="message-attachment-image"
+            >
+              <img src={src} alt={att.name} className="msg-att-img" />
+              <span className="msg-att-caption truncate">
+                {att.name} ({att.sizeLabel})
+              </span>
+            </button>
+          );
+        }
+        return (
+          <div key={`${att.path}-${i}`} className="msg-att-file" title={att.path} data-testid="message-attachment-file">
+            {att.isImage ? <ImageIcon size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />}
+            <span className="truncate">{att.name}</span>
+            <span className="msg-att-size">{att.sizeLabel}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ImageLightbox({ src, name, onClose }: { src: string; name: string; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      className="modal-backdrop image-lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`画像プレビュー: ${name}`}
+      data-testid="image-lightbox"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="image-lightbox-panel">
+        <header className="image-lightbox-head">
+          <span className="truncate">{name}</span>
+          <button type="button" className="icon-btn" aria-label="閉じる" onClick={onClose}>
+            <X size={16} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="image-lightbox-body">
+          <img src={src} alt={name} />
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 

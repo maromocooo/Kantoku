@@ -13,6 +13,7 @@
 //! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
 
 pub mod active_agents;
+pub mod attachments;
 pub mod commands;
 pub mod daemon;
 pub mod daihon;
@@ -123,6 +124,9 @@ pub fn run() {
             commands::create_session,
             commands::get_messages,
             commands::send_message,
+            commands::save_attachment,
+            commands::read_attachment_data_url,
+            commands::paste_clipboard_attachments,
             // plans & autonomous execution
             commands::get_active_plan,
             commands::list_plans,

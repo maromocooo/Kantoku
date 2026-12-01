@@ -226,6 +226,11 @@ impl ClaudeWorkerRunner {
             .args(["-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
+            if dir != task.workdir {
+                spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+            }
+        }
         if let Some(m) = &self.model {
             spec = spec.args(["--model", m]);
         }
@@ -272,6 +277,17 @@ impl CodexWorkerRunner {
             .args(["-s", "workspace-write", "--skip-git-repo-check"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
+            if dir != task.workdir {
+                spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+            }
+        }
+        for att in crate::attachments::extract_existing_attachments(&task.prompt)
+            .into_iter()
+            .filter(|a| a.is_image)
+        {
+            spec = spec.args(["-i".to_string(), att.path.to_string_lossy().into_owned()]);
+        }
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["-m", m]);
         }
@@ -323,6 +339,11 @@ impl AgyWorkerRunner {
             ])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
+            if dir != task.workdir {
+                spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+            }
+        }
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             spec = spec.args(["--model", m]);
         }
@@ -597,5 +618,31 @@ mod tests {
         assert_eq!(r.changed_files.len(), 1);
         assert_eq!(r.markers.summary.as_deref(), Some("ok"));
         assert_eq!(mock.calls().len(), 1);
+    }
+
+    #[test]
+    fn worker_cli_commands_pass_attachment_dirs_and_codex_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let att = crate::attachments::save_attachment_bytes(dir.path(), "p1", "bug.png", Some("image/png"), png).unwrap();
+        let att_dir = Path::new(&att.path).parent().unwrap().to_string_lossy().into_owned();
+        let mut t = task(dir.path());
+        t.prompt = crate::attachments::append_attachments_to_message("修正して", std::slice::from_ref(&att));
+
+        let cl = ClaudeWorkerRunner::new("claude").command(&t);
+        assert!(cl.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
+
+        let cx = CodexWorkerRunner::new("codex").command(&t);
+        assert!(cx.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
+        assert!(cx.args.windows(2).any(|w| w == ["-i", att.path.as_str()]));
+
+        let ag = AgyWorkerRunner::new("agy").command(&t);
+        assert!(ag.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
     }
 }

@@ -85,6 +85,8 @@ impl CliCompleter {
     /// and enforcing read-only sandbox/mode across all CLI providers.
     pub fn command_with_repo(&self, prompt: &str, repo_root: Option<&Path>) -> CommandSpec {
         let valid_repo = repo_root.filter(|p| p.is_dir());
+        let attachments = crate::attachments::extract_existing_attachments(prompt);
+        let attachment_dirs = crate::attachments::extract_attachment_dirs(prompt);
         let base = CommandSpec::new(&self.binary).cwd(&self.scratch_dir);
         let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
         match self.kind {
@@ -99,9 +101,16 @@ impl CliCompleter {
                 if let Some(p) = non_empty(&self.permission_mode) {
                     spec = spec.args(["--permission-mode".to_string(), p]);
                 }
-                if let Some(dir) = valid_repo {
+                if valid_repo.is_some() || !attachment_dirs.is_empty() {
+                    if let Some(dir) = valid_repo {
+                        spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                    }
+                    for dir in &attachment_dirs {
+                        if valid_repo != Some(dir.as_path()) {
+                            spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                        }
+                    }
                     spec = spec
-                        .args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()])
                         .args(["--tools".to_string(), "Read,Glob,Grep".to_string()])
                         .args(["--allowedTools".to_string(), "Read,Glob,Grep".to_string()])
                         .arg("--strict-mcp-config");
@@ -121,6 +130,14 @@ impl CliCompleter {
                     .arg("-C")
                     .arg(work_dir.to_string_lossy())
                     .args(["-s", "read-only", "--skip-git-repo-check"]);
+                for dir in &attachment_dirs {
+                    if dir.as_path() != work_dir {
+                        spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                    }
+                }
+                for att in attachments.iter().filter(|a| a.is_image) {
+                    spec = spec.args(["-i".to_string(), att.path.to_string_lossy().into_owned()]);
+                }
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["-m".to_string(), m]);
                 }
@@ -133,6 +150,11 @@ impl CliCompleter {
                 let mut spec = base.args(["--disable-slash-commands", "--mode", "plan"]);
                 if let Some(dir) = valid_repo {
                     spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                }
+                for dir in &attachment_dirs {
+                    if valid_repo != Some(dir.as_path()) {
+                        spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
+                    }
                 }
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["--model".to_string(), m]);
@@ -421,5 +443,52 @@ mod tests {
         assert_eq!(agy_spec.cwd.as_deref(), Some(agy.scratch_dir.as_path()));
         assert!(agy_spec.args.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(agy_spec.args.windows(2).any(|w| w == ["--add-dir", repo_str.as_str()]));
+    }
+
+    #[test]
+    fn command_with_repo_grants_attachment_access_for_claude_codex_and_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let att = crate::attachments::save_attachment_bytes(
+            dir.path(),
+            "p1",
+            "shot.png",
+            Some("image/png"),
+            png,
+        )
+        .unwrap();
+        let att_dir = Path::new(&att.path).parent().unwrap().to_string_lossy().into_owned();
+        let prompt = crate::attachments::append_attachments_to_message("この画面を見て", std::slice::from_ref(&att));
+
+        // Claude enables Read + --add-dir even without a repo_root!
+        let claude = CliCompleter::from_settings(&BrainSettings::default());
+        let c = claude.command_with_repo(&prompt, None);
+        assert!(c.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
+        assert!(c.args.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
+
+        // Codex passes `-i <image>` + `--add-dir <att_dir>`.
+        let codex = CliCompleter::from_settings(&BrainSettings {
+            cli_kind: CliKind::Codex,
+            cli_binary: "codex".into(),
+            ..Default::default()
+        });
+        let cx = codex.command_with_repo(&prompt, None);
+        assert!(cx.args.windows(2).any(|w| w == ["-i", att.path.as_str()]));
+        assert!(cx.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
+
+        // Agy passes `--add-dir <att_dir>`.
+        let agy = CliCompleter::from_settings(&BrainSettings {
+            cli_kind: CliKind::Agy,
+            cli_binary: "agy".into(),
+            ..Default::default()
+        });
+        let ag = agy.command_with_repo(&prompt, None);
+        assert!(ag.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
     }
 }

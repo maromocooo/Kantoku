@@ -393,6 +393,11 @@ impl OverseerBrain for DeterministicBrain {
 
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         let mut out = format!("プロジェクト「{}」の俯瞰エージェントです。", req.project_name);
+        let attached = crate::attachments::extract_existing_attachments(&req.message);
+        if !attached.is_empty() {
+            let names: Vec<&str> = attached.iter().map(|a| a.name.as_str()).collect();
+            out.push_str(&format!("\n添付ファイルを受け取りました: {}", names.join("、")));
+        }
         if let Some(p) = &req.active_plan {
             out.push_str(&format!("\n現在のプラン: {p}"));
         }
