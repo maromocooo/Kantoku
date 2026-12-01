@@ -29,6 +29,10 @@ pub struct WatchSpec {
     pub interval_secs: u64,
     #[serde(default = "default_true")]
     pub skip_unchanged: bool,
+    /// `daihon` executable for the v1 bridge runner (`None` = the daemon's
+    /// `daihon_binary` setting).
+    #[serde(default)]
+    pub daihon_bin: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -268,6 +272,7 @@ impl WatchHost {
             scenario: scenario.map(str::to_string),
             interval_secs: 1,
             skip_unchanged: true,
+            daihon_bin: None,
         };
         let id = probe.id();
         let removed = {
@@ -365,6 +370,7 @@ mod tests {
             scenario: None,
             interval_secs: 3600,
             skip_unchanged: true,
+            daihon_bin: None,
         };
 
         let host = WatchHost::new(&daemon_state, factory.clone(), Arc::new(AtomicBool::new(false)))

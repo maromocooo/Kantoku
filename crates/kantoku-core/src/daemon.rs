@@ -479,9 +479,13 @@ pub fn serve(db_path: &Path, state_dir: &Path, shutdown: Arc<AtomicBool>) -> Res
 
 /// Default runner factory for hosted watches: the v1 `daihon watch` bridge.
 fn default_watch_runner(state: Arc<AppState>) -> RunnerFactory {
-    Arc::new(move |_spec: &WatchSpec| {
+    Arc::new(move |spec: &WatchSpec| {
         let settings = state.settings().ok();
-        let binary = settings.as_ref().map(|s| s.daihon_binary.clone()).unwrap_or_else(|| "daihon".into());
+        let binary = spec
+            .daihon_bin
+            .clone()
+            .or_else(|| settings.as_ref().map(|s| s.daihon_binary.clone()))
+            .unwrap_or_else(|| "daihon".into());
         let timeout = Duration::from_secs(settings.map(|s| s.workers.timeout_secs.max(60)).unwrap_or(900));
         Arc::new(DaihonCliWatchRunner::new(binary).with_timeout(timeout)) as Arc<dyn WatchRunner>
     })
@@ -500,7 +504,11 @@ fn on_hosted_tick(state: &AppState, hub: &Arc<DaemonEventHub>, spec: &WatchSpec,
     if report.runner != crate::watch::runner::DAIHON_CLI_RUNNER || !report.verdict.completed() {
         return;
     }
-    let binary = state.settings().map(|s| s.daihon_binary).unwrap_or_else(|_| "daihon".into());
+    let binary = spec
+        .daihon_bin
+        .clone()
+        .or_else(|| state.settings().ok().map(|s| s.daihon_binary))
+        .unwrap_or_else(|| "daihon".into());
     if let Ok(fresh) = crate::daihon::DaihonClient::new(&spec.root).with_binary(binary).snapshot() {
         let brief = crate::orchestrator::brief_from_snapshot(&fresh);
         sink.emit(&OrchestratorEvent::DaihonChecked {
