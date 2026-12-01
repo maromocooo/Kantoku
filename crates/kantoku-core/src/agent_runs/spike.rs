@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use super::{marker_value, marker_values, next_finding_id, one_line, run_failure, save_transcript, script_changes};
 use crate::notice::{self, spikes, FileSink, Ledger, Notice, NoticeKind, SendOutcome};
+use crate::redact::RedactedWrites;
 use crate::workers::{run_worker, WorkerRunner, WorkerTask};
 
 pub const RESULT_MARKER: &str = "KANTOKU_SPIKE_RESULT:";
@@ -116,7 +117,8 @@ pub fn build_prompt(project: &Project, root: &Path, spike: &str) -> Result<Strin
          - 試作は捨てず、小さく再現できる箱として `{boxd}` に残す（再現の手順を README.md に書く）。\n\
          - 台本ディレクトリ `{dir}/` は読むだけにし、書かない。`{boxd}` の外のリポジトリのファイルを変えない。\n\
          - 自分で結果を記録しない（記録するのは Kantoku）。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\
-         - 期限を過ぎそうなら、分かったところまでで答える。\n\n\
+         - 期限を過ぎそうなら、分かったところまでで答える。\n\
+         {rules}\n\
          # 答え方（最後に、次の行で答える）\n\
          {RESULT_MARKER} go|conditional|no_go|undecided\n\
          {CONDITIONS_MARKER} <conditional のとき、どんな条件なら可か>\n\
@@ -130,6 +132,7 @@ pub fn build_prompt(project: &Project, root: &Path, spike: &str) -> Result<Strin
         nogo = section("不可のとき"),
         boxd = box_dir(spike),
         ids = ids.join("|"),
+        rules = super::REPORTING_RULES,
     ))
 }
 
@@ -262,7 +265,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     let has_box = root.join(&box_rel).is_dir();
     let actor = result.worker.to_string();
     project
-        .record_spike(
+        .record_spike_redacted(
             &spike,
             SpikeResultInput {
                 result: verdict,
@@ -300,7 +303,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
         }
         let suggestion = def.sections.get("不可のとき").map(|t| t.trim().replace('\n', " / ")).filter(|t| !t.is_empty());
         project
-            .add_finding(Finding {
+            .add_finding_redacted(Finding {
                 daihon: 2,
                 id: id.clone(),
                 at: String::new(),

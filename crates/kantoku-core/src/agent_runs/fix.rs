@@ -208,8 +208,10 @@ pub fn developer_prompt(project: &Project, task: &FixTask) -> String {
          - 台本ディレクトリ `{dir}/`（中身も state/ も）を変えない。チェックを付けるのは見張り役だけです。変えた回は失敗として扱います。\n\
          - `.kantoku/` を変えない。自分で「通った」と記録しない。\n\
          - 鍵・トークン・実在のホスト名・個人の情報を書かない。\n\
-         - 最後に `KANTOKU_SUMMARY: <したことを 1 行で>` を出す。\n\n\
+         - 最後に `KANTOKU_SUMMARY: <したことを 1 行で>` を出す。\n\
+         {}\n\
          ---\n\n{}",
+        super::REPORTING_RULES,
         task.body
     )
 }

@@ -211,6 +211,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
+         {rules}\
          - 自分で「通った」と記録しない。結果は最後に次の 2 行で答える:\n\
          {RESULT_MARKER} passed|failed|cannot\n\
          {SUMMARY_MARKER} <見たことを 1 行で>\n\n\
@@ -224,6 +225,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         expect = req.expect,
         header = req.header,
         context = req.context,
+        rules = crate::agent_runs::REPORTING_RULES,
     )
 }
 
