@@ -110,17 +110,20 @@ cd ~/projects/xxx
 # TUI で一覧・優先度変更・ト書き追加・手動チェック消化
 daihon tui
 
-# 独立見張り役で今すぐ全シナリオを検証
-daihon watch --dry-run-notify
+# 見張りを今すぐ 1 回（台本を daihon-core で読み、[auto] のチェックを 3 段で確かめて state/ に記録）
+kantoku watch --root . --once
+kantoku watch --root . --once --no-model --json   # モデルを呼ばず、スクリプトの再実行だけ
 
 # 長時間開発の裏見張り（任意）：Kantoku のデーモン 1 本が引き受けます
 kantoku daemon start                       # アプリの「デーモン実行」と同じ 1 本のデーモン
-kantoku watch --root . --interval 15m      # 定期の見張りをデーモンに登録
+kantoku watch --root . --interval 15m      # 定期の見張りをデーモンに登録（1m 以上。--no-model も可）
 kantoku status --root .                    # 見張りの状況
 kantoku watch --root . --stop              # 停止
 ```
 
 > `kantoku` は画面なしの CLI です（`cargo install --path crates/kantoku-cli`）。アプリがなくても、Ubuntu などコードのある機械で同じように動きます。旧来の `daihon watch --background` の常駐は、この Kantoku のデーモンに一本化していきます。
+>
+> 見張りの 3 段構え: (1) `state/scripts/<シナリオ>/<チェック>.sh` の再実行（モデルなし。0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた）、(2) 判定モデル（`.kantoku/judge.toml`）、(3) 強いモデル（初回・古いスクリプト・判定が弱いとき・失敗の診断だけ。`KANTOKU_STRONG_MODEL=claude|codex|agy|none`）。強いモデルが残したスクリプトは Kantoku が走らせてから `by: script` で記録します。作業エージェントは台本（中身も `state/` も）を変えられず、変えたパーツは統合されません。旧来の `daihon watch` は `kantoku watch --runner daihon-cli` で呼べます。
 
 ### 4-3. 追加条件（ト書き）を後から足したいとき
 どちらから足しても OK です（両方同じ `scenarios/` に統一されます）：
@@ -188,7 +191,7 @@ daihon fix        # 停止ステップからタスク起票 → 開発役 → �
 - **レート制限等の中断ログ**: `<repo>/.daihon/aborts/*.json`（`status` / TUI に `[中断]` 表示）
 - **Kantoku DB**: `~/Library/Application Support/com.kantoku.desktop/kantoku.db`（テスト分離は `KANTOKU_DB_PATH`）
 - **Kantoku デーモン**: `kantoku daemon status`（ログは `~/Library/Application Support/com.kantoku.desktop/state/kantokud.log`、状態フォルダは `KANTOKU_STATE_DIR` で変更可）
-- **Kantoku の見張りの状態**: `kantoku status --root <repo>`（中身は `<repo>/.kantoku/watch/`）
+- **Kantoku の見張りの状態**: `kantoku status --root <repo>`（中身は `<repo>/.kantoku/watch/`。各回の結果は `watch/runs/*.json`、判定ログは `.kantoku/judge/log.jsonl`、チェックの結果と根拠は台本の `state/scenarios/<id>.json`）
 - **`.daihon.toml` のおすすめ追加設定（任意）**:
   - `watcher_fallbacks = ["agy"]`（見張り役が上限到達したときの自動フォールバック）
   - `[agents.extra_args] claude = ["--model", "opus", "--effort", "high"]`

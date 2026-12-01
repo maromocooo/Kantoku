@@ -77,15 +77,19 @@ kantoku daemon run                              # 前面で実行（launchd や 
 kantoku daemon install | uninstall              # macOS の launchd に登録／解除
 
 # 見張り（リポジトリだけで動く。DB もアプリも不要）
-kantoku watch  --root ~/projects/xxx --once                 # 1 回だけ
-kantoku watch  --root ~/projects/xxx --interval 15m         # 定期的に
+kantoku watch  --root ~/projects/xxx --once [--json]        # 1 回だけ
+kantoku watch  --root ~/projects/xxx --once --no-model      # スクリプトだけ。モデルを呼ばない
+kantoku watch  --root ~/projects/xxx --interval 15m         # 定期的に（1m 以上）
 kantoku watch  --root ~/projects/xxx --stop
 kantoku status --root ~/projects/xxx [--json]
 ```
 
 - デーモンの DB と状態フォルダは `--db` / `--state-dir`、なければ `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`、なければアプリと同じ場所です。macOS では CLI とアプリが同じ 1 本のデーモンを使います。Linux の既定の DB は `$XDG_DATA_HOME/kantoku/kantoku.db` です。
 - `kantoku watch` の状態は `<リポジトリ>/.kantoku/` に置きます（このフォルダは自分自身を Git の対象外にします）。前回の見張りからコードが変わっていなければ飛ばし（`--force` で実行）、同じリポジトリで見張りを二重に走らせません。`--interval` のとき、デーモンが動いていればデーモンが定期の見張りを引き受けます。動いていなければ前面でループします（`--foreground` で強制）。
-- 見張りの本体は、今は Daihon の CLI（`daihon watch`、`--daihon-bin` で指定）を呼びます。`daihon` が入っていなければ「見張りの本体は未接続」と表示します（終了コード 4）。次の段で `daihon-core` を使った見張りに差し替えます。
+- 見張りは、リポジトリの台本（v2 の `daihon/`、または v1 の `scenarios/`）を Daihon の共通クレート `daihon-core` で読み、着手できるシナリオ（依存が満たされている・見送りでない・詳細がある）の `[auto]` のチェックを 3 段で確かめます。(1) モデルなしで `state/scripts/<シナリオ>/<チェック>.sh` を再実行（終了コード 0 は通った、77 はこの環境では実行できない、それ以外は落ちた）。(2) 判定モデル（`kantoku-judge`。設定は `<リポジトリ>/.kantoku/judge.toml`、既定はモデルを使わない決め打ち）。(3) 強いモデル（エージェント CLI。`KANTOKU_STRONG_MODEL=claude|codex|agy|none`）は、初回・古くなったスクリプト・判定が弱いとき・失敗の診断だけ。強いモデルが残した再実行用スクリプトを Kantoku 自身が走らせてから記録します。結果は根拠つき（`by: script`・`judge`・`model`）で台本の `state/` に書きます。見張りが書くのはそれと `.kantoku/` だけです。`[manual]` のチェックは人だけが付けます。
+- `--no-model` はモデルを一切呼ばず、モデルが要るチェックは状態を変えずに `needs_model` と報告します。`--json` は、チェックごとの結果（`passed`・`failed`・`skipped`・`needs_model`・`stale_script`・`kept`）、`model_calls`、コードが変わっておらず飛ばしたときの `skipped_run: true` を出します（v2 の `state/` と `.kantoku/` の変化は数えず、台本の中身の書き換えは数えます）。旧来の `daihon watch` は `--runner daihon-cli` で選べます。
+- `kantoku daemon start` は、すでに動いていれば 2 本目を立ち上げません。`kantoku status --root R --json` の `periodic` に、定期の見張りの間隔・次に走る時刻・最後に走った時刻と、走らせたのがデーモンかが出ます。
+- 作業エージェントはチェックを付けられません。台本（中身でも `state/` でも）を変えたパーツのブランチは統合しません。
 - `launchd` 関係のパスは、試験用に差し替えられます：`KANTOKU_LAUNCH_AGENTS_DIR`、`KANTOKU_LAUNCHD_LABEL`、`KANTOKU_LAUNCHCTL`（`none` で `launchctl` を呼ばない）。
 
 ## 画面構成
