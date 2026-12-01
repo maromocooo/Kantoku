@@ -108,3 +108,76 @@ fn snapshot_serializes_for_the_ui() {
     let back: kantoku_core::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(back, snap);
 }
+
+/// Daihon's v2 example (a copy of `examples/v2`): what the app's
+/// "Daihon＆作業状況" view needs — the line, priority, personas, progress,
+/// the grounds of each check, dependencies still waited for and the declined
+/// scenarios with their reasons.
+#[test]
+fn v2_snapshot_carries_personas_evidence_dependencies_and_declined() {
+    let snap = DaihonClient::new(daihon_fixture("v2-example")).snapshot().unwrap();
+    assert_eq!(snap.script_version.as_deref(), Some("v2"));
+    assert!(snap.personas.iter().any(|p| p.id == "solo-dev" && !p.name.is_empty()), "{:?}", snap.personas);
+
+    let start = snap.scenario("session-start").unwrap();
+    assert_eq!(start.title, "作業セッションを作り、一覧で確かめる");
+    assert_eq!(start.priority, "P0");
+    assert_eq!(start.personas, ["solo-dev"]);
+    assert_eq!(start.group.as_deref(), Some("セッション"));
+    assert_eq!(start.total_checks, 4);
+    assert_eq!(start.passed_checks, 3);
+    let c1 = start.steps[0].checks.iter().find(|c| c.id == "s1-c1").unwrap();
+    let ev = c1.evidence.as_ref().expect("evidence of s1-c1");
+    assert_eq!(ev.by, "script");
+    assert_eq!(ev.state, "passed");
+    assert_eq!(ev.exit_code, Some(0));
+    assert_eq!(ev.script.as_deref(), Some("daihon/state/scripts/session-start/s1-c1.sh"));
+    assert!(ev.at.is_some());
+    let judged = start.steps[1].checks.iter().find(|c| c.id == "s2-c1").unwrap();
+    assert_eq!(judged.evidence.as_ref().unwrap().by, "judge");
+    assert!(start.steps[0].checks.iter().find(|c| c.id == "s1-c3").unwrap().evidence.is_none());
+
+    let handoff = snap.scenario("session-handoff").unwrap();
+    assert_eq!(handoff.personas, ["two-machine-dev"]);
+    assert_eq!(handoff.blocked_by, ["session-start"]);
+
+    let cloud = snap.declined.iter().find(|d| d.id == "cloud-sync").expect("declined scenario");
+    assert!(cloud.reason.as_deref().unwrap().contains("外部サービス"), "{cloud:?}");
+    assert!(snap.scenario("cloud-sync").is_none(), "declined scenarios are not in the main list");
+
+    // Serialized for the UI and read back (older snapshots without the new
+    // fields still deserialize).
+    let json = serde_json::to_value(&snap).unwrap();
+    let start_json = json["scenarios"].as_array().unwrap().iter().find(|s| s["id"] == "session-start").unwrap();
+    assert_eq!(start_json["personas"][0], "solo-dev");
+    assert_eq!(start_json["steps"][0]["checks"][0]["evidence"]["by"], "script");
+    let back: kantoku_core::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
+    assert_eq!(back, snap);
+}
+
+/// The app's manual-check buttons record `by: human` through daihon-core.
+#[test]
+fn manual_checks_of_a_v2_script_are_recorded_by_a_human() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("v2");
+    common::copy_dir(&daihon_fixture("v2-example"), &root);
+    let client = DaihonClient::new(&root);
+    let snap = client.snapshot().unwrap();
+    let check = snap.scenario("done-notify").unwrap().steps[1].checks.iter().find(|c| c.id == "s2-c2").unwrap().clone();
+    assert_eq!(check.mode, CheckMode::Manual);
+
+    let marked = client.mark_check("done-notify", "s2-c2", false, Some("通知センターで文字が小さすぎた")).unwrap();
+    assert!(!marked.passed);
+    let st: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("daihon/state/scenarios/done-notify.json")).unwrap(),
+    )
+    .unwrap();
+    let r = &st["checks"]["s2-c2"]["result"];
+    assert_eq!(r["by"], "human", "{st:#}");
+    assert_eq!(r["state"], "failed");
+    assert_eq!(r["evidence"]["summary"], "通知センターで文字が小さすぎた");
+    let after = client.snapshot().unwrap();
+    let c = after.scenario("done-notify").unwrap().steps[1].checks.iter().find(|c| c.id == "s2-c2").unwrap().clone();
+    assert_eq!(c.state, CheckState::Failed);
+    assert_eq!(c.evidence.unwrap().by, "human");
+}

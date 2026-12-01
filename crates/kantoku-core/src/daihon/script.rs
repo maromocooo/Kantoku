@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use daihon_core::derive::{CheckView, ScenarioView};
 use daihon_core::{CheckStatus, CoreError, Mode, Project, ScenarioEntry, Status, Version};
 
-use super::{CheckItem, CheckMode, CheckState, DaihonError, Result, ScenarioKind, ScenarioState, ScenarioStep};
+use super::{
+    CheckEvidence, CheckItem, CheckMode, CheckState, DaihonError, DeclinedScenario, PersonaInfo, Result, ScenarioKind,
+    ScenarioState, ScenarioStep,
+};
 
 /// Open the script of `root` (`Ok(None)` when the repository has none).
 pub fn open_project(root: &Path) -> Result<Option<Project>> {
@@ -69,6 +72,77 @@ pub fn scenarios_of(project: &Project) -> Vec<ScenarioState> {
         .filter(|e| !e.declined)
         .map(|e| scenario_state(project, e, report.scenario(&e.id)))
         .collect()
+}
+
+/// What a snapshot shows about the script as a whole.
+pub struct ScriptOverview {
+    /// `v1` / `v2`.
+    pub version: String,
+    pub declined: Vec<DeclinedScenario>,
+    pub personas: Vec<PersonaInfo>,
+}
+
+/// The script's version, declined scenarios (with their reasons) and personas.
+pub fn overview_of(project: &Project) -> ScriptOverview {
+    ScriptOverview {
+        version: match project.script.version {
+            Version::V2 => "v2".into(),
+            _ => "v1".into(),
+        },
+        declined: project
+            .script
+            .scenarios
+            .iter()
+            .filter(|e| e.declined)
+            .map(|e| DeclinedScenario {
+                id: e.id.clone(),
+                summary: e.summary.clone(),
+                priority: e.priority.map(|p| p.to_string()),
+                personas: e.personas.clone(),
+                reason: e.reason.clone(),
+            })
+            .collect(),
+        personas: project
+            .script
+            .personas
+            .iter()
+            .map(|p| PersonaInfo {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Longest log excerpt shown with a check's evidence.
+const EVIDENCE_LOG_LIMIT: usize = 400;
+
+fn evidence_of(r: &daihon_core::state::Record) -> CheckEvidence {
+    let ev = &r.evidence;
+    CheckEvidence {
+        state: serde_json::to_value(r.state)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        by: r.by.to_string(),
+        actor: r.actor.clone(),
+        at: r.at.clone(),
+        summary: ev.summary.clone(),
+        script: ev.script.clone(),
+        exit_code: ev.exit_code,
+        log: ev.log.as_ref().map(|l| {
+            let clipped: String = l.chars().take(EVIDENCE_LOG_LIMIT).collect();
+            if clipped.len() < l.len() {
+                format!("{clipped}…")
+            } else {
+                clipped
+            }
+        }),
+        probability: ev.probability.map(|p| format!("{p}")),
+        rehearsal: ev.rehearsal.clone(),
+        env: ev.env.clone(),
+        device: ev.device.clone(),
+    }
 }
 
 /// Read one v1 scenario file from text (`None` when it has no `id`).
@@ -153,6 +227,8 @@ fn v1_state(e: &ScenarioEntry, state: &daihon_core::state::ScenarioState) -> Sce
                         .get(&c.id)
                         .and_then(|ce| ce.result.as_ref())
                         .and_then(|r| r.evidence.summary.clone()),
+                    evidence: None,
+                    stale: false,
                 })
                 .collect();
             let status = legacy
@@ -196,6 +272,11 @@ fn v1_state(e: &ScenarioEntry, state: &daihon_core::state::ScenarioState) -> Sce
         last_checked_at: legacy.and_then(|l| l.last_checked_at.clone()),
         last_checked_by: legacy.and_then(|l| l.last_checked_by.clone()),
         steps,
+        personas: e.personas.clone(),
+        blocked_by: Vec::new(),
+        group: e.group.clone(),
+        passed_checks: 0,
+        total_checks: 0,
     })
 }
 
@@ -230,6 +311,8 @@ fn v2_state(e: &ScenarioEntry, v: &ScenarioView) -> ScenarioState {
                         .as_ref()
                         .filter(|_| c.status == CheckStatus::Failed)
                         .and_then(|r| r.evidence.summary.clone()),
+                    evidence: c.record.as_ref().map(evidence_of),
+                    stale: c.status == CheckStatus::Stale,
                 })
                 .collect(),
         })
@@ -264,6 +347,11 @@ fn v2_state(e: &ScenarioEntry, v: &ScenarioView) -> ScenarioState {
         last_checked_at: latest.and_then(|r| r.at.clone()),
         last_checked_by: latest.map(|r| r.actor.clone().unwrap_or_else(|| r.by.to_string())),
         steps,
+        personas: v.personas.clone(),
+        blocked_by: v.blocked_by.iter().map(|d| d.to_string()).collect(),
+        group: v.group.clone(),
+        passed_checks: v.counts.passed as u32,
+        total_checks: v.counts.total as u32,
     })
 }
 
@@ -276,6 +364,11 @@ fn overview(e: &ScenarioEntry) -> Option<String> {
 
 /// Step counters and the stopped step / failed check from the steps.
 fn finish(mut s: ScenarioState) -> ScenarioState {
+    if s.total_checks == 0 {
+        let checks = s.steps.iter().flat_map(|st| st.checks.iter());
+        s.total_checks = checks.clone().count() as u32;
+        s.passed_checks = checks.filter(|c| c.state == CheckState::Passed).count() as u32;
+    }
     s.total_steps = s.steps.len() as u32;
     s.passed_steps = s.steps.iter().filter(|st| st.status == "passed").count() as u32;
     let stopped = s.steps.iter().find(|st| st.status == "failed");

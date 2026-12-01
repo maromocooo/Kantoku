@@ -82,6 +82,37 @@ pub struct CheckItem {
     pub state: CheckState,
     pub description: String,
     pub reason: Option<String>,
+    /// Who recorded the current result and on what grounds (v2 `state/`;
+    /// `None` when the check has no record yet, and for v1 scripts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CheckEvidence>,
+    /// v2: the record was made for an older definition of the check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+/// The grounds of a check result (daihon-core's `Record`, flattened for the UI).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckEvidence {
+    /// `passed` / `failed` / `pending` as recorded.
+    pub state: String,
+    /// `script` / `judge` / `model` / `yakusha` / `human` / `legacy`.
+    pub by: String,
+    pub actor: Option<String>,
+    pub at: Option<String>,
+    pub summary: Option<String>,
+    /// Re-run script (relative to the repository root).
+    pub script: Option<String>,
+    pub exit_code: Option<i64>,
+    /// Log excerpt (clipped).
+    pub log: Option<String>,
+    /// The judge's probability, as written (`0.92`).
+    pub probability: Option<String>,
+    pub rehearsal: Option<String>,
+    /// `virtual` / `real` (people's checks).
+    pub env: Option<String>,
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +157,20 @@ pub struct ScenarioState {
     pub last_checked_at: Option<String>,
     pub last_checked_by: Option<String>,
     pub steps: Vec<ScenarioStep>,
+    /// v2: the personas of the scenario's line (`@solo-dev`), primary first.
+    #[serde(default)]
+    pub personas: Vec<String>,
+    /// v2: every dependency still waited for (`session-start`, `spike:x`).
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// v2: the group heading of the list (`### セッション`).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Checks passed / all checks (v2 derived; v1 counted from the markers).
+    #[serde(default)]
+    pub passed_checks: u32,
+    #[serde(default)]
+    pub total_checks: u32,
 }
 
 impl ScenarioState {
@@ -272,6 +317,32 @@ pub struct DaihonSnapshot {
     #[serde(default)]
     pub cli_error: Option<String>,
     pub captured_at: String,
+    /// `v1` / `v2` (`None` when the repository has no script).
+    #[serde(default)]
+    pub script_version: Option<String>,
+    /// v2: scenarios the script decided not to do (`## 見送り`), with the reason.
+    #[serde(default)]
+    pub declined: Vec<DeclinedScenario>,
+    /// v2: the personas of the script (id → display name).
+    #[serde(default)]
+    pub personas: Vec<PersonaInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeclinedScenario {
+    pub id: String,
+    pub summary: String,
+    pub priority: Option<String>,
+    pub personas: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaInfo {
+    pub id: String,
+    pub name: String,
 }
 
 impl DaihonSnapshot {
@@ -354,7 +425,7 @@ impl DaihonClient {
     /// Snapshot built purely from files under the project root.
     pub fn snapshot_from_files(&self) -> Result<DaihonSnapshot> {
         self.check_root()?;
-        snapshot_from_files(&self.project_root, None)
+        snapshot_from_files(&self.project_root)
     }
 
     /// The script as it is now (through daihon-core).
@@ -507,11 +578,13 @@ fn order_scenarios(mut all: Vec<ScenarioState>) -> Vec<ScenarioState> {
     out
 }
 
-fn snapshot_from_files(root: &Path, cli_error: Option<String>) -> Result<DaihonSnapshot> {
+fn snapshot_from_files(root: &Path) -> Result<DaihonSnapshot> {
     if !root.is_dir() {
         return Err(DaihonError::MissingRoot(root.to_path_buf()));
     }
-    let mut scenarios = read_scenarios(root)?;
+    let project = script::open_project(root)?;
+    let mut scenarios = project.as_ref().map(script::scenarios_of).unwrap_or_default();
+    let overview = project.as_ref().map(script::overview_of);
     let runs = read_runs(root)?;
 
     // Drift comes from the latest run of each scenario.
@@ -535,14 +608,20 @@ fn snapshot_from_files(root: &Path, cli_error: Option<String>) -> Result<DaihonS
             }
         }
     }
-    Ok(assemble(
+    let mut snap = assemble(
         root,
         SnapshotSource::Files,
         order_scenarios(scenarios),
         read_next_task(root)?,
         runs,
-        cli_error,
-    ))
+        None,
+    );
+    if let Some(o) = overview {
+        snap.script_version = Some(o.version);
+        snap.declined = o.declined;
+        snap.personas = o.personas;
+    }
+    Ok(snap)
 }
 
 fn scenario_file_modified_after_check(s: &ScenarioState) -> bool {
@@ -629,6 +708,9 @@ fn assemble(
         stale_scenarios,
         cli_error,
         captured_at: chrono::Utc::now().to_rfc3339(),
+        script_version: None,
+        declined: Vec::new(),
+        personas: Vec::new(),
     }
 }
 
@@ -656,6 +738,11 @@ mod tests {
             last_checked_at: None,
             last_checked_by: None,
             steps: vec![],
+            personas: vec![],
+            blocked_by: vec![],
+            group: None,
+            passed_checks: 0,
+            total_checks: 0,
         }
     }
 

@@ -3836,8 +3836,15 @@ mod autonomy_tests {
                         state: CheckState::Failed,
                         description: "CLI が動く".into(),
                         reason: Some("未実装".into()),
+                        evidence: None,
+                        stale: false,
                     }],
                 }],
+                personas: vec![],
+                blocked_by: vec![],
+                group: None,
+                passed_checks: 0,
+                total_checks: 1,
             }],
             next_task: None,
             latest_runs: vec![],
@@ -3845,6 +3852,9 @@ mod autonomy_tests {
             stale_scenarios: vec![],
             cli_error: None,
             captured_at: "2026-11-27T00:00:00Z".into(),
+            script_version: None,
+            declined: vec![],
+            personas: vec![],
         }
     }
 
