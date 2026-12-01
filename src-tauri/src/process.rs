@@ -421,6 +421,8 @@ pub enum ProcessError {
 pub enum ProcessProgress {
     /// Still running; emitted every `heartbeat` interval.
     Heartbeat { elapsed: Duration },
+    /// One line written to stdout (without the trailing newline).
+    Stdout { line: String, elapsed: Duration },
     /// One line written to stderr (without the trailing newline).
     Stderr { line: String, elapsed: Duration },
 }
@@ -478,14 +480,30 @@ pub fn run_with_progress(
             let _ = pipe.write_all(input.as_bytes());
         });
     }
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<(bool, String)>();
+    let out_tx = line_tx.clone();
     let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let mut reader = BufReader::new(stdout);
+        let mut all = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    all.extend_from_slice(&line);
+                    let text = String::from_utf8_lossy(&line);
+                    let text = text.trim_end_matches(['\n', '\r']);
+                    if !text.trim().is_empty() {
+                        let _ = out_tx.send((false, text.to_string()));
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
     });
-    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
     let err_reader = std::thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
         let mut all = Vec::new();
@@ -499,7 +517,7 @@ pub fn run_with_progress(
                     let text = String::from_utf8_lossy(&line);
                     let text = text.trim_end_matches(['\n', '\r']);
                     if !text.trim().is_empty() {
-                        let _ = line_tx.send(text.to_string());
+                        let _ = line_tx.send((true, text.to_string()));
                     }
                 }
             }
@@ -509,11 +527,13 @@ pub fn run_with_progress(
 
     let mut next_beat = heartbeat.map(|h| h.max(Duration::from_millis(10)));
     let drain = |on_progress: &mut dyn FnMut(ProcessProgress)| {
-        while let Ok(line) = line_rx.try_recv() {
-            on_progress(ProcessProgress::Stderr {
-                line,
-                elapsed: started.elapsed(),
-            });
+        while let Ok((is_stderr, line)) = line_rx.try_recv() {
+            let elapsed = started.elapsed();
+            if is_stderr {
+                on_progress(ProcessProgress::Stderr { line, elapsed });
+            } else {
+                on_progress(ProcessProgress::Stdout { line, elapsed });
+            }
         }
     };
     let mut timed_out = false;
@@ -634,6 +654,14 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, ["first", "second"]);
+        let out_lines: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProcessProgress::Stdout { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out_lines, ["out"]);
         let beats: Vec<Duration> = events
             .iter()
             .filter_map(|e| match e {

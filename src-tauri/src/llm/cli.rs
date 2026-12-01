@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::llm_brain::{LlmBrain, TextCompleter};
+use super::stream::{CliStreamParser, StreamEvent};
 use super::{BrainError, BrainResult};
 use crate::process::{self, CommandSpec, ProcessProgress};
 use crate::runtime_log::{secs, LogLevel, RuntimeLogger};
@@ -89,9 +90,18 @@ impl CliCompleter {
         let attachment_dirs = crate::attachments::extract_attachment_dirs(prompt);
         let base = CommandSpec::new(&self.binary).cwd(&self.scratch_dir);
         let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+        let has_extra_flag = |flag: &str| self.extra_args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
         match self.kind {
             CliKind::Claude => {
                 let mut spec = base.arg("-p");
+                if !has_extra_flag("--output-format") {
+                    spec = spec.args([
+                        "--output-format".to_string(),
+                        "stream-json".to_string(),
+                        "--verbose".to_string(),
+                        "--include-partial-messages".to_string(),
+                    ]);
+                }
                 if let Some(m) = non_empty(&self.model) {
                     spec = spec.args(["--model".to_string(), m]);
                 }
@@ -130,6 +140,9 @@ impl CliCompleter {
                     .arg("-C")
                     .arg(work_dir.to_string_lossy())
                     .args(["-s", "read-only", "--skip-git-repo-check"]);
+                if !has_extra_flag("--json") {
+                    spec = spec.arg("--json");
+                }
                 for dir in &attachment_dirs {
                     if dir.as_path() != work_dir {
                         spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
@@ -148,6 +161,9 @@ impl CliCompleter {
             }
             CliKind::Agy => {
                 let mut spec = base.args(["--disable-slash-commands", "--mode", "plan"]);
+                if !has_extra_flag("--output-format") {
+                    spec = spec.args(["--output-format", "stream-json"]);
+                }
                 if let Some(dir) = valid_repo {
                     spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
                 }
@@ -168,7 +184,13 @@ impl CliCompleter {
         }
     }
 
-    fn complete_inner(&self, system: &str, user: &str, repo_root: Option<&Path>) -> BrainResult<String> {
+    fn complete_inner(
+        &self,
+        system: &str,
+        user: &str,
+        repo_root: Option<&Path>,
+        mut on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> BrainResult<String> {
         let source = format!("overseer/{}", self.label());
         let log = &self.logger;
         std::fs::create_dir_all(&self.scratch_dir).map_err(|e| {
@@ -190,16 +212,42 @@ impl CliCompleter {
                 if valid_repo.is_some() { " / リポジトリ読取可" } else { "" }
             ),
         );
+        let mut parser = CliStreamParser::new(self.kind);
+        let mut last_activity = Duration::ZERO;
+        let idle_heartbeat_gap = self.heartbeat;
         let mut on_progress = |p: ProcessProgress| match p {
             ProcessProgress::Heartbeat { elapsed } => {
-                log.log(
-                    LogLevel::Info,
-                    &source,
-                    format!("プロセス稼働中… ({}s 経過)", elapsed.as_secs()),
-                    Some(elapsed),
-                );
+                // Only emit generic "still running" heartbeats when no real activity
+                // arrived recently, so live tool/stdout logs are not buried in noise.
+                if elapsed.saturating_sub(last_activity) >= idle_heartbeat_gap {
+                    log.log(
+                        LogLevel::Info,
+                        &source,
+                        format!("プロセス稼働中… ({}s 経過)", elapsed.as_secs()),
+                        Some(elapsed),
+                    );
+                }
+            }
+            ProcessProgress::Stdout { line, elapsed } => {
+                let events = parser.feed_line(&line);
+                if !events.is_empty() {
+                    last_activity = elapsed;
+                }
+                for ev in events {
+                    match ev {
+                        StreamEvent::LogLine(msg) => {
+                            log.log(LogLevel::Info, &source, msg, Some(elapsed));
+                        }
+                        StreamEvent::TextDelta(chunk) => {
+                            if let Some(cb) = on_delta.as_deref_mut() {
+                                cb(&chunk);
+                            }
+                        }
+                    }
+                }
             }
             ProcessProgress::Stderr { line, elapsed } => {
+                last_activity = elapsed;
                 log.log(LogLevel::Warn, &source, format!("stderr: {line}"), Some(elapsed));
             }
         };
@@ -240,13 +288,19 @@ impl CliCompleter {
                 self.binary, out.exit_code, tail
             )));
         }
+        let (final_text, trailing) = parser.finalize(&out.stdout);
+        for ev in trailing {
+            if let StreamEvent::LogLine(msg) = ev {
+                log.log(LogLevel::Info, &source, msg, Some(took));
+            }
+        }
         log.log(
             LogLevel::Info,
             &source,
-            format!("CLI 完了: exit 0（{}・出力 {} 文字）", secs(took), out.stdout.chars().count()),
+            format!("CLI 完了: exit 0（{}・出力 {} 文字）", secs(took), final_text.chars().count()),
             Some(took),
         );
-        Ok(out.stdout)
+        Ok(final_text)
     }
 }
 
@@ -266,11 +320,21 @@ impl TextCompleter for CliCompleter {
     }
 
     fn complete(&self, system: &str, user: &str) -> BrainResult<String> {
-        self.complete_inner(system, user, None)
+        self.complete_inner(system, user, None, None)
     }
 
     fn complete_with_repo(&self, system: &str, user: &str, repo_root: Option<&Path>) -> BrainResult<String> {
-        self.complete_inner(system, user, repo_root)
+        self.complete_inner(system, user, repo_root, None)
+    }
+
+    fn complete_with_repo_stream(
+        &self,
+        system: &str,
+        user: &str,
+        repo_root: Option<&Path>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> BrainResult<String> {
+        self.complete_inner(system, user, repo_root, Some(on_delta))
     }
 }
 
@@ -288,6 +352,10 @@ mod tests {
             spec.args,
             [
                 "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
                 "--model",
                 "claude-opus-5-5",
                 "--effort",
@@ -337,7 +405,7 @@ mod tests {
         let c = CliCompleter::from_settings(&BrainSettings::default());
         assert_eq!(
             c.command_summary(),
-            "claude -p --model claude-opus-5-5 --effort high --permission-mode plan --tools --strict-mcp-config --no-session-persistence"
+            "claude -p --output-format stream-json --verbose --include-partial-messages --model claude-opus-5-5 --effort high --permission-mode plan --tools --strict-mcp-config --no-session-persistence"
         );
         let b = BrainSettings {
             cli_kind: CliKind::Agy,
@@ -490,5 +558,53 @@ mod tests {
         });
         let ag = agy.command_with_repo(&prompt, None);
         assert!(ag.args.windows(2).any(|w| w == ["--add-dir", att_dir.as_str()]));
+    }
+
+    #[test]
+    fn claude_stream_json_emits_live_tool_logs_and_text_deltas() {
+        use crate::runtime_log::RuntimeLogBuffer;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_claude = dir.path().join("mock-claude");
+        let script = r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","model":"claude-opus-5-5"}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/tmp/eddy/src/ask.rs"}}]}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"原因は "}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ask.rs です。"}}}'
+printf '%s\n' '{"type":"result","result":"原因は ask.rs です。","num_turns":2,"duration_ms":1200}'
+"#;
+        std::fs::write(&mock_claude, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_claude).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_claude, perms).unwrap();
+        }
+
+        let buffer = Arc::new(RuntimeLogBuffer::default());
+        let log = RuntimeLogger::new(buffer.clone());
+        let b = BrainSettings {
+            cli_kind: CliKind::Claude,
+            cli_binary: mock_claude.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut completer = CliCompleter::from_settings(&b).with_logger(log);
+        completer.scratch_dir = dir.path().join("scratch");
+
+        let mut chunks = Vec::new();
+        let final_text = completer
+            .complete_with_repo_stream("sys", "user", None, &mut |c| chunks.push(c.to_string()))
+            .unwrap();
+        assert_eq!(final_text, "原因は ask.rs です。");
+        assert_eq!(chunks, vec!["原因は ", "ask.rs です。"]);
+
+        let msgs: Vec<String> = buffer.list().into_iter().map(|e| e.message).collect();
+        assert!(
+            msgs.iter().any(|m| m.contains("Read") && m.contains("ask.rs")),
+            "expected live tool log in runtime log: {msgs:?}"
+        );
     }
 }

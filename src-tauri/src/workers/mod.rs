@@ -15,8 +15,8 @@ pub mod worktree;
 
 pub use router::{PreviousAttempt, RoutingDecision, RoutingInput, WorkerRouter};
 pub use runner::{
-    parse_markers, run_worker, AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, ExecOutcome,
-    MockResponse, MockWorkerRunner, WorkerMarkers, WorkerRunResult, WorkerRunner, WorkerSet,
+    parse_markers, run_worker, run_worker_with_logger, AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner,
+    ExecOutcome, MockResponse, MockWorkerRunner, WorkerMarkers, WorkerRunResult, WorkerRunner, WorkerSet,
     WorkerTask,
 };
 

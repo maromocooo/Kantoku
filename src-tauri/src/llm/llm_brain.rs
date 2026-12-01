@@ -24,6 +24,21 @@ pub trait TextCompleter: Send + Sync {
     fn complete_with_repo(&self, system: &str, user: &str, _repo_root: Option<&Path>) -> BrainResult<String> {
         self.complete(system, user)
     }
+    /// Streaming completion variant that invokes `on_delta` with incremental text
+    /// chunks as they arrive.
+    fn complete_with_repo_stream(
+        &self,
+        system: &str,
+        user: &str,
+        repo_root: Option<&Path>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> BrainResult<String> {
+        let out = self.complete_with_repo(system, user, repo_root)?;
+        if !out.is_empty() {
+            on_delta(&out);
+        }
+        Ok(out)
+    }
 }
 
 pub struct LlmBrain<C: TextCompleter> {
@@ -644,6 +659,14 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
     }
 
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
+        self.chat_streaming(req, &mut |_| {})
+    }
+
+    fn chat_streaming(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> BrainResult<String> {
         let repo_root = req.project_root.as_deref().map(Path::new);
         let running_section = if req.active_agents.is_empty() {
             "現在稼働中の作業エージェント・サブエージェントは 0 台です。".to_string()
@@ -685,7 +708,9 @@ impl<C: TextCompleter> OverseerBrain for LlmBrain<C> {
              「## 現在稼働中のエージェント」に記載された実プロセスだけを事実として扱い、稼働中が 0 台なら「今動いているエージェントはいない」と正直に答えること。\
              起動していないエージェントの結果を待っているような発言は絶対にしないこと。プレーンテキスト（必要なら Markdown の箇条書きやコードブロック）で答えます。"
         );
-        let text = self.completer.complete_with_repo(&system, &user, repo_root)?;
+        let text = self
+            .completer
+            .complete_with_repo_stream(&system, &user, repo_root, on_delta)?;
         let text = text.trim();
         if text.is_empty() {
             return Err(BrainError::BadResponse("empty chat reply".into()));

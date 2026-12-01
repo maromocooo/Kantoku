@@ -726,4 +726,69 @@ describe("chat — optimistic send, live thinking status and the runtime log", (
     await user.click(screen.getByRole("button", { name: "送信" }));
     expect(await screen.findByTestId("message-attachment-image")).toBeInTheDocument();
   });
+
+  it("streams incremental overseer text deltas and phase updates live before final reply arrives", async () => {
+    const { api, emit, user } = setup();
+    let resolveSend!: (v: Awaited<ReturnType<typeof api.sendMessage>>) => void;
+    vi.spyOn(api, "sendMessage").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+
+    await user.type(input(), "原因を教えて");
+    await user.click(screen.getByRole("button", { name: "送信" }));
+    await screen.findByTestId("thinking-status");
+
+    await act(async () => {
+      emit({ type: "chat_stream_delta", session_id: "s-live", delta: "原因の目星が", reset: false });
+      emit({ type: "chat_stream_delta", session_id: "s-live", delta: "つきました。", reset: false });
+    });
+
+    const streamBox = await screen.findByTestId("streaming-reply");
+    expect(streamBox).toHaveTextContent("原因の目星がつきました。");
+
+    await act(async () => {
+      emit({
+        type: "chat_stream_delta",
+        session_id: "s-live",
+        delta: "",
+        reset: false,
+        phase: "診断完了 — 修正プランを作成しています…",
+      });
+    });
+    expect(screen.getByTestId("thinking-status")).toHaveTextContent("診断完了 — 修正プランを作成しています…");
+
+    // Once the final message resolves, the streaming bubble clears cleanly.
+    await act(async () => {
+      resolveSend({
+        session_id: "s-live",
+        intent: "chat",
+        user_message: {
+          id: "u-live",
+          session_id: "s-live",
+          role: "user",
+          kind: "chat",
+          content: "原因を教えて",
+          created_at: new Date().toISOString(),
+        },
+        reply: {
+          id: "a-live",
+          session_id: "s-live",
+          role: "assistant",
+          kind: "chat",
+          content: "原因の目星がつきました。",
+          created_at: new Date().toISOString(),
+        },
+        plan: null,
+        qa: null,
+        extracted_decisions: [],
+        extracted_terms: [],
+        notices: [],
+      });
+    });
+    await waitFor(() => expect(screen.queryByTestId("streaming-reply")).toBeNull());
+    expect(screen.getByText("原因の目星がつきました。")).toBeInTheDocument();
+  });
 });

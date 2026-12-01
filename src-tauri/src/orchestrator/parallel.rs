@@ -31,7 +31,7 @@ use crate::memory::{ChangedFile, NewDecision, NewWorkerRun, Plan, PlanStep, Step
 use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel};
 use crate::workers::worktree::{self, MergeOutcome, PartWorktree};
-use crate::workers::{run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerTask};
+use crate::workers::{run_worker_with_logger, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerTask};
 use uuid::Uuid;
 
 struct PartWorkerDone {
@@ -670,7 +670,7 @@ impl Orchestrator {
                     wt.path.display()
                 ),
             );
-            let result = run_worker(
+            let result = run_worker_with_logger(
                 runner.as_ref(),
                 &WorkerTask {
                     worker,
@@ -678,6 +678,8 @@ impl Orchestrator {
                     workdir: wt.path.clone(),
                     timeout: self.config.worker_timeout,
                 },
+                &self.logger,
+                &worker_source,
             );
             let took = Duration::from_millis(result.duration_ms);
             if result.success {
@@ -972,7 +974,8 @@ impl Orchestrator {
             task: format!("コンフリクト解消: パーツ「{}」", part.title),
         });
         let prompt = build_conflict_resolution_prompt(part, files, detail);
-        let res = run_worker(
+        let conflict_source = format!("worker:{worker}");
+        let res = run_worker_with_logger(
             runner.as_ref(),
             &WorkerTask {
                 worker,
@@ -980,6 +983,8 @@ impl Orchestrator {
                 workdir: root.to_path_buf(),
                 timeout: self.config.worker_timeout,
             },
+            &self.logger,
+            &conflict_source,
         );
         if !res.success {
             return Err(format!(

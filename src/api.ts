@@ -783,6 +783,13 @@ export type OrchestratorEvent =
       plan_id: string;
       scenario_id: string | null;
       capability_ids: string[];
+    }
+  | {
+      type: "chat_stream_delta";
+      session_id: string;
+      delta: string;
+      reset?: boolean;
+      phase?: string | null;
     };
 
 export const ORCHESTRATOR_EVENT = "kantoku://orchestrator";

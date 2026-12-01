@@ -762,6 +762,16 @@ impl AppState {
                             Some(elapsed),
                         );
                     }
+                    crate::process::ProcessProgress::Stdout { line, elapsed } => {
+                        if !line.trim().is_empty() {
+                            logger_cb.log(
+                                crate::runtime_log::LogLevel::Info,
+                                "daihon",
+                                line.trim(),
+                                Some(elapsed),
+                            );
+                        }
+                    }
                     crate::process::ProcessProgress::Stderr { line, elapsed } => {
                         if !line.trim().is_empty() {
                             logger_cb.log(

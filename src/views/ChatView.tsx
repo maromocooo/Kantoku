@@ -176,6 +176,8 @@ export default function ChatView({
   }, [logFocus]);
   // The in-flight send or clarification submission: when it started and the last log id before it.
   const [pending, setPending] = useState<{ startedAt: number; logMark: number; label?: string } | null>(null);
+  const [streamingText, setStreamingText] = useState("");
+  const [streamingPhase, setStreamingPhase] = useState<string | null>(null);
   const [failedDraft, setFailedDraft] = useState<string | null>(null);
   const logsRef = useRef<RuntimeLogEntry[]>([]);
   // The session in use: the prop, or the one the backend opened on first send.
@@ -207,7 +209,9 @@ export default function ChatView({
 
   useEffect(() => {
     setCurrentSession(sessionId);
-  }, [sessionId]);
+    setStreamingText("");
+    setStreamingPhase(null);
+  }, [sessionId, project.id]);
 
   const adoptPlan = useCallback((p: Plan | null) => {
     setPlan(p);
@@ -272,6 +276,10 @@ export default function ChatView({
             const m = event.message;
             if (m.session_id !== sessionRef.current) return;
             setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+            if (m.role !== "user" && m.kind !== "progress") {
+              setStreamingText("");
+              setStreamingPhase(null);
+            }
             return;
           }
           case "plan_updated": {
@@ -392,6 +400,18 @@ export default function ChatView({
           case "runtime_log":
             setLogs((prev) => mergeLogs(prev, [event.entry]));
             return;
+          case "chat_stream_delta": {
+            if (sessionRef.current && event.session_id !== sessionRef.current) return;
+            if (event.reset) {
+              setStreamingText(event.delta);
+            } else if (event.delta) {
+              setStreamingText((prev) => prev + event.delta);
+            }
+            if (event.phase !== undefined && event.phase !== null) {
+              setStreamingPhase(event.phase);
+            }
+            return;
+          }
           default:
             return;
         }
@@ -437,7 +457,7 @@ export default function ChatView({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, plan, report, busy, pending, remoteOverseer?.id]);
+  }, [messages, plan, report, busy, pending, streamingText, streamingPhase, remoteOverseer?.id]);
 
   const attachFiles = useCallback(
     async (files: File[]) => {
@@ -594,6 +614,8 @@ export default function ChatView({
     if (text === undefined && attached.length > 0) setPendingAttachments([]);
     setMessages((prev) => [...prev, optimistic]);
     const mark = logsRef.current.length ? logsRef.current[logsRef.current.length - 1].id : 0;
+    setStreamingText("");
+    setStreamingPhase(null);
     setPending({ startedAt: Date.now(), logMark: mark });
     setBusy(true);
     setError(null);
@@ -640,6 +662,8 @@ export default function ChatView({
     } finally {
       setBusy(false);
       setPending(null);
+      setStreamingText("");
+      setStreamingPhase(null);
     }
   }
 
@@ -925,16 +949,31 @@ export default function ChatView({
                   </div>
                 </li>
               ))}
-            {((busy && pending) || remoteOverseer) && (
+            {((busy && pending) || remoteOverseer || streamingText.length > 0) && (
               <li className="msg from-overseer pending" aria-label="応答を待っています">
                 <img src={kantokuIcon} alt="" className="avatar avatar-img" aria-hidden="true" />
                 <div className="msg-content">
+                  <span className="msg-author">俯瞰エージェント</span>
+                  {streamingText.length > 0 && (
+                    <div className="reply streaming-reply" data-testid="streaming-reply">
+                      <Markdown text={streamingText} />
+                      <span className="stream-cursor" aria-hidden="true" />
+                    </div>
+                  )}
                   <ThinkingStatus
                     startedAt={
                       pending?.startedAt ??
                       (remoteOverseer ? Date.parse(remoteOverseer.started_at) || Date.now() : Date.now())
                     }
-                    label={pending?.label ?? (remoteOverseer ? `${remoteOverseer.task}…` : undefined)}
+                    label={
+                      streamingPhase ??
+                      pending?.label ??
+                      (streamingText.length > 0
+                        ? "応答をストリーミング中…"
+                        : remoteOverseer
+                          ? `${remoteOverseer.task}…`
+                          : undefined)
+                    }
                     latest={latestLog ?? (remoteOverseer ? logs[logs.length - 1] ?? null : null)}
                     onOpenLogs={() => setLogsOpen(true)}
                   />

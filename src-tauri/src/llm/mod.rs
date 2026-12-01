@@ -21,6 +21,7 @@ mod api;
 mod cli;
 mod deterministic;
 mod llm_brain;
+pub mod stream;
 pub mod types;
 
 pub use api::{ApiCompleter, ApiFlavor, ApiOverseerBrain};
@@ -72,6 +73,20 @@ pub trait OverseerBrain: Send + Sync {
 
     /// Free conversation with the user.
     fn chat(&self, req: &ChatRequest) -> BrainResult<String>;
+
+    /// Free conversation with incremental streaming text deltas delivered via
+    /// `on_delta` as soon as the underlying CLI / API produces output.
+    fn chat_streaming(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> BrainResult<String> {
+        let reply = self.chat(req)?;
+        if !reply.is_empty() {
+            on_delta(&reply);
+        }
+        Ok(reply)
+    }
 
     /// Notices accumulated since the last call (e.g. provider fallbacks).
     fn take_notices(&self) -> Vec<String> {
@@ -162,6 +177,28 @@ impl OverseerBrain for FallbackBrain {
     }
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         self.attempt("応答", |b| b.chat(req), |b| b.chat(req))
+    }
+    fn chat_streaming(
+        &self,
+        req: &ChatRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> BrainResult<String> {
+        match self.primary.chat_streaming(req, on_delta) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.logger.warn(
+                    "overseer",
+                    format!("{}の応答に失敗 → 決定論的ロジックで代替: {e}", self.primary.name()),
+                );
+                if let Ok(mut n) = self.notices.lock() {
+                    n.push(format!(
+                        "俯瞰エージェント（{}）の応答に失敗したため、オフラインの決定論的ロジックで代替しました: {e}",
+                        self.primary.name()
+                    ));
+                }
+                self.fallback.chat(req)
+            }
+        }
     }
     fn take_notices(&self) -> Vec<String> {
         let mut own = self.notices.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();

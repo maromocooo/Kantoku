@@ -55,7 +55,7 @@ use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel, RuntimeLogEntry, RuntimeLogger};
 use crate::settings::{system_env, KantokuSettings, NotifySettings, DAIHON_NTFY_TOPIC_ENV};
 use crate::workers::{
-    run_worker, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
+    run_worker_with_logger, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
     WorkerSet, WorkerTask,
 };
 use context::{ApprovedPlanView, CorrectionBrief, StepState, StepSummaryEntry};
@@ -269,6 +269,16 @@ pub enum OrchestratorEvent {
         plan_id: String,
         scenario_id: Option<String>,
         capability_ids: Vec<String>,
+    },
+    /// Live incremental text chunk (or status phase update) streamed from the
+    /// overseer while answering a chat turn.
+    ChatStreamDelta {
+        session_id: String,
+        delta: String,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
     },
 }
 
@@ -987,8 +997,41 @@ impl Orchestrator {
                     daihon: self.daihon_brief_for(project.root_path.as_deref()),
                     active_agents,
                 };
-                let reply = self.brain.chat(&req).or_else(|_| DeterministicBrain::new().chat(&req))?;
+                let mut stream_filter = ChatStreamFilter::new();
+                let sid_stream = session.id.clone();
+                let mut on_delta = |chunk: &str| {
+                    if let Some(safe) = stream_filter.push(chunk) {
+                        self.emit(OrchestratorEvent::ChatStreamDelta {
+                            session_id: sid_stream.clone(),
+                            delta: safe,
+                            reset: false,
+                            phase: None,
+                        });
+                    }
+                };
+                let reply = self
+                    .brain
+                    .chat_streaming(&req, &mut on_delta)
+                    .or_else(|_| DeterministicBrain::new().chat(&req))?;
+                if let Some(rest) = stream_filter.finish() {
+                    self.emit(OrchestratorEvent::ChatStreamDelta {
+                        session_id: session.id.clone(),
+                        delta: rest,
+                        reset: false,
+                        phase: None,
+                    });
+                }
                 if let Some((auto_start, summary, cleaned_prose)) = extract_chat_plan_directive(&reply) {
+                    self.emit(OrchestratorEvent::ChatStreamDelta {
+                        session_id: session.id.clone(),
+                        delta: String::new(),
+                        reset: false,
+                        phase: Some(if auto_start {
+                            "方針を確認 — 修正プランを作成・着手しています…".into()
+                        } else {
+                            "診断完了 — 修正プランを作成しています…".into()
+                        }),
+                    });
                     let mut composed = compose_request_with_chat_context(
                         if summary.is_empty() { text } else { &summary },
                         if summary.is_empty() { last_user_chat.as_deref() } else { Some(text) },
@@ -1441,7 +1484,7 @@ impl Orchestrator {
             ),
         );
 
-        let result = run_worker(
+        let result = run_worker_with_logger(
             runner.as_ref(),
             &WorkerTask {
                 worker,
@@ -1449,6 +1492,8 @@ impl Orchestrator {
                 workdir: root,
                 timeout: self.config.worker_timeout,
             },
+            &self.logger,
+            &source,
         );
 
         let took = Duration::from_millis(result.duration_ms);
@@ -2022,6 +2067,11 @@ impl Orchestrator {
                                 format!("Daihon 即時検証中（{}・{} 経過）", cap_ids.join(", "), secs(elapsed)),
                                 Some(elapsed),
                             );
+                        }
+                        crate::process::ProcessProgress::Stdout { line, elapsed } => {
+                            if !line.trim().is_empty() {
+                                logger.log(LogLevel::Info, "daihon", line.trim(), Some(elapsed));
+                            }
                         }
                         crate::process::ProcessProgress::Stderr { line, elapsed } => {
                             if !line.trim().is_empty() {
@@ -2611,7 +2661,7 @@ impl Orchestrator {
                     self.config.worker_timeout.as_secs()
                 ),
             );
-            let result = run_worker(
+            let result = run_worker_with_logger(
                 runner.as_ref(),
                 &WorkerTask {
                     worker,
@@ -2619,6 +2669,8 @@ impl Orchestrator {
                     workdir: root.to_path_buf(),
                     timeout: self.config.worker_timeout,
                 },
+                &self.logger,
+                &worker_source,
             );
             let took = Duration::from_millis(result.duration_ms);
             if result.success {
@@ -3016,6 +3068,11 @@ impl Orchestrator {
                         Some(elapsed),
                     );
                 }
+                crate::process::ProcessProgress::Stdout { line, elapsed } => {
+                    if !line.trim().is_empty() {
+                        logger.log(LogLevel::Info, "daihon", line.trim(), Some(elapsed));
+                    }
+                }
                 crate::process::ProcessProgress::Stderr { line, elapsed } => {
                     if !line.trim().is_empty() {
                         logger.log(LogLevel::Info, "daihon", format!("stderr: {}", line.trim()), Some(elapsed));
@@ -3346,6 +3403,71 @@ fn compose_request_with_chat_context(
     out
 }
 
+/// Line-aware stream filter that forwards normal assistant prose immediately
+/// while holding back any line that starts with an internal `KANTOKU_`
+/// directive so markers never flicker in the user's live chat stream.
+struct ChatStreamFilter {
+    pending_line: String,
+    at_line_start: bool,
+}
+
+impl ChatStreamFilter {
+    fn new() -> Self {
+        Self {
+            pending_line: String::new(),
+            at_line_start: true,
+        }
+    }
+
+    fn is_directive_line(line: &str) -> bool {
+        let t = line.trim().trim_matches('`').trim();
+        t.starts_with("KANTOKU_CREATE_PLAN:") || t.starts_with("KANTOKU_START_PLAN:")
+    }
+
+    fn could_become_directive(line: &str) -> bool {
+        let t = line.trim_start().trim_start_matches('`').trim_start();
+        if t.is_empty() {
+            return true;
+        }
+        "KANTOKU_CREATE_PLAN:".starts_with(t)
+            || "KANTOKU_START_PLAN:".starts_with(t)
+            || t.starts_with("KANTOKU_CREATE_PLAN:")
+            || t.starts_with("KANTOKU_START_PLAN:")
+    }
+
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        self.pending_line.push_str(chunk);
+        let mut out = String::new();
+        while let Some(nl) = self.pending_line.find('\n') {
+            let line = self.pending_line[..nl].to_string();
+            self.pending_line.drain(..=nl);
+            if !(self.at_line_start && Self::is_directive_line(&line)) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            self.at_line_start = true;
+        }
+        // Flush the current partial line immediately as soon as we know it cannot
+        // be a `KANTOKU_*` directive so typing feels instant token-by-token.
+        if !self.pending_line.is_empty()
+            && (!self.at_line_start || !Self::could_become_directive(&self.pending_line))
+        {
+            out.push_str(&self.pending_line);
+            self.pending_line.clear();
+            self.at_line_start = false;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn finish(self) -> Option<String> {
+        if self.pending_line.is_empty() || (self.at_line_start && Self::is_directive_line(&self.pending_line)) {
+            None
+        } else {
+            Some(self.pending_line)
+        }
+    }
+}
+
 /// Parse `KANTOKU_START_PLAN: <summary>` or `KANTOKU_CREATE_PLAN: <summary>`
 /// emitted by the overseer in `Intent::Chat` so plain chat never traps the user
 /// in a non-executable prose plan.
@@ -3559,5 +3681,30 @@ mod autonomy_tests {
         assert_eq!(prose, "承知しました。");
 
         assert!(extract_chat_plan_directive("通常の雑談応答です。").is_none());
+    }
+
+    #[test]
+    fn chat_stream_filter_streams_prose_and_hides_internal_directives() {
+        let mut f = ChatStreamFilter::new();
+        let mut streamed = String::new();
+        for chunk in [
+            "原因を特定",
+            "しました。\n",
+            "KAN",
+            "TOKU_CREATE_PLAN: ",
+            "ask.rs を修正\n",
+            "補足: ",
+            "KANTOKU は継続します。",
+        ] {
+            if let Some(s) = f.push(chunk) {
+                streamed.push_str(&s);
+            }
+        }
+        if let Some(rest) = f.finish() {
+            streamed.push_str(&rest);
+        }
+        assert!(streamed.contains("原因を特定しました。"), "{streamed:?}");
+        assert!(streamed.contains("補足: KANTOKU は継続します。"), "{streamed:?}");
+        assert!(!streamed.contains("KANTOKU_CREATE_PLAN"), "{streamed:?}");
     }
 }

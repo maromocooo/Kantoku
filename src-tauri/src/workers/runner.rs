@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 
 use super::workspace;
 use super::WorkerKind;
+use crate::llm::stream::{CliStreamParser, StreamEvent};
 use crate::memory::ChangedFile;
-use crate::process::{self, CommandSpec};
-use crate::settings::WorkerSettings;
+use crate::process::{self, CommandSpec, ProcessProgress};
+use crate::runtime_log::{LogLevel, RuntimeLogger};
+use crate::settings::{CliKind, WorkerSettings};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerTask {
@@ -133,14 +135,39 @@ pub trait WorkerRunner: Send + Sync {
     fn kind(&self) -> WorkerKind;
     /// Execute the task in `task.workdir` (no diffing; see [`run_worker`]).
     fn execute(&self, task: &WorkerTask) -> ExecOutcome;
+    /// Execute the task while streaming live tool/stdout/stderr activity to
+    /// `logger`. Defaults to [`Self::execute`] (used by mocks).
+    fn execute_with_logger(
+        &self,
+        task: &WorkerTask,
+        _logger: &RuntimeLogger,
+        _source: &str,
+    ) -> ExecOutcome {
+        self.execute(task)
+    }
 }
 
 /// Run a worker and collect the structured result, including the files this
 /// run changed in the working directory.
 pub fn run_worker(runner: &dyn WorkerRunner, task: &WorkerTask) -> WorkerRunResult {
+    run_worker_with_logger(runner, task, &RuntimeLogger::disabled(), "")
+}
+
+/// Run a worker while streaming live raw logs (tool calls, commands, thinking,
+/// stdout/stderr lines) into `logger` under `source`.
+pub fn run_worker_with_logger(
+    runner: &dyn WorkerRunner,
+    task: &WorkerTask,
+    logger: &RuntimeLogger,
+    source: &str,
+) -> WorkerRunResult {
     let started_at = Utc::now().to_rfc3339();
     let before = workspace::capture(&task.workdir);
-    let out = runner.execute(task);
+    let out = if logger.is_enabled() {
+        runner.execute_with_logger(task, logger, source)
+    } else {
+        runner.execute(task)
+    };
     let after = workspace::capture(&task.workdir);
     let changed_files = workspace::diff(&before, &after, &task.workdir);
     let markers = parse_markers(&out.stdout);
@@ -169,18 +196,63 @@ pub fn run_worker(runner: &dyn WorkerRunner, task: &WorkerTask) -> WorkerRunResu
     }
 }
 
-fn execute_spec(spec: &CommandSpec, timeout: Duration) -> ExecOutcome {
+fn execute_spec_streaming(
+    spec: &CommandSpec,
+    timeout: Duration,
+    cli_kind: CliKind,
+    logger: &RuntimeLogger,
+    source: &str,
+) -> ExecOutcome {
     let command = spec.display();
-    match process::run(spec, timeout) {
-        Ok(o) => ExecOutcome {
-            command,
-            exit_code: o.exit_code,
-            stdout: o.stdout,
-            stderr: o.stderr,
-            timed_out: o.timed_out,
-            duration_ms: o.duration_ms,
-            spawn_error: None,
-        },
+    let mut parser = CliStreamParser::new(cli_kind);
+    let heartbeat = logger.is_enabled().then_some(Duration::from_secs(15));
+    let mut last_activity = Duration::ZERO;
+    let mut on_progress = |p: ProcessProgress| match p {
+        ProcessProgress::Heartbeat { elapsed } => {
+            if elapsed.saturating_sub(last_activity) >= Duration::from_secs(15) {
+                logger.log(
+                    LogLevel::Info,
+                    source,
+                    format!("作業プロセス稼働中… ({}s 経過)", elapsed.as_secs()),
+                    Some(elapsed),
+                );
+            }
+        }
+        ProcessProgress::Stdout { line, elapsed } => {
+            let events = parser.feed_line(&line);
+            if !events.is_empty() {
+                last_activity = elapsed;
+            }
+            for ev in events {
+                if let StreamEvent::LogLine(msg) = ev {
+                    logger.log(LogLevel::Info, source, msg, Some(elapsed));
+                }
+            }
+        }
+        ProcessProgress::Stderr { line, elapsed } => {
+            last_activity = elapsed;
+            logger.log(LogLevel::Warn, source, format!("stderr: {line}"), Some(elapsed));
+        }
+    };
+    match process::run_with_progress(spec, timeout, heartbeat, &mut on_progress) {
+        Ok(o) => {
+            let (final_stdout, trailing) = parser.finalize(&o.stdout);
+            let took = Duration::from_millis(o.duration_ms);
+            for ev in trailing {
+                if let StreamEvent::LogLine(msg) = ev {
+                    logger.log(LogLevel::Info, source, msg, Some(took));
+                }
+            }
+            ExecOutcome {
+                command,
+                exit_code: o.exit_code,
+                stdout: final_stdout,
+                stderr: o.stderr,
+                timed_out: o.timed_out,
+                duration_ms: o.duration_ms,
+                spawn_error: None,
+            }
+        }
         Err(e) => ExecOutcome {
             command,
             exit_code: None,
@@ -226,6 +298,9 @@ impl ClaudeWorkerRunner {
             .args(["-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        if !self.extra_args.iter().any(|a| a == "--output-format" || a.starts_with("--output-format=")) {
+            spec = spec.args(["--output-format", "stream-json", "--verbose"]);
+        }
         for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
             if dir != task.workdir {
                 spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
@@ -246,7 +321,15 @@ impl WorkerRunner for ClaudeWorkerRunner {
         WorkerKind::Claude
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec(&self.command(task), task.timeout)
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, &RuntimeLogger::disabled(), "")
+    }
+    fn execute_with_logger(
+        &self,
+        task: &WorkerTask,
+        logger: &RuntimeLogger,
+        source: &str,
+    ) -> ExecOutcome {
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, logger, source)
     }
 }
 
@@ -277,6 +360,9 @@ impl CodexWorkerRunner {
             .args(["-s", "workspace-write", "--skip-git-repo-check"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        if !self.extra_args.iter().any(|a| a == "--json") {
+            spec = spec.arg("--json");
+        }
         for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
             if dir != task.workdir {
                 spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
@@ -303,7 +389,15 @@ impl WorkerRunner for CodexWorkerRunner {
         WorkerKind::Codex
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec(&self.command(task), task.timeout)
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Codex, &RuntimeLogger::disabled(), "")
+    }
+    fn execute_with_logger(
+        &self,
+        task: &WorkerTask,
+        logger: &RuntimeLogger,
+        source: &str,
+    ) -> ExecOutcome {
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Codex, logger, source)
     }
 }
 
@@ -339,6 +433,9 @@ impl AgyWorkerRunner {
             ])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        if !self.extra_args.iter().any(|a| a == "--output-format" || a.starts_with("--output-format=")) {
+            spec = spec.args(["--output-format", "stream-json"]);
+        }
         for dir in crate::attachments::extract_attachment_dirs(&task.prompt) {
             if dir != task.workdir {
                 spec = spec.args(["--add-dir".to_string(), dir.to_string_lossy().into_owned()]);
@@ -360,7 +457,15 @@ impl WorkerRunner for AgyWorkerRunner {
         WorkerKind::Agy
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec(&self.command(task), task.timeout)
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Agy, &RuntimeLogger::disabled(), "")
+    }
+    fn execute_with_logger(
+        &self,
+        task: &WorkerTask,
+        logger: &RuntimeLogger,
+        source: &str,
+    ) -> ExecOutcome {
+        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Agy, logger, source)
     }
 }
 
@@ -533,6 +638,9 @@ mod tests {
                 "acceptEdits",
                 "--allowedTools",
                 "Bash",
+                "--output-format",
+                "stream-json",
+                "--verbose",
                 "--model",
                 "claude-opus-5-5",
                 "--effort",
@@ -544,6 +652,7 @@ mod tests {
         let c = CodexWorkerRunner::new("codex").command(&t);
         assert_eq!(c.args[..2], ["exec", "-C"]);
         assert!(c.args.windows(2).any(|w| w == ["-s", "workspace-write"]));
+        assert!(c.args.iter().any(|a| a == "--json"));
         assert_eq!(c.env.get("DAIHON_INTERNAL_RUN").map(String::as_str), Some("1"));
         assert_eq!(c.args.last().unwrap(), "do it");
         let c = AgyWorkerRunner::new("agy").command(&t);
@@ -553,6 +662,8 @@ mod tests {
                 "--disable-slash-commands",
                 "--sandbox",
                 "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
                 "--print=do it",
             ]
         );
@@ -574,6 +685,8 @@ mod tests {
                 "--disable-slash-commands",
                 "--sandbox",
                 "--dangerously-skip-permissions",
+                "--output-format",
+                "stream-json",
                 "--model",
                 "gemini-3-pro",
                 "--effort",

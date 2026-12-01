@@ -348,6 +348,7 @@ input[type="radio"] {
   background: var(--bg-sunken);
   color: var(--text-2);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pill-planning,
@@ -412,6 +413,7 @@ input[type="radio"] {
   font-family: var(--mono);
   border: 1px solid currentColor;
   white-space: nowrap;
+  flex-shrink: 0;
   line-height: 1.5;
 }
 
@@ -1819,6 +1821,32 @@ input[type="radio"] {
   padding: 12px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+.streaming-reply {
+  margin-bottom: 10px;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: stream-caret 0.9s steps(2, start) infinite;
+}
+
+@keyframes stream-caret {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0.15;
+  }
 }
 
 /* Live thinking card at the end of the timeline */
@@ -5031,6 +5059,8 @@ input[type="radio"] {
   background: var(--accent-soft);
   color: var(--accent-text);
   letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .wave-pill.sm {
   font-size: 11px;
@@ -5047,6 +5077,7 @@ input[type="radio"] {
   border-left: 3px solid var(--border-strong);
   border-radius: var(--radius-sm);
   padding: 8px 10px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -5068,14 +5099,21 @@ input[type="radio"] {
 }
 .plan-part-tile-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+}
+.plan-part-tile-head .part-key-chip {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .plan-part-tile-title {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 .plan-part-tile-desc {
   margin: 0;
@@ -5094,12 +5132,17 @@ input[type="radio"] {
   flex-wrap: wrap;
 }
 .part-mini-status {
+  display: inline-flex;
+  align-items: center;
   font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6px;
+  line-height: 1.4;
+  padding: 2px 7px;
   border-radius: 999px;
   background: var(--bg-sunken);
   color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .part-mini-status.st-merged {
   background: var(--ok-soft);
@@ -5641,6 +5684,8 @@ input[type="radio"] {
   border-radius: 999px;
   background: var(--bg-sunken);
   color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .part-status-pill.pill-running,
 .part-status-pill.pill-revising {
@@ -5678,6 +5723,8 @@ input[type="radio"] {
   background: color-mix(in srgb, var(--k-project) 10%, var(--bg-sunken));
   color: var(--k-project);
   border: 1px solid color-mix(in srgb, var(--k-project) 22%, transparent);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .part-section-label {
   display: inline-flex;
