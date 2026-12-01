@@ -319,7 +319,7 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
     let reply = parse_reply(&result.stdout).ok_or_else(|| {
         format!(
             "Yakusha（{}）の答えに `{OUTCOME_MARKER}` の行がありません{}",
-            result.worker,
+            runner.name(),
             transcript.as_deref().map(|t| format!("（やりとり: {t}）")).unwrap_or_default()
         )
     })?;
@@ -329,7 +329,7 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
         notes.push(format!("Yakusha がリポジトリのファイルを変えました（戻していません）: {}", other_changes.join(", ")));
     }
 
-    let actor = result.worker.to_string();
+    let actor = runner.name();
     let mut findings = Vec::new();
     for (kind, summary, suggestion) in &reply.findings {
         let id = next_finding_id(&project, &format!("f-{today}-{}", opts.scenario));

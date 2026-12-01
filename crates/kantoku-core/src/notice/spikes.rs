@@ -2,7 +2,9 @@
 //!
 //! 先行調査ごとに、問い・期限・結果（未決／可／条件つき可／不可）・期限切れか・
 //! それを待っているシナリオを出す。期限を過ぎて未決のものは「続ける・方式を変える・
-//! 範囲を縮める」を決めるよう促す。リスクフラグつきのシナリオが先行調査の結果待ちで
+//! 範囲を縮める」を決めるよう促す。結果が不可なら「代替案か見送りを決める」、
+//! 条件つき可なら条件を出して、どちらも `sakka consult --spike <id>` へ案内する
+//! （期限切れのときと同じ形）。リスクフラグつきのシナリオが先行調査の結果待ちで
 //! 着手できないという判定は `daihon-core` の `blocked_by`／`next_actionable` を使う
 //! （自前では作らない）。
 
@@ -38,19 +40,22 @@ pub struct SpikeRow {
     pub r#box: Option<String>,
     /// この先行調査を待っている稼働中のシナリオ。
     pub waiting: Vec<String>,
-    /// 期限切れのときに促す 1 行。
+    /// 期限切れ・不可・条件つき可のときに促す 1 行（`sakka consult --spike` の案内つき）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
 }
 
-/// 先行調査の結果待ちで着手できないシナリオ。
+/// 先行調査のせいで着手できないシナリオ（結果待ち、または結果が不可）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlockedScenario {
     pub id: String,
     pub summary: String,
     pub risk: Vec<String>,
-    /// 結果待ちの先行調査。
+    /// 止めている先行調査（結果待ち・不可の両方）。
     pub spikes: Vec<String>,
+    /// そのうち結果が不可のもの（待っても進まない。代替案か見送りを決める）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_go: Vec<String>,
 }
 
 /// `kantoku spike list` の中身。
@@ -74,6 +79,24 @@ pub fn overdue_prompt(id: &str, deadline: Option<&str>) -> String {
         "期限（{}）を過ぎて未決です。続ける・方式を変える・範囲を縮める、のどれにするか決めてください（sakka consult --spike {id}）",
         deadline.unwrap_or("?")
     )
+}
+
+/// 結果が不可のときに促す 1 行。
+pub fn no_go_prompt(id: &str) -> String {
+    format!("先行調査が不可。代替案か見送りを決める（sakka consult --spike {id}）")
+}
+
+/// 結果が条件つき可のときに出す 1 行（条件つき）。
+pub fn conditional_prompt(id: &str, conditions: Option<&str>) -> String {
+    format!(
+        "条件つき可（条件: {}）。{}",
+        conditions.map(str::trim).filter(|c| !c.is_empty()).unwrap_or("記録なし"),
+        conditional_next(id)
+    )
+}
+
+fn conditional_next(id: &str) -> String {
+    format!("この条件で進めてよいか確かめる（sakka consult --spike {id}）")
 }
 
 /// 今日の日付で一覧を作る。
@@ -102,9 +125,15 @@ fn build_from(project: &Project, report: &StatusReport, today: NaiveDate) -> Spi
             conditions: s.conditions.clone(),
             r#box: s.r#box.clone(),
             waiting: s.scenarios.clone(),
-            prompt: s
-                .overdue
-                .then(|| overdue_prompt(&s.id, s.deadline.as_deref())),
+            prompt: if s.overdue {
+                Some(overdue_prompt(&s.id, s.deadline.as_deref()))
+            } else {
+                match s.status {
+                    SpikeStatus::NoGo => Some(no_go_prompt(&s.id)),
+                    SpikeStatus::Conditional => Some(conditional_prompt(&s.id, s.conditions.as_deref())),
+                    _ => None,
+                }
+            },
         })
         .collect();
     let mut first: Vec<&SpikeRow> = spikes
@@ -132,11 +161,17 @@ fn build_from(project: &Project, report: &StatusReport, today: NaiveDate) -> Spi
                     Dependency::Scenario(_) => None,
                 })
                 .collect();
+            let no_go = spikes
+                .iter()
+                .filter(|id| report.spikes.iter().any(|s| &s.id == *id && s.status == SpikeStatus::NoGo))
+                .cloned()
+                .collect();
             (!spikes.is_empty()).then(|| BlockedScenario {
                 id: v.id.clone(),
                 summary: v.summary.clone(),
                 risk: v.risk.clone(),
                 spikes,
+                no_go,
             })
         })
         .collect();
@@ -197,7 +232,12 @@ impl SpikeList {
                 o.push_str(&format!("  待っているシナリオ: {}\n", s.waiting.join("、")));
             }
             if let Some(p) = &s.prompt {
-                o.push_str(&format!("  ⚠ {p}\n"));
+                if s.status == SpikeStatus::Conditional && !s.overdue {
+                    // 条件は上の「条件:」の行に出ているので、案内だけを出す。
+                    o.push_str(&format!("  → {}\n", conditional_next(&s.id)));
+                } else {
+                    o.push_str(&format!("  ⚠ {p}\n"));
+                }
             }
         }
         o.push('\n');
@@ -215,11 +255,19 @@ impl SpikeList {
             } else {
                 format!("、リスク: {}", b.risk.join(", "))
             };
-            o.push_str(&format!(
-                "  着手待ち: {}（{} の結果待ち{risk}）\n",
-                b.id,
-                b.spikes.join("、")
-            ));
+            let waiting: Vec<&str> =
+                b.spikes.iter().filter(|s| !b.no_go.contains(s)).map(String::as_str).collect();
+            let mut parts = Vec::new();
+            if !waiting.is_empty() {
+                parts.push(format!("{} の結果待ち", waiting.join("、")));
+            }
+            for id in &b.no_go {
+                parts.push(format!("先行調査 {id} が不可。代替案か見送りを決める"));
+            }
+            o.push_str(&format!("  着手待ち: {}（{}{risk}）\n", b.id, parts.join("／")));
+            for id in &b.no_go {
+                o.push_str(&format!("    相談: sakka consult --spike {id}\n"));
+            }
         }
         match (&self.next_scenario, &self.next_summary) {
             (Some(id), Some(sum)) => {

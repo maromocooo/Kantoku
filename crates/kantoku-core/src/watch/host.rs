@@ -21,7 +21,7 @@ use super::{
     TickOutcome, WatchRunner, WatchTarget, Watcher,
 };
 use crate::settings::WorkerSettings;
-use crate::workers::WorkerKind;
+use crate::workers::{parse_agent_choice, AgentChoice, WorkerKind, CMD_PREFIX};
 
 pub const WATCHES_FILE: &str = "watches.json";
 
@@ -50,29 +50,51 @@ fn default_true() -> bool {
 }
 
 /// Environment variable choosing the strong model of the daihon-core runner:
-/// `claude` (default), `codex`, `agy`, or `none` (no tier 3).
+/// `claude` (default), `codex`, `agy`, `none` (no tier 3), or
+/// `cmd:<command line>` (an external command in place of a model; see
+/// [`crate::workers::CommandWorkerRunner`]).
 pub const STRONG_MODEL_ENV: &str = "KANTOKU_STRONG_MODEL";
 
-/// The agent CLI named by [`STRONG_MODEL_ENV`] (`None` for `none` or an
-/// unknown value).
+/// The agent CLI named by [`STRONG_MODEL_ENV`] (`None` for `none`, `cmd:…`
+/// or an unknown value).
 pub fn strong_kind_from_env() -> Option<WorkerKind> {
-    match std::env::var(STRONG_MODEL_ENV).unwrap_or_default().trim() {
-        "" | "claude" => Some(WorkerKind::Claude),
-        "codex" => Some(WorkerKind::Codex),
-        "agy" => Some(WorkerKind::Agy),
-        _ => None, // "none" or anything unknown: no strong model
+    match strong_choice_from_env() {
+        Ok(Some(AgentChoice::Cli(k))) => Some(k),
+        _ => None,
     }
 }
 
-/// The strong model named by [`STRONG_MODEL_ENV`] (agent CLIs from `workers`).
-pub fn strong_model_from_env(workers: &WorkerSettings) -> Option<Arc<dyn StrongModel>> {
-    let kind = strong_kind_from_env()?;
-    AgentCliStrongModel::from_settings(workers, kind).map(|m| Arc::new(m) as Arc<dyn StrongModel>)
+/// What [`STRONG_MODEL_ENV`] chooses: `Ok(None)` for `none` or an unknown
+/// value (no strong model, as before); `Err` for a `cmd:` line that cannot be read.
+pub fn strong_choice_from_env() -> Result<Option<AgentChoice>, String> {
+    let raw = std::env::var(STRONG_MODEL_ENV).unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(Some(AgentChoice::Cli(WorkerKind::Claude)));
+    }
+    match parse_agent_choice(&raw) {
+        Ok(c) => Ok(c),
+        Err(e) if raw.trim().starts_with(CMD_PREFIX) => Err(format!("{STRONG_MODEL_ENV}: {e}")),
+        Err(_) => Ok(None), // anything unknown: no strong model
+    }
 }
 
-/// The same agent CLI as a plain worker (Yakusha rehearsals and spike runs).
+/// The strong model named by [`STRONG_MODEL_ENV`] (agent CLIs from `workers`,
+/// or the `cmd:` command).
+pub fn strong_model_from_env(workers: &WorkerSettings) -> Option<Arc<dyn StrongModel>> {
+    let runner = strong_worker_from_env(workers)?;
+    Some(Arc::new(AgentCliStrongModel::new(runner, agent_timeout(workers))) as Arc<dyn StrongModel>)
+}
+
+/// The same agent as a plain worker (Yakusha rehearsals and spike runs).
+/// A `cmd:` line that cannot be read is reported on stderr and gives `None`.
 pub fn strong_worker_from_env(workers: &WorkerSettings) -> Option<Arc<dyn crate::workers::WorkerRunner>> {
-    crate::workers::WorkerSet::from_settings(workers).get(strong_kind_from_env()?)
+    match strong_choice_from_env() {
+        Ok(choice) => choice?.runner(workers).ok(),
+        Err(e) => {
+            eprintln!("kantoku: {e}");
+            None
+        }
+    }
 }
 
 /// Timeout for the agent runs (Yakusha, spikes, the developer of `fix`).

@@ -355,6 +355,13 @@ fn spike_run_asks_what_to_do_with_an_overdue_spike_before_running() {
             .into(),
         ..Default::default()
     });
+    // Checked before the strong model is even built: no strong model is needed to be told.
+    let (code, out, err) = run_cli(&CliDeps::default().with_agents(no_agents()), &["spike", "run", "--root", s(&root), "global-hotkey"]);
+    assert_eq!(code, EXIT_REFUSED, "{out}\n{err}");
+    assert!(out.contains("続ける・方式を変える・範囲を縮める"), "{out}");
+    let (code, out, _) = run_cli(&CliDeps::default().with_agents(no_agents()), &["spike", "run", "--root", s(&root)]);
+    assert_eq!(code, EXIT_REFUSED, "the first one to settle is overdue too: {out}");
+
     let deps = CliDeps::default().with_agents(agents.factory());
     let (code, out, _) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey"]);
     assert_eq!(code, EXIT_REFUSED, "{out}");
@@ -525,12 +532,32 @@ fn fix_with_nothing_failing_does_nothing() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_watch_raises_a_stuck_notice_for_a_check_that_keeps_failing() {
+fn the_watch_raises_one_stuck_notice_per_scenario_for_checks_that_keep_failing() {
     let (_d, root) = failing_repo();
-    // Make the first failure old (failing for hours), as a previous watch left it.
+    // s1-c2 fails too (its own re-run script), so two checks of one scenario keep failing.
+    let project = Project::open(&root).unwrap();
+    let def_hash = project.script.scenario("session-start").unwrap().detail.as_ref().unwrap().steps[0].checks[1].def_hash.clone();
+    let rel = project.script_path("session-start", "s1-c2");
+    let script = root.join(&rel);
+    std::fs::write(
+        &script,
+        format!("#!/usr/bin/env bash\n{}\necho 'セッションが作れない'; exit 1\n", script_header("session-start", "s1-c2", &def_hash)),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    record(
+        &root,
+        "session-start",
+        "s1-c2",
+        CheckRecord::new(RecordState::Failed, By::Script)
+            .evidence(Evidence { summary: Some("セッションが作れない".into()), script: Some(rel), exit_code: Some(1), ..Default::default() }),
+    );
+    // Make the first failures old (failing for hours), as a previous watch left them.
     let st_path = root.join("daihon/state/scenarios/session-start.json");
     let mut st = read_json(&st_path);
     st["checks"]["s1-c3"]["result"]["at"] = serde_json::json!("2026-01-01T00:00:00+09:00");
+    st["checks"]["s1-c2"]["result"]["at"] = serde_json::json!("2026-01-01T00:00:05+09:00");
     std::fs::write(&st_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
     commit_all(&root);
     let w = Watcher::new(
@@ -543,11 +570,21 @@ fn the_watch_raises_a_stuck_notice_for_a_check_that_keeps_failing() {
         other => panic!("{other:?}"),
     };
     assert_eq!(v.stuck_notices.len(), 1, "{v:?}");
+    assert!(v.stuck_notices[0].starts_with("session-start（s1-c2・s1-c3）: 落ち続けているため詰まりの知らせを出した"), "{v:?}");
     let n = notices(&root);
-    assert_eq!(n.len(), 1);
+    assert_eq!(n.len(), 1, "one notice for the scenario, not one per check: {n:?}");
     assert_eq!(n[0]["kind"], "stuck");
+    assert_eq!(n[0]["key"].as_str().unwrap(), "stuck:watch/session-start/20260101T000000");
     assert_eq!(n[0]["data"]["trigger"]["type"], "unresolved");
-    assert_eq!(n[0]["data"]["attempts"].as_array().unwrap().len(), 2);
+    // Two watches, each one line listing both checks.
+    let attempts = n[0]["data"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert!(attempts[1]["what"].as_str().unwrap().contains("s1-c2・s1-c3"), "{attempts:?}");
+    let failing = n[0]["data"]["failing_checks"].as_array().unwrap();
+    assert_eq!(failing.len(), 2, "{failing:?}");
+    assert!(failing[0].as_str().unwrap().starts_with("s1-c2: ") && failing[0].as_str().unwrap().contains("セッションが作れない"), "{failing:?}");
+    let body = n[0]["body"].as_str().unwrap();
+    assert!(body.contains("  落ちているチェック:\n    - s1-c2: ") && body.contains("    - s1-c3: "), "{body}");
     // Once per incident.
     let _ = w.tick(&|_| {}).unwrap();
     assert_eq!(notices(&root).len(), 1);

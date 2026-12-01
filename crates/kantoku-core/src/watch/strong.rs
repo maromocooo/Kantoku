@@ -167,11 +167,13 @@ impl StrongModel for MockStrongModel {
 pub struct AgentCliStrongModel {
     runner: Arc<dyn WorkerRunner>,
     timeout: Duration,
+    name: String,
 }
 
 impl AgentCliStrongModel {
     pub fn new(runner: Arc<dyn WorkerRunner>, timeout: Duration) -> Self {
-        Self { runner, timeout }
+        let name = runner.name();
+        Self { runner, timeout, name }
     }
 
     /// The configured worker of `kind` from the app's worker settings.
@@ -206,6 +208,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          - 期待: {expect}\n\n\
          {task}\n\n\
          スクリプトの決まり（docs/scenario-format.md 18.6）:\n\
+         {draft_line}\
          - 先頭 10 行以内に次の 2 行を入れる:\n{header}\n\
          - カレントディレクトリはリポジトリのルート。終了コードは 0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた。\n\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
@@ -224,6 +227,14 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         op = req.operation,
         expect = req.expect,
         header = req.header,
+        draft_line = if req.purpose == StrongPurpose::Diagnose {
+            String::new()
+        } else {
+            format!(
+                "- 書く場所（リポジトリのルートから）: {}\n",
+                req.draft_path.strip_prefix(&req.root).unwrap_or(&req.draft_path).display()
+            )
+        },
         context = req.context,
         rules = crate::agent_runs::REPORTING_RULES,
     )
@@ -258,11 +269,7 @@ fn is_under(rel: &str, prefix: &Path) -> bool {
 
 impl StrongModel for AgentCliStrongModel {
     fn name(&self) -> &str {
-        match self.runner.kind() {
-            WorkerKind::Claude => "claude",
-            WorkerKind::Codex => "codex",
-            WorkerKind::Agy => "agy",
-        }
+        &self.name
     }
 
     fn verify(&self, req: &StrongRequest) -> Result<StrongReply, String> {

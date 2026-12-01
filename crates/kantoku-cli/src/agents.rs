@@ -19,13 +19,13 @@ use kantoku_core::agent_runs::spike::{self, SpikeRunOptions, SpikeRunResult};
 use kantoku_core::notice::stuck::RaiseOutcome;
 use kantoku_core::settings::WorkerSettings;
 use kantoku_core::watch::host::agent_timeout;
-use kantoku_core::workers::WorkerKind;
+use kantoku_core::workers::{parse_agent_choice, AgentChoice, WorkerKind};
 
 use crate::extra::{check_root, print_json, CmdResult, Failure};
 use crate::{AgentRole, CliDeps, RunnerConfig, EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
 
 /// Environment variable choosing the developer agent of `kantoku fix`
-/// (`claude` (default) | `codex` | `agy` | `none`). `--worker` wins.
+/// (`claude` (default) | `codex` | `agy` | `none` | `cmd:<command line>`). `--worker` wins.
 pub const WORKER_ENV: &str = "KANTOKU_WORKER";
 
 #[derive(Debug, Args)]
@@ -76,7 +76,7 @@ pub(crate) struct FixArgs {
     /// How many times the developer agent may try.
     #[arg(long, value_name = "N", default_value_t = fix::DEFAULT_MAX_RETRIES)]
     max_retries: u32,
-    /// Developer agent: claude, codex or agy (default: $KANTOKU_WORKER, else claude).
+    /// Developer agent: claude, codex, agy or cmd:<command line> (default: $KANTOKU_WORKER, else claude).
     #[arg(long, value_name = "KIND")]
     worker: Option<String>,
     /// Re-verify with scripts only (no judge model, no strong model).
@@ -142,12 +142,16 @@ fn print_rehearse(r: &RehearseResult, json: bool, out: &mut dyn Write) -> i32 {
 
 pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
-    let runner = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
-    let r = spike::run_spike(
-        &root,
-        runner.as_ref(),
-        &SpikeRunOptions { spike: a.spike.clone(), force: a.force, timeout: timeout() },
-    )?;
+    let opts = SpikeRunOptions { spike: a.spike.clone(), force: a.force, timeout: timeout() };
+    // 条件（期限切れ・結果あり・走らせるものがない）を先に確かめ、
+    // 満たさなければ強いモデルを用意せずに止まる（rehearse と同じ）。
+    let r = match spike::precheck(&root, &opts)? {
+        Err(refused) => refused,
+        Ok(_) => {
+            let runner = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
+            spike::run_spike(&root, runner.as_ref(), &opts)?
+        }
+    };
     if a.json {
         print_json(out, &serde_json::to_value(&r).unwrap_or_default());
     } else {
@@ -186,15 +190,19 @@ pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _
 // kantoku fix
 // ---------------------------------------------------------------------------
 
-fn worker_kind(a: &FixArgs) -> Result<WorkerKind, Failure> {
-    let raw = a.worker.clone().or_else(|| std::env::var(WORKER_ENV).ok()).unwrap_or_else(|| "claude".into());
-    WorkerKind::parse(&raw).ok_or_else(|| {
-        if raw.trim() == "none" {
-            Failure::Failed(format!("開発役がありません（{WORKER_ENV}=none）。--dry-run なら起票だけできます"))
-        } else {
-            Failure::Usage(format!("--worker は claude・codex・agy のどれかです（指定: {raw}）"))
-        }
-    })
+fn developer_role(a: &FixArgs) -> Result<AgentRole, Failure> {
+    let raw = a
+        .worker
+        .clone()
+        .or_else(|| std::env::var(WORKER_ENV).ok())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "claude".into());
+    match parse_agent_choice(&raw) {
+        Ok(Some(AgentChoice::Cli(kind))) => Ok(AgentRole::Developer(kind)),
+        Ok(Some(AgentChoice::Command(line))) => Ok(AgentRole::DeveloperCommand(line)),
+        Ok(None) => Err(Failure::Failed(format!("開発役がありません（{WORKER_ENV}=none）。--dry-run なら起票だけできます"))),
+        Err(e) => Err(Failure::Usage(format!("--worker（{WORKER_ENV}）は {e}"))),
+    }
 }
 
 pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
@@ -210,7 +218,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     let developer = if a.dry_run {
         None
     } else {
-        Some(deps.agent(AgentRole::Developer(worker_kind(a)?)).map_err(Failure::Failed)?)
+        Some(deps.agent(developer_role(a)?).map_err(Failure::Failed)?)
     };
     let watch = deps.runner(&RunnerConfig {
         no_model: a.no_model,
@@ -224,7 +232,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     let json = a.json;
     let mut confirm = |task: &fix::FixTask| {
         let _ = write!(out, "{}", task.render_text());
-        deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.kind()), out)
+        deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.name()), out)
     };
     let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
     if json {

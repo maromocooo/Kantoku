@@ -8,11 +8,15 @@
 //!   collect a structured [`WorkerRunResult`] (output, exit code, changed
 //!   files, duration). [`MockWorkerRunner`] runs in-process for tests.
 
+mod command;
 mod router;
 mod runner;
 pub mod workspace;
 pub mod worktree;
 
+pub use command::{
+    parse_agent_choice, AgentChoice, CommandWorkerRunner, CMD_PREFIX, PROMPT_FILE_ENV, ROOT_ENV,
+};
 pub use router::{PreviousAttempt, RoutingDecision, RoutingInput, WorkerRouter};
 pub use runner::{
     parse_markers, run_worker, run_worker_with_logger, AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner,
@@ -28,6 +32,10 @@ pub enum WorkerKind {
     Claude,
     Codex,
     Agy,
+    /// `cmd:<コマンド行>`: an external command in place of a model (a fake
+    /// for observing the flows, or a local model). Never picked by routing
+    /// (not in [`WorkerKind::ALL`]) and not accepted by [`WorkerKind::parse`].
+    Command,
 }
 
 impl WorkerKind {
@@ -38,6 +46,7 @@ impl WorkerKind {
             WorkerKind::Claude => "claude",
             WorkerKind::Codex => "codex",
             WorkerKind::Agy => "agy",
+            WorkerKind::Command => "cmd",
         }
     }
 
@@ -56,6 +65,7 @@ impl WorkerKind {
             WorkerKind::Claude => "設計・複雑な複数ファイル実装に強い",
             WorkerKind::Codex => "検証・テスト・差分修正・見張りに強い",
             WorkerKind::Agy => "定型生成・軽量調査・ドキュメントに強い",
+            WorkerKind::Command => "外部コマンド（偽のモデル・ローカルのモデル）",
         }
     }
 }

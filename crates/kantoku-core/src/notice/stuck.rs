@@ -167,6 +167,10 @@ pub struct StuckReport {
     pub capability: String,
     pub trigger: Trigger,
     pub attempts: Vec<Attempt>,
+    /// 今落ちているチェック（`<check>: <理由>`）。見張りの知らせはシナリオごとに
+    /// 1 件で、落ちているチェックはここに並べる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_checks: Vec<String>,
     pub diagnosis: Diagnosis,
     pub choices: Vec<Choice>,
     /// 止まっている間も進んでいる作業。
@@ -219,6 +223,12 @@ impl StuckReport {
             one_line(&self.capability)
         ));
         o.push_str(&format!("  きっかけ: {}\n", self.trigger.describe()));
+        if !self.failing_checks.is_empty() {
+            o.push_str("  落ちているチェック:\n");
+            for c in &self.failing_checks {
+                o.push_str(&format!("    - {}\n", one_line(c)));
+            }
+        }
         o.push_str("\n■ 試したこと\n");
         if self.attempts.is_empty() {
             o.push_str("  （記録なし）\n");
@@ -461,6 +471,7 @@ pub fn sample_report() -> StuckReport {
                 why_failed: "仮想では届くが、実キーボードでは届かない".into(),
             },
         ],
+        failing_checks: Vec::new(),
         diagnosis: Diagnosis {
             cause: "OS の入力監視の許可が、常駐プロセスに付いていない".into(),
             confidence: 0.6,
@@ -585,6 +596,7 @@ pub fn notify_failed_part(
         capability: line.unwrap_or_else(|| part.title.clone()),
         trigger,
         attempts,
+        failing_checks: Vec::new(),
         diagnosis: Diagnosis {
             cause: one_line(&error),
             confidence: 0.3,
