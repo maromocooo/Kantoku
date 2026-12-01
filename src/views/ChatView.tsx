@@ -616,7 +616,12 @@ export default function ChatView({
       });
       const qa = resp.qa;
       if (qa) setQaById((prev) => ({ ...prev, [resp.reply.id]: qa }));
-      if (resp.plan) adoptPlan(resp.plan);
+      if (resp.plan) {
+        adoptPlan(resp.plan);
+        if (RUNNING.has(resp.plan.status) || resp.intent === "approve_plan") {
+          refreshRunState(resp.plan.id);
+        }
+      }
       if (resp.pending_question) {
         const pq = resp.pending_question;
         setPendingQuestions((prev) => (prev.some((q) => q.id === pq.id) ? prev : [...prev, pq]));

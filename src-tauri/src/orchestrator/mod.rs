@@ -743,7 +743,22 @@ impl Orchestrator {
         let session = self.ensure_session(project_id, session_id)?;
         let project_name = self.db(|s| s.get_project(project_id)).ok().map(|p| p.name);
         let pending = self.pending_plan(project_id)?;
-        let intent = classify_intent(text, pending.is_some());
+        let session_msgs_before = self.db(|s| s.list_messages(&session.id))?;
+        let last_assistant_chat: Option<String> = session_msgs_before
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant" && m.kind != "qa" && m.kind != "progress")
+            .filter(|m| m.kind == "chat")
+            .map(|m| m.content.clone());
+        let last_user_chat: Option<String> = session_msgs_before
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.kind != "qa")
+            .map(|m| m.content.clone());
+        let mut intent = classify_intent(text, pending.is_some());
+        let promoted_from_chat_proposal = pending.is_none()
+            && intent == Intent::Chat
+            && intent::is_proposal_confirmation(text, last_assistant_chat.as_deref());
         let received = std::time::Instant::now();
         let _overseer_guard = self.active_agents.register(ActiveAgentSpec {
             role: AgentRole::Overseer,
@@ -751,11 +766,26 @@ impl Orchestrator {
             log_source: "overseer".into(),
             project_id: Some(project_id.to_string()),
             project_name: project_name.clone(),
-            task: format!("{}を処理中", intent_label(&intent)),
+            task: format!(
+                "{}を処理中",
+                if promoted_from_chat_proposal {
+                    "修正プランの作成・承認"
+                } else {
+                    intent_label(&intent)
+                }
+            ),
         });
         self.logger.info(
             "orchestrator",
-            format!("メッセージ受信: {} として処理を開始（俯瞰エージェント: {}）", intent_label(&intent), self.brain.name()),
+            format!(
+                "メッセージ受信: {} として処理を開始（俯瞰エージェント: {}）",
+                if promoted_from_chat_proposal {
+                    "チャット提案の承認（プラン作成→自動着手）"
+                } else {
+                    intent_label(&intent)
+                },
+                self.brain.name()
+            ),
         );
 
         let mut extracted_decisions = Vec::new();
@@ -805,7 +835,26 @@ impl Orchestrator {
             }
         }
 
-        let (user_message, reply_kind, mut reply_text) = match intent {
+        let (user_message, reply_kind, mut reply_text) = if promoted_from_chat_proposal {
+            let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
+            extracted_decisions = out.decisions;
+            extracted_terms = out.terms;
+            let request = compose_request_with_chat_context(
+                text,
+                last_user_chat.as_deref(),
+                last_assistant_chat.as_deref(),
+            );
+            let created = self.create_plan_from_request(project_id, Some(&session.id), &request)?;
+            let approved = self.approve_plan(&created.id)?;
+            let body = format!(
+                "{}\n\n---\n✅ 直前の修正・開発方針をプラン化して承認しました。ここから作業エージェントを起動して実装と検証を自動で進めます。",
+                render_plan_message(&approved, &PlanDetails::from_plan(&approved))
+            );
+            intent = Intent::ApprovePlan;
+            plan = Some(approved);
+            (out.message, "plan", body)
+        } else {
+            match intent {
             Intent::MemoryQuestion => {
                 // Q&A is kept out of the work context: stored as `qa`, no
                 // extraction, no plan / context changes.
@@ -829,16 +878,25 @@ impl Orchestrator {
                 let out = self.db(|s| s.ingest_message(&session.id, "user", text))?;
                 extracted_decisions = out.decisions;
                 extracted_terms = out.terms;
+                let has_recent_proposal = last_assistant_chat
+                    .as_deref()
+                    .is_some_and(intent::assistant_proposed_actionable_plan);
                 let request = match (&intent, &pending) {
                     (Intent::RefinePlan, Some(p)) => format!(
                         "{}\n\n追加の要望・修正: {text}",
                         p.request.as_deref().unwrap_or(&p.goal)
+                    ),
+                    _ if has_recent_proposal => compose_request_with_chat_context(
+                        text,
+                        None,
+                        last_assistant_chat.as_deref(),
                     ),
                     _ => text.to_string(),
                 };
                 let maybe_q = if intent == Intent::DevRequest
                     && self.config.clarify_before_plan
                     && !is_short_continuation_request(text)
+                    && !has_recent_proposal
                 {
                     self.maybe_open_pre_plan_clarification(project_id, &session.id, &request)?
                 } else {
@@ -930,7 +988,66 @@ impl Orchestrator {
                     active_agents,
                 };
                 let reply = self.brain.chat(&req).or_else(|_| DeterministicBrain::new().chat(&req))?;
-                (out.message, "chat", reply)
+                if let Some((auto_start, summary, cleaned_prose)) = extract_chat_plan_directive(&reply) {
+                    let mut composed = compose_request_with_chat_context(
+                        if summary.is_empty() { text } else { &summary },
+                        if summary.is_empty() { last_user_chat.as_deref() } else { Some(text) },
+                        if cleaned_prose.is_empty() {
+                            last_assistant_chat.as_deref()
+                        } else {
+                            Some(&cleaned_prose)
+                        },
+                    );
+                    if !cleaned_prose.is_empty() {
+                        if let Some(prev) = last_assistant_chat.as_deref() {
+                            composed.push_str("\n\n## その前の会話での診断・提案\n");
+                            composed.push_str(&clip_chars(prev, 2000));
+                        }
+                    }
+                    match self.create_plan_from_request(project_id, Some(&session.id), &composed) {
+                        Ok(created) if auto_start => {
+                            let approved = self.approve_plan(&created.id)?;
+                            let rendered = render_plan_message(&approved, &PlanDetails::from_plan(&approved));
+                            let body = if cleaned_prose.is_empty() {
+                                format!(
+                                    "{rendered}\n\n---\n✅ プランを作成・承認して作業エージェントを起動しました。"
+                                )
+                            } else {
+                                format!(
+                                    "{cleaned_prose}\n\n---\n{rendered}\n\n---\n✅ プランを作成・承認して作業エージェントを起動しました。"
+                                )
+                            };
+                            intent = Intent::ApprovePlan;
+                            plan = Some(approved);
+                            (out.message, "plan", body)
+                        }
+                        Ok(created) => {
+                            let rendered = render_plan_message(&created, &PlanDetails::from_plan(&created));
+                            let body = if cleaned_prose.is_empty() {
+                                rendered
+                            } else {
+                                format!("{cleaned_prose}\n\n---\n{rendered}")
+                            };
+                            intent = Intent::DevRequest;
+                            plan = Some(created);
+                            (out.message, "plan", body)
+                        }
+                        Err(e) => {
+                            self.logger.warn(
+                                "orchestrator",
+                                format!("チャット提案からの自動プラン作成に失敗: {e}"),
+                            );
+                            (
+                                out.message,
+                                "chat",
+                                if cleaned_prose.is_empty() { reply } else { cleaned_prose },
+                            )
+                        }
+                    }
+                } else {
+                    (out.message, "chat", reply)
+                }
+            }
             }
         };
 
@@ -3201,6 +3318,56 @@ fn is_short_continuation_request(text: &str) -> bool {
         .any(|m| t.contains(m))
 }
 
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let clipped: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        format!("{clipped}…")
+    } else {
+        clipped
+    }
+}
+
+/// Build a planner request that preserves the full recent diagnosis / fix
+/// proposal from plain chat (not truncated to 300 chars).
+fn compose_request_with_chat_context(
+    primary: &str,
+    prev_user: Option<&str>,
+    prev_proposal: Option<&str>,
+) -> String {
+    let mut out = primary.trim().to_string();
+    if let Some(u) = prev_user.map(str::trim).filter(|s| !s.is_empty() && *s != primary.trim()) {
+        out.push_str("\n\n## 直前のユーザー報告・要望\n");
+        out.push_str(&clip_chars(u, 2000));
+    }
+    if let Some(p) = prev_proposal.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n\n## 直前の会話で合意した原因・修正方針\n");
+        out.push_str(&clip_chars(p, 4000));
+    }
+    out
+}
+
+/// Parse `KANTOKU_START_PLAN: <summary>` or `KANTOKU_CREATE_PLAN: <summary>`
+/// emitted by the overseer in `Intent::Chat` so plain chat never traps the user
+/// in a non-executable prose plan.
+fn extract_chat_plan_directive(reply: &str) -> Option<(bool, String, String)> {
+    let mut directive: Option<(bool, String)> = None;
+    let mut kept = Vec::new();
+    for line in reply.lines() {
+        let trimmed = line.trim().trim_matches('`').trim();
+        let rest = trimmed
+            .strip_prefix("KANTOKU_START_PLAN:")
+            .map(|r| (true, r.trim()))
+            .or_else(|| trimmed.strip_prefix("KANTOKU_CREATE_PLAN:").map(|r| (false, r.trim())));
+        if let Some((auto_start, summary)) = rest {
+            directive = Some((auto_start, summary.to_string()));
+        } else {
+            kept.push(line);
+        }
+    }
+    let (auto_start, summary) = directive?;
+    Some((auto_start, summary, kept.join("\n").trim().to_string()))
+}
+
 fn clip_one_line(text: &str, max_chars: usize) -> String {
     let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = single.chars().take(max_chars).collect();
@@ -3375,5 +3542,22 @@ mod autonomy_tests {
             daihon_stopped_auto_check(&manual_snap, Some("s1")).is_none(),
             "manual checks must not trigger auto-fix loops"
         );
+    }
+
+    #[test]
+    fn extract_chat_plan_directive_parses_create_and_start_markers() {
+        let create = "原因はロケール未設定です。\nKANTOKU_CREATE_PLAN: clipboard.rs に LC_ALL=en_US.UTF-8 を付与";
+        let (auto_start, summary, prose) = extract_chat_plan_directive(create).expect("create directive");
+        assert!(!auto_start);
+        assert_eq!(summary, "clipboard.rs に LC_ALL=en_US.UTF-8 を付与");
+        assert_eq!(prose, "原因はロケール未設定です。");
+
+        let start = "承知しました。\n`KANTOKU_START_PLAN: clipboard.rs の修正を実行`";
+        let (auto_start, summary, prose) = extract_chat_plan_directive(start).expect("start directive");
+        assert!(auto_start);
+        assert_eq!(summary, "clipboard.rs の修正を実行");
+        assert_eq!(prose, "承知しました。");
+
+        assert!(extract_chat_plan_directive("通常の雑談応答です。").is_none());
     }
 }

@@ -37,13 +37,28 @@ const MEMORY_LOOKUP_MARKERS: &[&str] = &[
 const DEV_MARKERS: &[&str] = &[
     "欲しい", "ほしい", "作って", "作りたい", "つくって", "実装して", "追加して", "開発して", "作成して",
     "構築して", "を作る", "を実装", "続きを進めて", "続きをやって", "続きをお願い", "残りを進めて",
-    "残りをやって", "残りを仕上げて", "仕上げて", "通し切って", "通るまで", "直して", "修正して",
-    "解消して", "不足分", "やり残し", "全部通して", "自動チェックを通", "build me", "i want",
-    "i need", "please build", "please create", "implement ", "continue working", "finish the remaining",
+    "残りをやって", "残りを仕上げて", "仕上げて", "通し切って", "通るまで", "直して", "直せ", "直したい",
+    "直してほしい", "直して欲しい", "治して", "治したい", "治してほしい", "治して欲しい", "修正して",
+    "修正お願い", "修正をお願い", "修正でき", "修正したい", "修正してほしい", "修正して欲しい", "修正を頼",
+    "対応して", "対応お願い", "対応をお願い", "変更して", "変えて", "改善して", "最適化して", "リファクタ",
+    "削除して", "消して", "取り除いて", "削って", "置き換えて", "足して", "入れてほしい", "入れて欲しい",
+    "導入して", "組み込んで", "サポートして", "有効にして", "無効にして", "切り替えて", "やってほしい",
+    "やって欲しい", "進めてほしい", "進めて欲しい", "解消して", "不足分", "やり残し", "全部通して",
+    "自動チェックを通", "build me", "i want", "i need", "please build", "please create", "please fix",
+    "fix ", "implement ", "refactor", "continue working", "finish the remaining",
 ];
 const APPROVAL_PREFIXES: &[&str] = &[
-    "承認", "ok", "okay", "はい", "それで", "このプランで", "この内容で", "進めて", "お願いします",
-    "lgtm", "approve", "いいです", "良いです", "問題ない", "go",
+    "承認", "ok", "okay", "はい", "それで", "このプランで", "この内容で", "進めて", "すすめて",
+    "お願いします", "おねがい", "やって", "頼む", "たのむ", "実行して", "始めて", "はじめて",
+    "着手して", "起動して", "よろしく", "lgtm", "approve", "proceed", "yes", "いいです", "良いです",
+    "問題ない", "go",
+];
+const PROPOSAL_TOPIC_MARKERS: &[&str] = &[
+    "プラン", "直し方", "修正", "変更", "実装", "作業エージェント", "パッチ", "対応案", "修正案",
+];
+const PROPOSAL_INVITE_MARKERS: &[&str] = &[
+    "進めて", "進め", "起動", "頼みましょうか", "お願い", "着手", "承認", "よければ", "実装に入れ",
+    "始められ", "作成しましょうか", "実行しますか",
 ];
 const INVESTIGATE_MARKERS: &[&str] = &[
     "調べて", "調査して", "調査お願い", "確認して", "検証して", "チェックして", "見てきて",
@@ -69,6 +84,37 @@ pub fn requested_worker_hint(text: &str) -> Option<WorkerKind> {
         }
     }
     None
+}
+
+/// True when `reply` (the immediately preceding assistant chat message)
+/// proposed a concrete fix or implementation plan and invited the user to
+/// proceed / start a worker agent.
+pub fn assistant_proposed_actionable_plan(reply: &str) -> bool {
+    let t = crate::memory::normalize_text(reply.trim());
+    if t.is_empty() {
+        return false;
+    }
+    has_any(&t, PROPOSAL_TOPIC_MARKERS) && has_any(&t, PROPOSAL_INVITE_MARKERS)
+}
+
+/// True when the user sent a short confirmation / go-ahead ("すすめて",
+/// "はい、お願いします", "それでお願い", etc.) right after the overseer
+/// proposed a concrete fix/plan in plain chat (while `plan_pending == false`).
+pub fn is_proposal_confirmation(text: &str, last_assistant_reply: Option<&str>) -> bool {
+    let Some(prev) = last_assistant_reply else {
+        return false;
+    };
+    if !assistant_proposed_actionable_plan(prev) {
+        return false;
+    }
+    if crate::attachments::has_attachments_block(text) {
+        return false;
+    }
+    let t = crate::memory::normalize_text(text.trim());
+    if t.is_empty() || t.chars().count() > 60 || t.ends_with('?') || t.ends_with('？') {
+        return false;
+    }
+    APPROVAL_PREFIXES.iter().any(|p| t.starts_with(p))
 }
 
 /// Classify a user message. `plan_pending` is true when the current project
@@ -197,5 +243,31 @@ mod tests {
         assert_eq!(classify_intent(&att_q, false), Intent::Chat);
         let att_dev = format!("この画面崩れを直して欲しい\n\n{att_only}");
         assert_eq!(classify_intent(&att_dev, false), Intent::DevRequest);
+    }
+
+    #[test]
+    fn classifies_post_completion_fixes_and_chat_proposal_confirmations() {
+        // Explicit fix requests after a previous plan finished must become DevRequest (never Chat).
+        assert_eq!(
+            classify_intent("env -u LANG pbpaste で化けました。こんなでした修正お願いできますか？", false),
+            Intent::DevRequest
+        );
+        assert_eq!(classify_intent("pbcopy の文字化けを直してほしい", false), Intent::DevRequest);
+        assert_eq!(classify_intent("このロケール設定を変更して", false), Intent::DevRequest);
+        assert_eq!(classify_intent("すすめて", true), Intent::ApprovePlan);
+        assert_eq!(classify_intent("はい、お願いします", true), Intent::ApprovePlan);
+
+        // Questions & investigations must NOT be misclassified as DevRequest.
+        assert_eq!(classify_intent("直し方教えて", false), Intent::MemoryQuestion);
+        assert_eq!(classify_intent("文字化けの原因を調べて", false), Intent::Investigate);
+
+        // Short confirmations right after an assistant chat proposal must be recognized.
+        let proposal = "修正のプラン（承認後に作業エージェントへ渡します）\n- clipboard.rs に LC_ALL を追加\nこのプランでよければ「進めて」とお伝えください。";
+        assert!(is_proposal_confirmation("すすめて", Some(proposal)));
+        assert!(is_proposal_confirmation("はい、お願いします", Some(proposal)));
+        assert!(is_proposal_confirmation("それでお願い", Some(proposal)));
+        assert!(!is_proposal_confirmation("それってどういう意味？", Some(proposal)));
+        assert!(!is_proposal_confirmation("はい、お願いします", Some("こんにちは！何かお手伝いできますか？")));
+        assert!(!is_proposal_confirmation("すすめて", None));
     }
 }

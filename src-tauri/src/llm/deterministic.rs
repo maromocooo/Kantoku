@@ -489,6 +489,7 @@ pub struct MockOverseerBrain {
     inner: DeterministicBrain,
     plan_override: Mutex<Option<PlanDraft>>,
     clarify_override: Mutex<Option<ClarifyDraft>>,
+    chat_reply_override: Mutex<Option<String>>,
     pub plan_requests: Mutex<Vec<PlanRequest>>,
     pub review_requests: Mutex<Vec<ReviewRequest>>,
     pub qa_requests: Mutex<Vec<QaRequest>>,
@@ -509,6 +510,11 @@ impl MockOverseerBrain {
 
     pub fn with_clarification(self, draft: ClarifyDraft) -> Self {
         *self.clarify_override.lock().unwrap() = Some(draft);
+        self
+    }
+
+    pub fn with_chat_reply(self, reply: impl Into<String>) -> Self {
+        *self.chat_reply_override.lock().unwrap() = Some(reply.into());
         self
     }
 }
@@ -553,6 +559,9 @@ impl OverseerBrain for MockOverseerBrain {
     }
     fn chat(&self, req: &ChatRequest) -> BrainResult<String> {
         self.chat_requests.lock().unwrap().push(req.clone());
+        if let Some(reply) = self.chat_reply_override.lock().unwrap().clone() {
+            return Ok(reply);
+        }
         self.inner.chat(req)
     }
 }

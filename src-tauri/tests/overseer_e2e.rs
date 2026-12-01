@@ -748,3 +748,87 @@ fn runtime_log_records_and_emits_orchestrator_worker_and_daihon_activity() {
     state.clear_runtime_logs();
     assert!(state.get_runtime_logs().is_empty());
 }
+
+#[test]
+fn post_completion_fix_request_and_chat_proposal_confirmation_create_and_start_plans() {
+    let e = E2e::new();
+    let store = e.open_store();
+    let project = e.project(&store);
+
+    // 1. Complete an initial plan so `pending_plan` is None (project already "finished").
+    let orch = Orchestrator::new(store.clone(), mock_brain(), e.cli_workers(), e.config());
+    let first = orch.handle_message(&project.id, None, REQUEST).unwrap();
+    let first_plan = first.plan.unwrap();
+    let outcome = orch.approve_and_run_plan(&first_plan.id).unwrap();
+    assert_eq!(outcome.plan.status, "completed");
+
+    // 2. User reports a bug after completion with "修正お願いできますか？" → must create a real Plan!
+    let fix_resp = orch
+        .handle_message(
+            &project.id,
+            Some(&first.session_id),
+            "LC_ALL がないと文字化けしました。こんなでした修正お願いできますか？",
+        )
+        .unwrap();
+    assert_eq!(fix_resp.intent, Intent::DevRequest);
+    let fix_plan = fix_resp.plan.expect("post-completion fix request must create a Plan");
+    assert_eq!(fix_plan.status, "planning");
+    assert_ne!(fix_plan.id, first_plan.id);
+
+    // Approving with hiragana "すすめて" must approve the plan.
+    let approve_resp = orch
+        .handle_message(&project.id, Some(&first.session_id), "すすめて")
+        .unwrap();
+    assert_eq!(approve_resp.intent, Intent::ApprovePlan);
+    assert_eq!(approve_resp.plan.unwrap().status, "approved");
+
+    // 3. Even when NO plan is pending and the overseer previously proposed a fix in plain chat,
+    //    replying "はい、お願いします" must auto-create AND approve a real Plan carrying the proposal context.
+    let s2 = store.lock().unwrap().start_session(&project.id, Some("診断チャット")).unwrap();
+    store
+        .lock()
+        .unwrap()
+        .append_message_kind(&s2.id, "user", "chat", "pbpaste が文字化けしています")
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .append_message_kind(
+            &s2.id,
+            "assistant",
+            "chat",
+            "原因は clipboard.rs:54 です。修正のプラン: LC_ALL=en_US.UTF-8 を付与します。このプランでよければ「進めて」とお伝えください。",
+        )
+        .unwrap();
+
+    // Mark the previous plan completed so pending_plan is None again.
+    store.lock().unwrap().set_plan_status(&fix_plan.id, "completed").unwrap();
+
+    let promoted = orch
+        .handle_message(&project.id, Some(&s2.id), "はい、お願いします")
+        .unwrap();
+    assert_eq!(promoted.intent, Intent::ApprovePlan);
+    let auto_plan = promoted.plan.expect("chat proposal confirmation must materialize and approve a Plan");
+    assert_eq!(auto_plan.status, "approved");
+    assert!(
+        auto_plan.request.as_deref().unwrap_or("").contains("clipboard.rs:54"),
+        "full chat proposal should be preserved in plan request: {:?}",
+        auto_plan.request
+    );
+
+    // 4. Chat escape-hatch directive (`KANTOKU_CREATE_PLAN:`) must materialize a real Plan.
+    store.lock().unwrap().set_plan_status(&auto_plan.id, "completed").unwrap();
+    let directive_brain = Arc::new(
+        MockOverseerBrain::with_plan(common::e2e::greet_plan())
+            .with_chat_reply("原因を確認しました。\nKANTOKU_CREATE_PLAN: clipboard.rs に LC_ALL を追加する"),
+    );
+    let orch2 = Orchestrator::new(store.clone(), directive_brain, e.cli_workers(), e.config());
+    let s3 = store.lock().unwrap().start_session(&project.id, Some("雑談からのプラン化")).unwrap();
+    let chat_promoted = orch2
+        .handle_message(&project.id, Some(&s3.id), "pbpaste の件、さっきの案で行こうかな")
+        .unwrap();
+    assert_eq!(chat_promoted.intent, Intent::DevRequest);
+    let directive_plan = chat_promoted.plan.expect("KANTOKU_CREATE_PLAN directive must create a Plan");
+    assert_eq!(directive_plan.status, "planning");
+    assert!(!chat_promoted.reply.content.contains("KANTOKU_CREATE_PLAN:"));
+}

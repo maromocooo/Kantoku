@@ -28,6 +28,19 @@ describe("Markdown", () => {
     expect(screen.getAllByRole("listitem")).toHaveLength(2);
     expect(screen.getByText("codex").tagName).toBe("STRONG");
   });
+
+  it("does not turn intraword underscores like LC_ALL or snake_case into italics", () => {
+    const { container } = render(
+      <Markdown
+        text={"env -u LANG -u LC_ALL -u LC_CTYPE pbpaste\nLC_ALL=en_US.UTF-8 pbpaste\nこれは _本当の斜体_ です"}
+      />,
+    );
+    expect(container).toHaveTextContent("env -u LANG -u LC_ALL -u LC_CTYPE pbpaste");
+    expect(container).toHaveTextContent("LC_ALL=en_US.UTF-8 pbpaste");
+    const ems = container.querySelectorAll("em");
+    expect(ems).toHaveLength(1);
+    expect(ems[0].textContent).toBe("本当の斜体");
+  });
 });
 
 describe("api helpers", () => {

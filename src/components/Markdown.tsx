@@ -155,7 +155,8 @@ function inlineWithBreaks(text: string): ReactNode[] {
   ));
 }
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*\*)|(_[^_\s][^_]*_)/g;
+const INLINE =
+  /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*\*)|((?:^|[^A-Za-z0-9_])_[^_\s](?:[^_]*[^_\s])?_(?![A-Za-z0-9_]))/g;
 
 export function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -182,6 +183,13 @@ export function inline(text: string): ReactNode[] {
           </span>
         ),
       );
+    } else if (m[5]) {
+      if (tok.startsWith("_")) {
+        out.push(<em key={key++}>{tok.slice(1, -1)}</em>);
+      } else {
+        out.push(tok[0]);
+        out.push(<em key={key++}>{tok.slice(2, -1)}</em>);
+      }
     } else out.push(<em key={key++}>{tok.slice(1, -1)}</em>);
     last = idx + tok.length;
   }
