@@ -28,3 +28,57 @@ fn s1_c1_app_binary_headless_chat_launch_check() {
     assert_eq!(v["plan_status"], "planning");
     assert!(v["reply"].as_str().unwrap().contains("承認"));
 }
+
+/// `kantoku-app --daemon` (what the app spawns and the launchd agent runs)
+/// still starts the one core daemon: it answers on its socket, reports this
+/// binary, hosts no watches yet, and shuts down cleanly.
+#[cfg(unix)]
+#[test]
+fn app_binary_daemon_flag_runs_the_core_daemon() {
+    use kantoku_core::daemon::DaemonClient;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::Builder::new().prefix("ka").tempdir().unwrap();
+    let state = dir.path().join("s");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kantoku-app"))
+        .args(["--daemon", "--db"])
+        .arg(dir.path().join("k.db"))
+        .arg("--state-dir")
+        .arg(&state)
+        .env_remove("DAIHON_NTFY_TOPIC")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let client = DaemonClient::new(&state);
+    let started = Instant::now();
+    let info = loop {
+        if let Ok(info) = client.ping_info() {
+            break info;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kantoku-app --daemon did not answer");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(info.pid, child.id());
+    assert!(info.binary_path.as_deref().unwrap_or_default().ends_with("kantoku-app"), "{info:?}");
+    assert!(client.watch_list().unwrap().is_empty());
+    client.shutdown().unwrap();
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kantoku-app --daemon did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
