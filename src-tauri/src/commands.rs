@@ -2,7 +2,6 @@
 //! [`kantoku_core::app_state::AppState`], whose methods hold the behaviour so
 //! it is testable without a window.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -10,17 +9,17 @@ use tauri::{AppHandle, Emitter, State};
 
 use kantoku_core::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use kantoku_core::app_state::{AppState, PlanRunState, RunStarted};
-use kantoku_core::daemon::{self, DaemonClient, DaemonStatus};
-use kantoku_core::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
+use kantoku_core::daemon::{self, DaemonStatus};
+use kantoku_core::daihon::{DaihonClient, DaihonSnapshot, WatchOutcome};
 use kantoku_core::graph::{self, ContextGraph, GraphFilter};
 use kantoku_core::memory::{Decision, GlossaryTerm, Message, NewDecision, NewTerm, Plan, Project, SearchHit, Session, WorkerRun};
 use kantoku_core::models::{self, ModelCatalog};
 use kantoku_core::orchestrator::{
     CapabilityItem, ChatResponse, ClarificationAnswerInput, ExecutionStrategy, OrchestratorEvent, OverseerContext,
-    PendingQuestion, PlanDetails, ProgressSink,
+    PendingQuestion, ProgressSink,
 };
 use kantoku_core::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry};
-use kantoku_core::settings::{system_env, SettingsView, DAIHON_NTFY_TOPIC_ENV};
+use kantoku_core::settings::SettingsView;
 
 /// Event name the UI listens to for orchestration progress.
 pub const ORCHESTRATOR_EVENT: &str = "kantoku://orchestrator";
@@ -196,8 +195,8 @@ pub fn approve_plan(
     state.approve_plan(&plan_id, auto_run.unwrap_or(false), sink(&app))
 }
 
-/// Background bridge that polls `kantokud.sock` (when present) and forwards
-/// live [`OrchestratorEvent`]s and active daemon agents to the webview.
+/// Background bridge forwarding live daemon events and agents to the webview
+/// (see [`daemon::spawn_event_bridge`]).
 pub fn spawn_daemon_event_bridge(
     app: AppHandle,
     state_dir: PathBuf,
@@ -205,90 +204,7 @@ pub fn spawn_daemon_event_bridge(
     local_agents: Arc<ActiveAgentRegistry>,
     daemon_agents: Arc<Mutex<Vec<ActiveAgent>>>,
 ) {
-    std::thread::spawn(move || {
-        let client = DaemonClient::new(&state_dir);
-        let sock = daemon::socket_path(&state_dir);
-        let mut last_pid: Option<u32> = None;
-        let mut cursor: u64 = 0;
-        let mut last_daemon_agents: Vec<ActiveAgent> = Vec::new();
-        loop {
-            if sock.exists() {
-                match client.poll_events_with_agents(cursor) {
-                    Ok(polled) => {
-                        let (pid, events, active) = (polled.pid, polled.events, polled.active_agents);
-                        if last_pid != Some(pid) {
-                            last_pid = Some(pid);
-                            if cursor > 0 {
-                                cursor = 0;
-                                continue;
-                            }
-                        }
-                        if active != last_daemon_agents {
-                            last_daemon_agents = active.clone();
-                            if let Ok(mut g) = daemon_agents.lock() {
-                                *g = active.clone();
-                            }
-                            let mut merged = local_agents.list();
-                            merged.extend(active);
-                            let _ = app.emit(
-                                ORCHESTRATOR_EVENT,
-                                &OrchestratorEvent::ActiveAgentsChanged { agents: merged },
-                            );
-                        }
-                        for ev in events {
-                            cursor = cursor.max(ev.id);
-                            if let OrchestratorEvent::RuntimeLog { entry } = &ev.event {
-                                let scope = entry.agent_id.as_ref().map(|id| kantoku_core::runtime_log::LogScope {
-                                    agent_id: id.clone(),
-                                    agent_role: entry.agent_role.clone().unwrap_or_default(),
-                                    agent_label: entry.agent_label.clone().unwrap_or_default(),
-                                });
-                                runtime_logs.push_with_scope(
-                                    entry.level,
-                                    &entry.source,
-                                    &entry.message,
-                                    entry.elapsed_secs.map(std::time::Duration::from_secs_f64),
-                                    scope,
-                                );
-                            }
-                            let _ = app.emit(ORCHESTRATOR_EVENT, &ev.event);
-                        }
-                    }
-                    Err(_) => {
-                        last_pid = None;
-                        if !last_daemon_agents.is_empty() {
-                            last_daemon_agents.clear();
-                            if let Ok(mut g) = daemon_agents.lock() {
-                                g.clear();
-                            }
-                            let _ = app.emit(
-                                ORCHESTRATOR_EVENT,
-                                &OrchestratorEvent::ActiveAgentsChanged {
-                                    agents: local_agents.list(),
-                                },
-                            );
-                        }
-                    }
-                }
-            } else {
-                last_pid = None;
-                cursor = 0;
-                if !last_daemon_agents.is_empty() {
-                    last_daemon_agents.clear();
-                    if let Ok(mut g) = daemon_agents.lock() {
-                        g.clear();
-                    }
-                    let _ = app.emit(
-                        ORCHESTRATOR_EVENT,
-                        &OrchestratorEvent::ActiveAgentsChanged {
-                            agents: local_agents.list(),
-                        },
-                    );
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(700));
-        }
-    });
+    daemon::spawn_event_bridge(sink(&app), state_dir, runtime_logs, local_agents, daemon_agents);
 }
 
 #[tauri::command]
@@ -467,24 +383,12 @@ pub async fn send_test_notification(app: AppHandle) -> Result<String, String> {
     blocking(move || app2.state::<AppState>().send_test_notification()).await
 }
 
-/// Background poller that checks `ntfy` for phone replies whenever `notify.enabled`
-/// is on AND there is an open question or `review_pending` part.
+/// Background poller applying `ntfy` phone replies (see
+/// [`AppState::spawn_ntfy_reply_poller`]).
 pub fn spawn_ntfy_reply_poller(app: AppHandle) {
     use tauri::Manager;
-    std::thread::spawn(move || {
-        let mut seen = HashSet::new();
-        let mut since_unix = chrono::Utc::now().timestamp().saturating_sub(5);
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(4));
-            let state = app.state::<AppState>();
-            let event_sink = sink(&app);
-            if let Ok(applied) = state.poll_ntfy_replies_once(since_unix, &mut seen, event_sink) {
-                if applied > 0 {
-                    since_unix = chrono::Utc::now().timestamp().saturating_sub(2);
-                }
-            }
-        }
-    });
+    let state = app.state::<AppState>().inner().clone();
+    state.spawn_ntfy_reply_poller(sink(&app));
 }
 
 // ---------------------------------------------------------------------------
@@ -549,94 +453,13 @@ pub async fn run_daihon_watch(
     scenario: Option<String>,
 ) -> Result<WatchOutcome, String> {
     use tauri::Manager;
-    let state = app.state::<AppState>();
-    let settings = state.settings()?;
-    let memory = state.memory.clone();
-    let binary = settings.daihon_binary;
-    let mut watch_env = Vec::new();
-    let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
-    if notify_on {
-        if let Some(topic) = settings.notify.resolve_topic(&system_env) {
-            watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-        }
-    }
-    let root = kantoku_core::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
-    let root_for_reconcile = root.clone();
-    let binary_for_snap = binary.clone();
-    let watch_started_at = chrono::Utc::now().to_rfc3339();
-    let outcome = blocking(move || {
-        DaihonClient::new(root)
-            .with_binary(binary)
-            .watch(&WatchOptions {
-                scenario,
-                dry_run_notify: !notify_on,
-                env: watch_env,
-            })
-            .map_err(err)
-    })
-    .await?;
-
-    // Reconcile active plan capabilities for any project matching `project_root`.
+    let app2 = app.clone();
     let event_sink = sink(&app);
-    let root_norm = root_for_reconcile.clone();
-    let snap = blocking(move || {
-        Ok(DaihonClient::new(root_for_reconcile)
-            .with_binary(binary_for_snap)
-            .snapshot()
-            .ok())
+    blocking(move || {
+        app2.state::<AppState>()
+            .run_daihon_watch(&project_root, scenario, event_sink)
     })
-    .await;
-    if let Ok(Some(fresh)) = snap {
-        let now = chrono::Utc::now().to_rfc3339();
-        let updated_plans: Vec<Plan> = memory
-            .lock()
-            .ok()
-            .map(|s| {
-                let mut changed = Vec::new();
-                if let Ok(projects) = s.list_projects() {
-                    for proj in projects {
-                        let matches_root = proj
-                            .root_path
-                            .as_deref()
-                            .and_then(kantoku_core::normalize_dir_path)
-                            .map(|p| p == root_norm)
-                            .unwrap_or(false);
-                        if !matches_root {
-                            continue;
-                        }
-                        if let Ok(plans) = s.list_plans(&proj.id) {
-                            if let Some(p) = plans.into_iter().rev().find(|p| p.status != "superseded") {
-                                let mut d = PlanDetails::from_plan(&p);
-                                if d.capabilities.is_empty() {
-                                    continue;
-                                }
-                                let target_sid =
-                                    d.daihon_scenario_id.clone().or_else(|| d.target_scenario_id.clone());
-                                kantoku_core::orchestrator::capabilities::recompute_capability_statuses(
-                                    &mut d.capabilities,
-                                    &d.parts,
-                                    Some(&fresh),
-                                    target_sid.as_deref(),
-                                    &now,
-                                    Some(watch_started_at.as_str()),
-                                );
-                                if s.set_plan_details(&p.id, &d.to_json()).is_ok() {
-                                    if let Ok(fresh_plan) = s.get_plan(&p.id) {
-                                        changed.push(fresh_plan);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                changed
-            })
-            .unwrap_or_default();
-        for p in updated_plans {
-            event_sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
-        }
-    }
-    Ok(outcome)
+    .await
 }
 
 #[tauri::command]

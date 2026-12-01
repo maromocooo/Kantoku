@@ -13,7 +13,7 @@ fn s1_c1_app_binary_headless_chat_launch_check() {
     let root = dir.path().join("greet-project");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("README.md"), "# demo\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kantoku"))
+    let out = Command::new(env!("CARGO_BIN_EXE_kantoku-app"))
         .args(["--headless-chat", "--project", "launch-check", "--db"])
         .arg(dir.path().join("headless.db"))
         .arg("--root")

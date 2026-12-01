@@ -9,5 +9,5 @@ fn main() {
     if let Some(code) = kantoku_core::headless::run_from_args(&args) {
         std::process::exit(code);
     }
-    kantoku_app::run();
+    kantoku_app_lib::run();
 }

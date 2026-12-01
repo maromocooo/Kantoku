@@ -1834,10 +1834,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "kantoku"
+name = "kantoku-app"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "kantoku-core",
  "serde_json",
  "tauri",

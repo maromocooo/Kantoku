@@ -1,17 +1,20 @@
 [package]
-name = "kantoku"
+# The desktop app. The headless `kantoku` CLI lives in crates/kantoku-cli;
+# the app binary is `kantoku-app` (still accepts `--daemon` / `--headless-chat`).
+name = "kantoku-app"
 version = "0.1.0"
 description = "Kantoku: overseer agent desktop app for scenario-driven autonomous development"
 edition = "2021"
 rust-version = "1.80"
+default-run = "kantoku-app"
 
 [lib]
-name = "kantoku_app"
+name = "kantoku_app_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "kantoku"
+name = "kantoku-app"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -21,7 +24,6 @@ tauri-build = { version = "2", features = [] }
 kantoku-core = { path = "../crates/kantoku-core" }
 tauri = { version = "2", features = [] }
 serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
 
 [features]
 # Enabled by `tauri build` so release bundles serve the embedded frontend.

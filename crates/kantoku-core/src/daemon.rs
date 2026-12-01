@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::active_agents::ActiveAgent;
+use crate::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use crate::app_state::{AppState, RunStarted};
 use crate::memory::MemoryStore;
 use crate::orchestrator::{InvestigationRequest, OrchestratorEvent, ProgressSink};
 use crate::process;
+use crate::runtime_log::RuntimeLogBuffer;
 use crate::settings::ExecutionMode;
 
 pub const LAUNCHD_LABEL: &str = "com.kantoku.daemon";
@@ -528,6 +529,93 @@ impl DaemonClient {
             other => Err(format!("unexpected daemon response: {other:?}")),
         }
     }
+}
+
+/// Background bridge that polls `kantokud.sock` (when present) and forwards
+/// live [`OrchestratorEvent`]s and active daemon agents to `sink` (the
+/// desktop app passes a sink that emits to the webview).
+pub fn spawn_event_bridge(
+    sink: Arc<dyn ProgressSink>,
+    state_dir: PathBuf,
+    runtime_logs: Arc<RuntimeLogBuffer>,
+    local_agents: Arc<ActiveAgentRegistry>,
+    daemon_agents: Arc<Mutex<Vec<ActiveAgent>>>,
+) {
+    std::thread::spawn(move || {
+        let client = DaemonClient::new(&state_dir);
+        let sock = socket_path(&state_dir);
+        let mut last_pid: Option<u32> = None;
+        let mut cursor: u64 = 0;
+        let mut last_daemon_agents: Vec<ActiveAgent> = Vec::new();
+        loop {
+            if sock.exists() {
+                match client.poll_events_with_agents(cursor) {
+                    Ok(polled) => {
+                        let (pid, events, active) = (polled.pid, polled.events, polled.active_agents);
+                        if last_pid != Some(pid) {
+                            last_pid = Some(pid);
+                            if cursor > 0 {
+                                cursor = 0;
+                                continue;
+                            }
+                        }
+                        if active != last_daemon_agents {
+                            last_daemon_agents = active.clone();
+                            if let Ok(mut g) = daemon_agents.lock() {
+                                *g = active.clone();
+                            }
+                            let mut merged = local_agents.list();
+                            merged.extend(active);
+                            sink.emit(&OrchestratorEvent::ActiveAgentsChanged { agents: merged });
+                        }
+                        for ev in events {
+                            cursor = cursor.max(ev.id);
+                            if let OrchestratorEvent::RuntimeLog { entry } = &ev.event {
+                                let scope = entry.agent_id.as_ref().map(|id| crate::runtime_log::LogScope {
+                                    agent_id: id.clone(),
+                                    agent_role: entry.agent_role.clone().unwrap_or_default(),
+                                    agent_label: entry.agent_label.clone().unwrap_or_default(),
+                                });
+                                runtime_logs.push_with_scope(
+                                    entry.level,
+                                    &entry.source,
+                                    &entry.message,
+                                    entry.elapsed_secs.map(std::time::Duration::from_secs_f64),
+                                    scope,
+                                );
+                            }
+                            sink.emit(&ev.event);
+                        }
+                    }
+                    Err(_) => {
+                        last_pid = None;
+                        if !last_daemon_agents.is_empty() {
+                            last_daemon_agents.clear();
+                            if let Ok(mut g) = daemon_agents.lock() {
+                                g.clear();
+                            }
+                            sink.emit(&OrchestratorEvent::ActiveAgentsChanged {
+                                agents: local_agents.list(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                last_pid = None;
+                cursor = 0;
+                if !last_daemon_agents.is_empty() {
+                    last_daemon_agents.clear();
+                    if let Ok(mut g) = daemon_agents.lock() {
+                        g.clear();
+                    }
+                    sink.emit(&OrchestratorEvent::ActiveAgentsChanged {
+                                agents: local_agents.list(),
+                            });
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------

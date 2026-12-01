@@ -4,14 +4,14 @@
 //! without a window.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::active_agents::{ActiveAgent, ActiveAgentRegistry};
 use crate::daemon::{self, DaemonClient, DaemonStatus};
-use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions};
+use crate::daihon::{DaihonClient, DaihonSnapshot, WatchOptions, WatchOutcome};
 use crate::llm::{build_brain_with_logger, OverseerBrain};
 use crate::memory::{MemoryStore, Plan, Project};
 use crate::notify::{parse_ntfy_reply, NtfyClient, NtfyMessage, NtfyReplyCommand};
@@ -21,9 +21,12 @@ use crate::orchestrator::{
     PendingQuestion, PlanDetails, ProgressSink, RunOutcome,
 };
 use crate::runtime_log::{RuntimeLogBuffer, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView};
+use crate::settings::{system_env, ExecutionMode, KantokuSettings, SettingsView, DAIHON_NTFY_TOPIC_ENV};
 use crate::workers::WorkerSet;
 
+/// Cloning is cheap and shares every piece of state (stores, registries and
+/// signals are behind `Arc`s), so background threads can hold their own handle.
+#[derive(Clone)]
 pub struct AppState {
     pub memory: Arc<Mutex<MemoryStore>>,
     /// Path of the SQLite file when file-backed (used to launch `--daemon`).
@@ -880,6 +883,118 @@ impl AppState {
             }
         });
         Ok(true)
+    }
+
+    /// Background poller that checks `ntfy` for phone replies whenever
+    /// `notify.enabled` is on AND there is an open question or
+    /// `review_pending` part.
+    pub fn spawn_ntfy_reply_poller(&self, sink: Arc<dyn ProgressSink>) {
+        let state = self.clone();
+        std::thread::spawn(move || {
+            let mut seen = HashSet::new();
+            let mut since_unix = chrono::Utc::now().timestamp().saturating_sub(5);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Ok(applied) = state.poll_ntfy_replies_once(since_unix, &mut seen, sink.clone()) {
+                    if applied > 0 {
+                        since_unix = chrono::Utc::now().timestamp().saturating_sub(2);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Run `daihon watch` for `project_root` (blocking), then reconcile the
+    /// active plan capabilities of every project rooted there.
+    pub fn run_daihon_watch(
+        &self,
+        project_root: &str,
+        scenario: Option<String>,
+        sink: Arc<dyn ProgressSink>,
+    ) -> Result<WatchOutcome, String> {
+        let settings = self.settings()?;
+        let binary = settings.daihon_binary;
+        let mut watch_env = Vec::new();
+        let notify_on = settings.notify.enabled && settings.notify.on_daihon_pass;
+        if notify_on {
+            if let Some(topic) = settings.notify.resolve_topic(&system_env) {
+                watch_env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
+            }
+        }
+        let root = crate::normalize_dir_path(project_root).unwrap_or_else(|| PathBuf::from(project_root));
+        let watch_started_at = chrono::Utc::now().to_rfc3339();
+        let outcome = DaihonClient::new(root.clone())
+            .with_binary(binary.clone())
+            .watch(&WatchOptions {
+                scenario,
+                dry_run_notify: !notify_on,
+                env: watch_env,
+            })
+            .map_err(err)?;
+
+        // Reconcile active plan capabilities for any project matching `project_root`.
+        if let Ok(fresh) = DaihonClient::new(root.clone()).with_binary(binary).snapshot() {
+            for p in self.reconcile_root_capabilities(&root, &fresh, Some(watch_started_at.as_str())) {
+                sink.emit(&OrchestratorEvent::PlanUpdated { plan: p });
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Recompute the capability checklist of the newest non-superseded plan of
+    /// every project whose root is `root`, against a fresh Daihon snapshot.
+    /// Returns the plans that were updated.
+    pub fn reconcile_root_capabilities(
+        &self,
+        root: &Path,
+        fresh: &DaihonSnapshot,
+        watch_started_at: Option<&str>,
+    ) -> Vec<Plan> {
+        let now = chrono::Utc::now().to_rfc3339();
+        self.memory
+            .lock()
+            .ok()
+            .map(|s| {
+                let mut changed = Vec::new();
+                if let Ok(projects) = s.list_projects() {
+                    for proj in projects {
+                        let matches_root = proj
+                            .root_path
+                            .as_deref()
+                            .and_then(crate::normalize_dir_path)
+                            .map(|p| p == root)
+                            .unwrap_or(false);
+                        if !matches_root {
+                            continue;
+                        }
+                        if let Ok(plans) = s.list_plans(&proj.id) {
+                            if let Some(p) = plans.into_iter().rev().find(|p| p.status != "superseded") {
+                                let mut d = PlanDetails::from_plan(&p);
+                                if d.capabilities.is_empty() {
+                                    continue;
+                                }
+                                let target_sid =
+                                    d.daihon_scenario_id.clone().or_else(|| d.target_scenario_id.clone());
+                                crate::orchestrator::capabilities::recompute_capability_statuses(
+                                    &mut d.capabilities,
+                                    &d.parts,
+                                    Some(fresh),
+                                    target_sid.as_deref(),
+                                    &now,
+                                    watch_started_at,
+                                );
+                                if s.set_plan_details(&p.id, &d.to_json()).is_ok() {
+                                    if let Ok(fresh_plan) = s.get_plan(&p.id) {
+                                        changed.push(fresh_plan);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                changed
+            })
+            .unwrap_or_default()
     }
 
     pub fn update_plan_capabilities(
