@@ -46,6 +46,10 @@ pub enum NoticeKind {
     Manual,
     /// 期限を過ぎた先行調査（6.1）。
     SpikeOverdue,
+    /// 先行調査が不可・条件つき可だった（6.1）。
+    SpikeResult,
+    /// 開発役が台本ディレクトリを書き換えた（修正ループ）。
+    ScriptGuard,
 }
 
 impl NoticeKind {
@@ -54,6 +58,8 @@ impl NoticeKind {
             NoticeKind::Stuck => "stuck",
             NoticeKind::Manual => "manual",
             NoticeKind::SpikeOverdue => "spike_overdue",
+            NoticeKind::SpikeResult => "spike_result",
+            NoticeKind::ScriptGuard => "script_guard",
         }
     }
 }

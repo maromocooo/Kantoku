@@ -5,6 +5,8 @@
 //! kantoku notify --root REPO --test
 //! kantoku manual --root REPO [--json] [--notify]
 //! kantoku spike list --root REPO [--json] [--notify]
+//! kantoku spike run --root REPO [SPIKE] [--force] [--json]     (agents.rs)
+//! kantoku rehearse / kantoku fix                               (agents.rs)
 //! kantoku judge --root REPO [--use local|off|cmd:<COMMAND>] [--json]
 //! kantoku judge log --root REPO [--json] [--compare A B]
 //! ```
@@ -35,6 +37,12 @@ pub(crate) enum ExtraCommand {
     },
     /// Show or switch the judge model, or summarize its log.
     Judge(JudgeArgs),
+    /// Yakusha's rehearsal: play a persona and try to reach a scenario's goal
+    /// without being shown the steps (needs a strong model).
+    Rehearse(crate::agents::RehearseArgs),
+    /// The fix loop: file a task from the failing checks, let the developer
+    /// agent work on it, re-run the watch, up to --max-retries times.
+    Fix(crate::agents::FixArgs),
 }
 
 #[derive(Debug, Args)]
@@ -64,6 +72,9 @@ pub(crate) struct ManualArgs {
 pub(crate) enum SpikeCommand {
     /// Question, deadline, result and waiting scenarios of each spike.
     List(SpikeListArgs),
+    /// Run a spike with the strong model and record go / conditional / no-go
+    /// with its evidence (default: the spike to settle first).
+    Run(crate::agents::SpikeRunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -109,8 +120,13 @@ pub(crate) struct JudgeLogArgs {
     compare: Option<Vec<String>>,
 }
 
-pub(crate) fn run(cmd: ExtraCommand, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub(crate) fn run(cmd: ExtraCommand, deps: &crate::CliDeps, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let result = match cmd {
+        ExtraCommand::Rehearse(a) => crate::agents::run_rehearse(&a, deps, out, err),
+        ExtraCommand::Fix(a) => crate::agents::run_fix(&a, deps, out, err),
+        ExtraCommand::Spike {
+            action: SpikeCommand::Run(a),
+        } => crate::agents::run_spike(&a, deps, out, err),
         ExtraCommand::Notify(a) => run_notify(&a, out),
         ExtraCommand::Manual(a) => run_manual(&a, out),
         ExtraCommand::Spike {
@@ -134,7 +150,7 @@ pub(crate) fn run(cmd: ExtraCommand, out: &mut dyn Write, err: &mut dyn Write) -
     }
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Usage(String),
     Failed(String),
 }
@@ -145,9 +161,9 @@ impl From<String> for Failure {
     }
 }
 
-type CmdResult = Result<i32, Failure>;
+pub(crate) type CmdResult = Result<i32, Failure>;
 
-fn print_json(out: &mut dyn Write, v: &serde_json::Value) {
+pub(crate) fn print_json(out: &mut dyn Write, v: &serde_json::Value) {
     let _ = writeln!(
         out,
         "{}",
@@ -156,7 +172,7 @@ fn print_json(out: &mut dyn Write, v: &serde_json::Value) {
 }
 
 /// `--root` を絶対パスにする（表示とファイルの置き場所をはっきりさせる）。
-fn check_root(root: &Path) -> Result<PathBuf, Failure> {
+pub(crate) fn check_root(root: &Path) -> Result<PathBuf, Failure> {
     if root.is_dir() {
         Ok(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
     } else {

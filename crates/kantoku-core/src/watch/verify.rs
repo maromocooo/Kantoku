@@ -40,10 +40,11 @@ use kantoku_judge::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::runner::{CheckOutcome, CheckResult, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest};
+use super::runner::{CheckOutcome, CheckResult, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest};
 use super::strong::{StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
 use super::{WatchRunner, WatchVerdict};
 use crate::process::{self, CommandSpec};
+use crate::workers::WorkerRunner;
 
 /// Name recorded in reports for this runner.
 pub const CORE_RUNNER: &str = "daihon-core";
@@ -59,6 +60,12 @@ pub struct CoreWatchRunner {
     judge: Option<(Arc<dyn Judge>, bool, Thresholds)>,
     script_timeout: Duration,
     escalate_unrunnable: bool,
+    /// Yakusha (an agent CLI) and its timeout, for the rehearsal after the checks.
+    rehearser: Option<(Arc<dyn WorkerRunner>, Duration)>,
+    /// `Some(on)` overrides `.kantoku/rehearse.json` (`kantoku watch --rehearse`).
+    auto_rehearse: Option<bool>,
+    /// Raise stuck notices for checks that keep failing (`.kantoku/notices.json`).
+    stuck_notices: bool,
 }
 
 impl Default for CoreWatchRunner {
@@ -75,7 +82,32 @@ impl CoreWatchRunner {
             judge: None,
             script_timeout: Duration::from_secs(300),
             escalate_unrunnable: false,
+            rehearser: None,
+            auto_rehearse: None,
+            stuck_notices: true,
         }
+    }
+
+    /// The agent CLI that plays Yakusha in the rehearsal after the checks.
+    /// Rehearsals run only when turned on ([`Self::auto_rehearse`] or
+    /// `.kantoku/rehearse.json`) and never with `--no-model`.
+    pub fn with_rehearser(mut self, runner: Arc<dyn WorkerRunner>, timeout: Duration) -> Self {
+        self.rehearser = Some((runner, timeout));
+        self
+    }
+
+    /// `Some(true)`: rehearse after the checks (`kantoku watch --rehearse`);
+    /// `None`: as `.kantoku/rehearse.json` says (default off).
+    pub fn auto_rehearse(mut self, on: Option<bool>) -> Self {
+        self.auto_rehearse = on;
+        self
+    }
+
+    /// Turn the stuck notices of the watch off (default on; they still obey
+    /// `.kantoku/notices.json`).
+    pub fn stuck_notices(mut self, on: bool) -> Self {
+        self.stuck_notices = on;
+        self
     }
 
     /// `--no-model`: call neither judge models nor the strong model.
@@ -237,9 +269,10 @@ impl CoreWatchRunner {
             },
         };
         let targets = run.select(&project, req.scenario)?;
-        for sid in targets {
-            run.verify_scenario(&mut project, &sid);
+        for sid in &targets {
+            run.verify_scenario(&mut project, sid);
         }
+        run.after_checks(&mut project, &targets);
         let head = git(req.root, &["rev-parse", "HEAD"]);
         if head.is_some() {
             let _ = std::fs::create_dir_all(req.state_dir.join("watch"));
@@ -273,6 +306,8 @@ impl CoreWatchRunner {
             })
             .collect();
         details.extend(s.not_verified.iter().map(|n| format!("{}: 確かめていない — {}", n.scenario, n.reason)));
+        details.extend(s.rehearsals.iter().map(|r| format!("通し稽古 {}: {} — {}", r.scenario, r.outcome, r.summary)));
+        details.extend(s.stuck_notices.iter().cloned());
         details.extend(notes);
         let mut out = RunnerOutput::new(verdict, headline).with_details(details.join("\n"));
         out.verify = Some(s);
@@ -283,6 +318,89 @@ impl CoreWatchRunner {
 impl Run<'_> {
     fn note(&self, line: &str) {
         (self.progress)(line);
+    }
+
+    /// Post-processing after the checks: stuck notices for checks that keep
+    /// failing, then (when turned on) one Yakusha rehearsal per scenario whose
+    /// auto checks all passed (`rehearsal_due`).
+    fn after_checks(&mut self, project: &mut Project, targets: &[String]) {
+        if project.reload().is_err() {
+            return;
+        }
+        if self.runner.stuck_notices && project.script.version == Version::V2 {
+            let cfg = crate::notice::NoticeConfig::load_for_root(self.root);
+            let now = chrono::Local::now().fixed_offset();
+            let failed: Vec<CheckOutcome> =
+                self.summary.checks.iter().filter(|c| c.result == CheckResult::Failed).cloned().collect();
+            for c in &failed {
+                match crate::agent_runs::stuck_link::raise_for_watch(self.root, project, c, &cfg, now) {
+                    Some(Ok(crate::notice::stuck::RaiseOutcome::Sent { receipt, finding })) => {
+                        let line = format!(
+                            "{}/{}: 落ち続けているため詰まりの知らせを出した（{}{}）",
+                            c.scenario,
+                            c.check,
+                            receipt.location,
+                            finding.map(|f| format!("、sakka consult --finding {f}")).unwrap_or_default()
+                        );
+                        self.note(&line);
+                        self.summary.stuck_notices.push(line);
+                    }
+                    Some(Ok(_)) | None => {}
+                    Some(Err(e)) => self.summary.stuck_notices.push(format!("{}/{}: 知らせを出せない: {e}", c.scenario, c.check)),
+                }
+            }
+            let _ = project.reload();
+        }
+        let Some((yakusha, timeout)) = self.runner.rehearser.clone() else { return };
+        if self.runner.no_model || project.script.version != Version::V2 {
+            return;
+        }
+        let on = self
+            .runner
+            .auto_rehearse
+            .unwrap_or_else(|| crate::agent_runs::rehearse::RehearseConfig::load_for_root(self.root).auto);
+        if !on {
+            return;
+        }
+        let report = daihon_core::status_report(&project.script);
+        for sid in targets {
+            let Some(view) = report.scenario(sid) else { continue };
+            if !view.rehearsal_due {
+                continue;
+            }
+            self.note(&format!("{sid}: auto が全部通ったので、Yakusha が通し稽古をします"));
+            let opts = crate::agent_runs::rehearse::RehearseOptions {
+                scenario: sid.clone(),
+                persona: None,
+                force: false,
+                timeout,
+            };
+            let note = match crate::agent_runs::rehearse::rehearse(self.root, yakusha.as_ref(), &opts) {
+                Ok(crate::agent_runs::rehearse::RehearseResult::Recorded(r)) => {
+                    self.summary.model_calls += 1;
+                    RehearsalNote {
+                        scenario: sid.clone(),
+                        outcome: serde_json::to_value(r.outcome).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+                        rehearsal: Some(r.rehearsal.clone()),
+                        findings: r.findings.iter().map(|f| f.id.clone()).collect(),
+                        summary: r.summary.clone(),
+                    }
+                }
+                Ok(crate::agent_runs::rehearse::RehearseResult::Refused { unmet, .. }) => RehearsalNote {
+                    scenario: sid.clone(),
+                    outcome: "refused".into(),
+                    rehearsal: None,
+                    findings: Vec::new(),
+                    summary: unmet.iter().map(|u| format!("{}（{}）", u.reason, u.next)).collect::<Vec<_>>().join(" / "),
+                },
+                Err(e) => {
+                    self.summary.model_calls += 1;
+                    RehearsalNote { scenario: sid.clone(), outcome: "error".into(), rehearsal: None, findings: Vec::new(), summary: e }
+                }
+            };
+            self.note(&format!("{sid}: 通し稽古 {} — {}", note.outcome, note.summary));
+            self.summary.rehearsals.push(note);
+        }
     }
 
     /// Scenarios to verify (in list order). A scenario named with
