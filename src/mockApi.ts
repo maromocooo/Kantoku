@@ -117,7 +117,6 @@ export function defaultSettings(): KantokuSettings {
       timeout_secs: 1800,
     },
     execution_mode: "in_app",
-    daihon_binary: "daihon",
     daihon_watch_after_plan: false,
     daihon_auto_sync: true,
     max_course_corrections: 2,

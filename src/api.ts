@@ -659,7 +659,6 @@ export interface KantokuSettings {
   workers: WorkerSettings;
   /** Where autonomous plan runs execute (`in_app` vs background `daemon`). */
   execution_mode: ExecutionMode;
-  daihon_binary: string;
   daihon_watch_after_plan: boolean;
   /** Initialise Daihon and register approved plans as scenarios / togaki automatically. */
   daihon_auto_sync: boolean;

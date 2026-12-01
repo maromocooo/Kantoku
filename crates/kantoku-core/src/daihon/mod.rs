@@ -1,14 +1,13 @@
 //! Bridge to Daihon, the scenario-driven development harness.
 //!
-//! [`DaihonClient::snapshot`] prefers `daihon status --json` (authoritative
-//! for computed fields such as drift and blocked-by-parent) and enriches it
-//! with step / check detail read from the script. When the CLI is not
-//! installed or fails, the same snapshot is rebuilt from the files alone
-//! (the script, `.daihon/NEXT_TASK.md`, `.daihon/runs/*.json`).
+//! [`DaihonClient::snapshot`] reads the script (v1 `scenarios/*.md` or v2
+//! `daihon/`) through Daihon's shared crate `daihon-core` ([`script`]) —
+//! statuses, steps, checks and their evidence — plus what older Daihon
+//! versions left in the v1 state directory (`.daihon/NEXT_TASK.md`,
+//! `.daihon/runs/*.json`). Checks people verified are recorded through
+//! daihon-core too ([`DaihonClient::mark_check`], `by: human`).
 //!
-//! The script itself (v1 `scenarios/*.md` or v2 `daihon/`) is read only
-//! through Daihon's shared crate `daihon-core` ([`script`]); Kantoku has no
-//! parser of its own.
+//! Kantoku never runs the `daihon` executable and has no parser of its own.
 
 mod next_task;
 pub mod script;
@@ -25,10 +24,7 @@ pub use sync::{
 };
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,21 +37,11 @@ pub enum DaihonError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("failed to launch `{binary}`: {source}")]
-    Spawn {
-        binary: String,
-        source: std::io::Error,
-    },
-    #[error("`daihon {command}` exited with {code:?}: {stderr}")]
-    CommandFailed {
-        command: String,
-        code: Option<i32>,
-        stderr: String,
-    },
-    #[error("`daihon {command}` timed out after {secs}s")]
-    Timeout { command: String, secs: u64 },
-    #[error("cannot parse daihon output: {0}")]
+    #[error("{0}")]
     Parse(String),
+    /// The scenario file Kantoku just wrote does not pass Daihon's format check.
+    #[error("invalid scenario file: {0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, DaihonError>;
@@ -263,6 +249,7 @@ pub struct RunRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotSource {
+    /// Only in snapshots saved by older versions (`daihon status --json`).
     Cli,
     Files,
 }
@@ -278,10 +265,11 @@ pub struct DaihonSnapshot {
     pub latest_runs: Vec<RunRecord>,
     pub drift_warnings: Vec<DriftWarning>,
     /// Scenario IDs that are `pending` or modified more recently than their
-    /// last watch check (so background `daihon watch` should refresh them).
+    /// last watch check (so the background watch should refresh them).
     #[serde(default)]
     pub stale_scenarios: Vec<String>,
-    /// Why the CLI path was not used, when the snapshot fell back to files.
+    /// Older versions: why the `daihon` CLI was not used (always `None` now).
+    #[serde(default)]
     pub cli_error: Option<String>,
     pub captured_at: String,
 }
@@ -305,69 +293,35 @@ impl DaihonSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// CLI JSON (`daihon status --json`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-struct CliStatusEntry {
-    id: String,
-    kind: Option<String>,
-    parent: Option<String>,
-    blocked_by_parent: Option<String>,
-    priority: Option<String>,
-    status: Option<String>,
-    title: Option<String>,
-    passed_steps: u32,
-    total_steps: u32,
-    stopped_step: Option<u32>,
-    failed_check: Option<String>,
-    drift: Option<DriftInfo>,
-    last_checked_at: Option<String>,
-    last_checked_by: Option<String>,
-    path: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
+/// Kept for compatibility with saved settings and older callers: every mode
+/// reads the files through daihon-core now (the `daihon` CLI is not used).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotMode {
-    /// Try the CLI, fall back to files on any CLI failure.
     #[default]
     Auto,
     CliOnly,
     FilesOnly,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchOptions {
-    pub scenario: Option<String>,
-    pub dry_run_notify: bool,
-    /// Optional environment variables forwarded to `daihon watch` (e.g. `DAIHON_NTFY_TOPIC`).
-    #[serde(default)]
-    pub env: Vec<(String, String)>,
-}
-
+/// What [`DaihonClient::mark_check`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchOutcome {
-    pub success: bool,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    /// Run records written by this watch invocation.
-    pub new_runs: Vec<RunRecord>,
+pub struct CheckMarked {
+    pub scenario_id: String,
+    pub check_id: String,
+    pub passed: bool,
+    /// The scenario's status after the record.
+    pub new_status: String,
+    /// One line for people (`updated demo / s1-c2 -> [x] (passed)`).
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct DaihonClient {
     project_root: PathBuf,
-    binary: PathBuf,
-    mode: SnapshotMode,
-    status_timeout: Duration,
-    watch_timeout: Duration,
 }
 
 impl DaihonClient {
@@ -377,29 +331,11 @@ impl DaihonClient {
             .to_str()
             .and_then(crate::normalize_dir_path)
             .unwrap_or(raw);
-        Self {
-            project_root,
-            binary: PathBuf::from("daihon"),
-            mode: SnapshotMode::Auto,
-            status_timeout: Duration::from_secs(20),
-            watch_timeout: Duration::from_secs(900),
-        }
+        Self { project_root }
     }
 
-    /// Use a specific `daihon` executable (tests point this at a mock).
-    pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
-        self.binary = binary.into();
-        self
-    }
-
-    pub fn with_mode(mut self, mode: SnapshotMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    pub fn with_timeouts(mut self, status: Duration, watch: Duration) -> Self {
-        self.status_timeout = status;
-        self.watch_timeout = watch;
+    /// No-op kept for older callers (every mode reads the files).
+    pub fn with_mode(self, _mode: SnapshotMode) -> Self {
         self
     }
 
@@ -415,252 +351,23 @@ impl DaihonClient {
         }
     }
 
-    fn run_cli(&self, args: &[&str], timeout: Duration) -> Result<CommandOutput> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("--workdir")
-            .arg(&self.project_root)
-            .args(args)
-            .current_dir(&self.project_root);
-        run_with_timeout(cmd, timeout, &self.binary.to_string_lossy(), &args.join(" "))
-    }
-
-    /// Raw `daihon status --json`, merged with parsed scenario files.
-    pub fn snapshot_from_cli(&self) -> Result<DaihonSnapshot> {
-        self.check_root()?;
-        let out = self.run_cli(&["status", "--json"], self.status_timeout)?;
-        if out.code != Some(0) {
-            return Err(DaihonError::CommandFailed {
-                command: "status --json".into(),
-                code: out.code,
-                stderr: out.stderr,
-            });
-        }
-        let entries: Vec<CliStatusEntry> = serde_json::from_str(out.stdout.trim())
-            .map_err(|e| DaihonError::Parse(format!("status --json: {e}")))?;
-
-        let files = read_scenarios(&self.project_root)?;
-        let mut by_id: BTreeMap<String, ScenarioState> =
-            files.into_iter().map(|s| (s.id.clone(), s)).collect();
-        let mut scenarios = Vec::new();
-        for e in entries {
-            let mut s = by_id.remove(&e.id).unwrap_or_else(|| ScenarioState {
-                id: e.id.clone(),
-                title: e.id.clone(),
-                kind: ScenarioKind::Scenario,
-                parent: None,
-                blocked_by_parent: None,
-                priority: "P9".into(),
-                status: "pending".into(),
-                summary: None,
-                tags: Vec::new(),
-                path: None,
-                passed_steps: 0,
-                total_steps: 0,
-                stopped_step: None,
-                failed_check: None,
-                drift: None,
-                last_checked_at: None,
-                last_checked_by: None,
-                steps: Vec::new(),
-            });
-            // CLI values are authoritative for computed fields.
-            if let Some(t) = e.title {
-                s.title = t;
-            }
-            s.kind = match e.kind.as_deref() {
-                Some("togaki") => ScenarioKind::Togaki,
-                Some(_) => ScenarioKind::Scenario,
-                None => s.kind,
-            };
-            s.parent = e.parent.or(s.parent);
-            s.blocked_by_parent = e.blocked_by_parent;
-            if let Some(p) = e.priority {
-                s.priority = p;
-            }
-            if let Some(st) = e.status {
-                s.status = st;
-            }
-            s.passed_steps = e.passed_steps;
-            s.total_steps = e.total_steps.max(s.steps.len() as u32);
-            s.stopped_step = e.stopped_step;
-            s.failed_check = e.failed_check;
-            s.drift = e.drift;
-            s.last_checked_at = e.last_checked_at.or(s.last_checked_at);
-            s.last_checked_by = e.last_checked_by.or(s.last_checked_by);
-            s.path = e.path.or(s.path);
-            scenarios.push(s);
-        }
-        // Files the CLI did not report (e.g. newly added) are kept, not dropped.
-        scenarios.extend(by_id.into_values());
-        let scenarios = order_scenarios(scenarios);
-
-        let runs = read_runs(&self.project_root)?;
-        Ok(assemble(
-            &self.project_root,
-            SnapshotSource::Cli,
-            scenarios,
-            read_next_task(&self.project_root)?,
-            runs,
-            None,
-        ))
-    }
-
     /// Snapshot built purely from files under the project root.
     pub fn snapshot_from_files(&self) -> Result<DaihonSnapshot> {
         self.check_root()?;
         snapshot_from_files(&self.project_root, None)
     }
 
+    /// The script as it is now (through daihon-core).
     pub fn snapshot(&self) -> Result<DaihonSnapshot> {
-        match self.mode {
-            SnapshotMode::CliOnly => self.snapshot_from_cli(),
-            SnapshotMode::FilesOnly => self.snapshot_from_files(),
-            // `daihon status --json` of a v2 script has another shape; the
-            // files (read by daihon-core) carry everything for v2.
-            SnapshotMode::Auto if script::is_v2(&self.project_root) => self.snapshot_from_files(),
-            SnapshotMode::Auto => match self.snapshot_from_cli() {
-                Ok(s) => Ok(s),
-                Err(DaihonError::MissingRoot(p)) => Err(DaihonError::MissingRoot(p)),
-                Err(e) => snapshot_from_files(&self.project_root, Some(e.to_string())),
-            },
-        }
+        self.snapshot_from_files()
     }
 
-    /// Run `daihon watch` (a separate watcher agent verifies scenarios) and
-    /// return the run records it produced.
-    pub fn watch(&self, opts: &WatchOptions) -> Result<WatchOutcome> {
-        self.watch_with_progress(opts, &mut |_| {})
-    }
-
-    /// Like [`Self::watch`], streaming periodic heartbeats and stderr lines
-    /// while the watcher agent runs so the UI can show live progress.
-    pub fn watch_with_progress(
-        &self,
-        opts: &WatchOptions,
-        on_progress: &mut dyn FnMut(crate::process::ProcessProgress),
-    ) -> Result<WatchOutcome> {
+    /// Record a check people verified (primarily `[manual]` checks) through
+    /// daihon-core with `by: human`: v1 is written back into the scenario
+    /// file (minimal diff), v2 into `state/scenarios/<id>.json`.
+    pub fn mark_check(&self, scenario_id: &str, check_id: &str, passed: bool, reason: Option<&str>) -> Result<CheckMarked> {
         self.check_root()?;
-        let before: HashSet<String> = run_file_names(&self.project_root)?.into_iter().collect();
-        let mut spec = crate::process::CommandSpec::new(self.binary.to_string_lossy().into_owned())
-            .arg("--workdir")
-            .arg(self.project_root.to_string_lossy().into_owned())
-            .arg("watch")
-            .cwd(&self.project_root);
-        let mut display_args = vec!["watch"];
-        if let Some(id) = opts.scenario.as_deref() {
-            spec = spec.arg("--scenario").arg(id);
-            display_args.push("--scenario");
-            display_args.push(id);
-        }
-        if opts.dry_run_notify {
-            spec = spec.arg("--dry-run-notify");
-            display_args.push("--dry-run-notify");
-        }
-        for (k, v) in &opts.env {
-            spec = spec.env(k, v);
-        }
-        let out = crate::process::run_with_progress(
-            &spec,
-            self.watch_timeout,
-            Some(Duration::from_secs(15)),
-            on_progress,
-        )
-        .map_err(|e| match e {
-            crate::process::ProcessError::Spawn { program, source } => DaihonError::Spawn {
-                binary: program,
-                source,
-            },
-        })?;
-        if out.timed_out {
-            return Err(DaihonError::Timeout {
-                command: display_args.join(" "),
-                secs: self.watch_timeout.as_secs(),
-            });
-        }
-        let new_runs = read_runs(&self.project_root)?
-            .into_iter()
-            .filter(|(name, _)| !before.contains(name))
-            .map(|(_, r)| r)
-            .collect();
-        Ok(WatchOutcome {
-            success: out.exit_code == Some(0),
-            exit_code: out.exit_code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-            new_runs,
-        })
-    }
-
-    /// Update a check item's state (primarily `[manual]` checks verified by the
-    /// user) via `daihon check <scenario_id> <check_id> --pass|--fail`.
-    /// Falls back to updating the scenario markdown file directly in
-    /// `SnapshotMode::FilesOnly` or when the `daihon` CLI binary is unavailable.
-    pub fn mark_check(
-        &self,
-        scenario_id: &str,
-        check_id: &str,
-        passed: bool,
-        reason: Option<&str>,
-        dry_run_notify: bool,
-        env: &[(String, String)],
-    ) -> Result<WatchOutcome> {
-        self.check_root()?;
-        if self.mode == SnapshotMode::FilesOnly {
-            return mark_check_in_files(&self.project_root, scenario_id, check_id, passed, reason);
-        }
-        let mut spec = crate::process::CommandSpec::new(self.binary.to_string_lossy().into_owned())
-            .arg("--workdir")
-            .arg(self.project_root.to_string_lossy().into_owned())
-            .arg("check")
-            .arg(scenario_id)
-            .arg(check_id)
-            .arg(if passed { "--pass" } else { "--fail" })
-            .cwd(&self.project_root);
-        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-            spec = spec.arg("--reason").arg(r);
-        }
-        if dry_run_notify {
-            spec = spec.arg("--dry-run-notify");
-        }
-        for (k, v) in env {
-            spec = spec.env(k, v);
-        }
-        let out = match crate::process::run_with_progress(&spec, self.status_timeout, None, &mut |_| {}) {
-            Ok(out) => out,
-            Err(crate::process::ProcessError::Spawn { program, source }) => {
-                if self.mode == SnapshotMode::Auto {
-                    return mark_check_in_files(&self.project_root, scenario_id, check_id, passed, reason);
-                }
-                return Err(DaihonError::Spawn {
-                    binary: program,
-                    source,
-                });
-            }
-        };
-        if out.timed_out {
-            return Err(DaihonError::Timeout {
-                command: format!("check {scenario_id} {check_id}"),
-                secs: self.status_timeout.as_secs(),
-            });
-        }
-        if out.exit_code != Some(0) {
-            return Err(DaihonError::CommandFailed {
-                command: format!("check {scenario_id} {check_id}"),
-                code: out.exit_code,
-                stderr: if out.stderr.trim().is_empty() {
-                    out.stdout.trim().to_string()
-                } else {
-                    out.stderr.trim().to_string()
-                },
-            });
-        }
-        Ok(WatchOutcome {
-            success: true,
-            exit_code: out.exit_code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-            new_runs: vec![],
-        })
+        mark_check_in_files(&self.project_root, scenario_id, check_id, passed, reason)
     }
 }
 
@@ -672,7 +379,7 @@ fn mark_check_in_files(
     check_id: &str,
     passed: bool,
     reason: Option<&str>,
-) -> Result<WatchOutcome> {
+) -> Result<CheckMarked> {
     use daihon_core::{By, CheckRecord, RecordState};
     let mut project = script::open_project(root)?
         .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` not found (no Daihon script)")))?;
@@ -697,12 +404,12 @@ fn mark_check_in_files(
         .map(|s| s.status)
         .unwrap_or_default();
     let new_box = if passed { "[x]" } else { "[!]" };
-    Ok(WatchOutcome {
-        success: true,
-        exit_code: Some(0),
-        stdout: format!("updated {scenario_id} / {check_id} -> {new_box} ({new_status})"),
-        stderr: String::new(),
-        new_runs: vec![],
+    Ok(CheckMarked {
+        scenario_id: scenario_id.to_string(),
+        check_id: check_id.to_string(),
+        passed,
+        message: format!("updated {scenario_id} / {check_id} -> {new_box} ({new_status})"),
+        new_status,
     })
 }
 
@@ -855,7 +562,7 @@ fn scenario_file_modified_after_check(s: &ScenarioState) -> bool {
         return false;
     };
     let mtime_dt: chrono::DateTime<chrono::Utc> = mtime.into();
-    // Allow 2 seconds of slack for `daihon watch` writing the scenario file itself.
+    // Allow 2 seconds of slack for the watch writing the scenario file itself.
     mtime_dt > checked.with_timezone(&chrono::Utc) + chrono::Duration::seconds(2)
 }
 
@@ -925,71 +632,6 @@ fn assemble(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Process helper
-// ---------------------------------------------------------------------------
-
-struct CommandOutput {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-fn run_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-    binary: &str,
-    command: &str,
-) -> Result<CommandOutput> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| DaihonError::Spawn {
-            binary: binary.to_string(),
-            source,
-        })?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(DaihonError::Timeout {
-                    command: command.to_string(),
-                    secs: timeout.as_secs(),
-                });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(source) => {
-                return Err(DaihonError::Spawn {
-                    binary: binary.to_string(),
-                    source,
-                })
-            }
-        }
-    };
-    Ok(CommandOutput {
-        code: status.code(),
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,17 +691,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_binary_falls_back_to_files_in_auto_mode() {
+    fn snapshots_never_need_the_daihon_binary() {
         let dir = tempfile::tempdir().unwrap();
-        let client = DaihonClient::new(dir.path()).with_binary("/nonexistent/daihon-bin");
-        let snap = client.snapshot().unwrap();
-        assert_eq!(snap.source, SnapshotSource::Files);
-        assert!(snap.cli_error.is_some());
-        assert!(snap.scenarios.is_empty());
-        assert!(matches!(
-            client.clone().with_mode(SnapshotMode::CliOnly).snapshot(),
-            Err(DaihonError::Spawn { .. })
-        ));
+        for mode in [SnapshotMode::Auto, SnapshotMode::CliOnly, SnapshotMode::FilesOnly] {
+            let snap = DaihonClient::new(dir.path()).with_mode(mode).snapshot().unwrap();
+            assert_eq!(snap.source, SnapshotSource::Files);
+            assert!(snap.cli_error.is_none());
+            assert!(snap.scenarios.is_empty());
+        }
     }
 
     #[test]
@@ -1117,10 +756,9 @@ mod tests {
 
         let client = DaihonClient::new(dir.path()).with_mode(SnapshotMode::FilesOnly);
         // Mark NG with reason first
-        let ng = client
-            .mark_check("demo-s", "s1-c2", false, Some("Shift_JISで化けた"), true, &[])
-            .unwrap();
-        assert!(ng.success);
+        let ng = client.mark_check("demo-s", "s1-c2", false, Some("Shift_JISで化けた")).unwrap();
+        assert!(!ng.passed);
+        assert_eq!(ng.new_status, "failed");
         let snap_ng = client.snapshot().unwrap();
         assert_eq!(snap_ng.scenarios[0].status, "failed");
         assert_eq!(snap_ng.scenarios[0].steps[0].checks[1].state, CheckState::Failed);
@@ -1130,8 +768,8 @@ mod tests {
         );
 
         // Now mark OK -> scenario becomes passed and old reason is removed
-        let ok = client.mark_check("demo-s", "s1-c2", true, None, true, &[]).unwrap();
-        assert!(ok.success);
+        let ok = client.mark_check("demo-s", "s1-c2", true, None).unwrap();
+        assert!(ok.passed);
         let snap_ok = client.snapshot().unwrap();
         assert_eq!(snap_ok.scenarios[0].status, "passed");
         assert_eq!(snap_ok.scenarios[0].steps[0].checks[1].state, CheckState::Passed);

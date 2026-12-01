@@ -405,7 +405,6 @@ export default function SettingsScreen({ api, onSaved }: Props) {
         brain,
         workers,
         execution_mode: draft.execution_mode ?? "in_app",
-        daihon_binary: draft.daihon_binary,
         daihon_watch_after_plan: draft.daihon_watch_after_plan,
         daihon_auto_sync: draft.daihon_auto_sync,
         max_course_corrections: draft.max_course_corrections,
@@ -1054,14 +1053,10 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           <Workflow size={16} aria-hidden="true" />
           <div>
             <h3>Daihon</h3>
-            <p className="muted">シナリオ駆動の開発ハーネスとの連携設定です。</p>
+            <p className="muted">台本（シナリオ）との連携設定です。台本は daihon-core で直接読み書きするので、daihon コマンドは要りません。</p>
           </div>
         </header>
         <div className="form-grid">
-          <label className="wide">
-            <span>daihon コマンドのパス</span>
-            <input aria-label="daihon コマンドのパス" value={draft.daihon_binary} onChange={(e) => setTop({ daihon_binary: e.target.value })} />
-          </label>
           <label>
             <span>軌道修正の上限回数</span>
             <input
@@ -1091,7 +1086,7 @@ export default function SettingsScreen({ api, onSaved }: Props) {
           プラン承認時に Daihon を自動初期化・台本（シナリオ／ト書き）へ自動登録する
         </label>
         <p className="muted check-hint">
-          既存の .daihon.toml やシナリオファイルは変更しません。オンのときは daihon register を別途実行する必要はありません。
+          既存の .daihon.toml やシナリオファイルは変更しません。v2 の台本（daihon/）には足さず、合うシナリオがあれば紐づけるだけです（シナリオは sakka で書きます）。
         </p>
         <label className="check-row">
           <input

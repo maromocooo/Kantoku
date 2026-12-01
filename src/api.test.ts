@@ -73,7 +73,7 @@ describe("Tauri IPC contract", () => {
     await tauriApi.clearRuntimeLogs();
     await tauriApi.getActiveAgents();
     await tauriApi.getSettings();
-    await tauriApi.updateSettings({ daihon_binary: "d" });
+    await tauriApi.updateSettings({ max_course_corrections: 3 });
     await tauriApi.listAvailableModels();
     await tauriApi.getDaemonStatus();
     await tauriApi.installDaemon();
@@ -151,7 +151,7 @@ describe("Tauri IPC contract", () => {
     expect(args.record_term).toHaveProperty("input.term", "t");
     expect(args.run_daihon_watch).toEqual({ projectRoot: "/r", scenario: "s" });
     expect(args.get_context_graph).toEqual({ filter: { keyword: "x" } });
-    expect(args.update_settings).toEqual({ patch: { daihon_binary: "d" } });
+    expect(args.update_settings).toEqual({ patch: { max_course_corrections: 3 } });
     expect(args.list_plans).toEqual({ projectId: "pid" });
   });
 

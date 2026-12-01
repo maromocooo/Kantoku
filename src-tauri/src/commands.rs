@@ -440,10 +440,9 @@ pub fn list_terms(state: State<'_, AppState>, project_id: Option<String>) -> Res
 
 #[tauri::command]
 pub async fn get_daihon_snapshot(app: AppHandle, project_root: String) -> Result<DaihonSnapshot, String> {
-    use tauri::Manager;
-    let binary = app.state::<AppState>().settings()?.daihon_binary;
+    let _ = app;
     let root = kantoku_core::normalize_dir_path(&project_root).unwrap_or_else(|| PathBuf::from(&project_root));
-    blocking(move || DaihonClient::new(root).with_binary(binary).snapshot().map_err(err)).await
+    blocking(move || DaihonClient::new(root).snapshot().map_err(err)).await
 }
 
 #[tauri::command]

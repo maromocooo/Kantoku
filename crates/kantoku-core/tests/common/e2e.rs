@@ -1,6 +1,7 @@
 //! Fixtures for orchestration E2E tests: a git project with a Daihon
-//! scenario, mock `claude` / `codex` / `agy` / `daihon` executables (real
-//! processes) and a scripted plan for a tiny `greet.sh` CLI.
+//! scenario, mock `claude` / `codex` / `agy` executables (real processes), a
+//! stand-in for the watch ([`GreetWatchRunner`]) and a scripted plan for a
+//! tiny `greet.sh` CLI.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,55 +135,6 @@ exit 0
     )
 }
 
-/// `daihon --workdir <root> status --json` reports a drifting scenario while
-/// the off-track file exists; `watch` writes a passing run record (or fails
-/// once first when `$BIN/daihon_fail_once` is planted).
-fn daihon_script(bin: &Path, log: &Path) -> String {
-    format!(
-        r##"BIN='{bin}'
-LOG='{log}.daihon'
-root="$2"
-echo "daihon $*" >> "$LOG"
-case "$3" in
-  status)
-    if [ -f "$root/unrelated/side_quest.txt" ]; then
-      DRIFT='{{"scenario_id":"greet-cli","is_drifting":true,"consecutive_same_stop":3,"code_changes_without_progress":2,"stopped_step":1,"stopped_check":"s1-c1","reason":"3 回連続で Step 1 (s1-c1) に停止しています"}}'
-    else
-      DRIFT=null
-    fi
-    if [ -f "$root/.daihon/runs/20991231-000000-000-greet-cli.json" ]; then
-      cat <<EOF
-[{{"id":"greet-cli","kind":"scenario","parent":null,"blocked_by_parent":null,"priority":"P0","status":"passed","title":"名前を渡すと挨拶を返す CLI を使える","passed_steps":1,"total_steps":1,"stopped_step":null,"failed_check":null,"drift":null,"last_checked_at":"2099-12-31T00:01:00+09:00","last_checked_by":"codex","path":"scenarios/01-greet.md"}}]
-EOF
-    else
-      cat <<EOF
-[{{"id":"greet-cli","kind":"scenario","parent":null,"blocked_by_parent":null,"priority":"P0","status":"failed","title":"名前を渡すと挨拶を返す CLI を使える","passed_steps":0,"total_steps":1,"stopped_step":1,"failed_check":"s1-c1","drift":$DRIFT,"last_checked_at":null,"last_checked_by":null,"path":"scenarios/01-greet.md"}}]
-EOF
-    fi
-    ;;
-  watch)
-    mkdir -p "$root/.daihon/runs"
-    if [ -f "$BIN/daihon_fail_once" ]; then
-      rm -f "$BIN/daihon_fail_once"
-      cat > "$root/.daihon/runs/20991230-000000-000-greet-cli.json" <<'EOF'
-{{"run_id":"20991230-000000-000","scenario_id":"greet-cli","watcher_agent":"codex","started_at":"2099-12-30T00:00:00+09:00","finished_at":"2099-12-30T00:01:00+09:00","previous_status":"failed","new_status":"failed","stopped_step":1,"stopped_check":"s1-c1","stopped_reason":"greet.sh missing option","step_results":[],"drift":null}}
-EOF
-      echo "watch stopped at s1-c1"
-    else
-      cat > "$root/.daihon/runs/20991231-000000-000-greet-cli.json" <<'EOF'
-{{"run_id":"20991231-000000-000","scenario_id":"greet-cli","watcher_agent":"codex","started_at":"2099-12-31T00:00:00+09:00","finished_at":"2099-12-31T00:01:00+09:00","previous_status":"failed","new_status":"passed","stopped_step":null,"stopped_check":null,"stopped_reason":null,"step_results":[],"drift":null}}
-EOF
-      echo "watch finished"
-    fi
-    ;;
-esac
-exit 0
-"##,
-        bin = bin.display(),
-        log = log.display()
-    )
-}
-
 /// Stands in for the daihon-core watch in orchestration tests: runs
 /// `./greet.sh Kantoku` for `greet-cli/s1-c1` and records the result through
 /// daihon-core (`by: script`). `$BIN/daihon_fail_once` makes it fail once.
@@ -266,7 +218,6 @@ impl E2e {
         for w in ["claude", "codex", "agy"] {
             write_script(&bin.join(w), &worker_script(w, &bin, &log));
         }
-        write_script(&bin.join("daihon"), &daihon_script(&bin, &log));
         Self {
             db: dir.path().join("kantoku.db"),
             state_dir: dir.path().join("state"),
@@ -293,10 +244,6 @@ impl E2e {
     /// One line per watch run of [`Self::watch_runner`].
     pub fn watch_log(&self) -> String {
         std::fs::read_to_string(format!("{}.watch", self.log.display())).unwrap_or_default()
-    }
-
-    pub fn daihon_log(&self) -> String {
-        std::fs::read_to_string(format!("{}.daihon", self.log.display())).unwrap_or_default()
     }
 
     /// Prompts received by the mock workers, in order: (worker, prompt).
@@ -332,7 +279,6 @@ impl E2e {
 
     pub fn config(&self) -> OrchestratorConfig {
         let mut c = OrchestratorConfig::new(&self.state_dir);
-        c.daihon_binary = self.bin.join("daihon").to_string_lossy().into_owned();
         c.daihon_mode = SnapshotMode::Auto;
         c.worker_timeout = std::time::Duration::from_secs(30);
         c.verify_timeout = std::time::Duration::from_secs(30);

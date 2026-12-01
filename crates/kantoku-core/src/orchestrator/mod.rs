@@ -54,7 +54,7 @@ use crate::memory::{
 use crate::notify::NtfyClient;
 use crate::process::tail_lines;
 use crate::runtime_log::{secs, LogLevel, RuntimeLogEntry, RuntimeLogger};
-use crate::settings::{system_env, KantokuSettings, NotifySettings, DAIHON_NTFY_TOPIC_ENV};
+use crate::settings::{KantokuSettings, NotifySettings};
 use crate::watch::{CoreWatchRunner, WatchRunner};
 use crate::workers::{
     run_worker_with_logger, PreviousAttempt, RoutingInput, TaskKind, WorkerKind, WorkerRouter, WorkerRunResult,
@@ -113,7 +113,6 @@ pub type Result<T> = std::result::Result<T, OrchestratorError>;
 pub struct OrchestratorConfig {
     /// Where context dumps are written (`<state_dir>/contexts/<plan>.json`).
     pub state_dir: PathBuf,
-    pub daihon_binary: String,
     pub daihon_mode: SnapshotMode,
     pub daihon_watch_after_plan: bool,
     /// On approval, initialise Daihon if needed and register the plan as a
@@ -122,7 +121,7 @@ pub struct OrchestratorConfig {
     pub daihon_auto_sync: bool,
     pub max_course_corrections: u32,
     pub max_fix_rounds: u32,
-    /// Autonomous `daihon watch` → fix stopped `[auto]` check → re-watch rounds.
+    /// Autonomous watch → fix stopped `[auto]` check → re-watch rounds.
     pub max_daihon_fix_rounds: u32,
     pub worker_timeout: Duration,
     pub verify_timeout: Duration,
@@ -149,7 +148,6 @@ impl OrchestratorConfig {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
-            daihon_binary: "daihon".into(),
             daihon_mode: SnapshotMode::Auto,
             daihon_watch_after_plan: false,
             daihon_auto_sync: false,
@@ -171,7 +169,6 @@ impl OrchestratorConfig {
 
     pub fn from_settings(s: &KantokuSettings, state_dir: impl Into<PathBuf>) -> Self {
         Self {
-            daihon_binary: s.daihon_binary.clone(),
             daihon_watch_after_plan: s.daihon_watch_after_plan,
             daihon_auto_sync: s.daihon_auto_sync,
             max_course_corrections: s.max_course_corrections,
@@ -599,9 +596,6 @@ impl Orchestrator {
 
     fn daihon_client(&self, root: &Path) -> DaihonClient {
         DaihonClient::new(root)
-            .with_binary(&self.config.daihon_binary)
-            .with_mode(self.config.daihon_mode)
-            .with_timeouts(Duration::from_secs(20), self.config.worker_timeout)
     }
 
     /// Daihon snapshot of a project root (None if it cannot be read).
@@ -2002,7 +1996,7 @@ impl Orchestrator {
     }
 
     /// Record the user's manual verification result (`passed` / `failed` +
-    /// optional reason) for a capability item. Updates Daihon via `daihon check`
+    /// optional reason) for a capability item. Records it through daihon-core (`by: human`)
     /// (keeping Daihon as the single source of truth), refreshes the plan's
     /// capability statuses, and emits `PlanUpdated`.
     pub fn mark_manual_capability(
@@ -2058,22 +2052,8 @@ impl Orchestrator {
         })?;
 
         let now = Utc::now().to_rfc3339();
-        let mut env = Vec::new();
-        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
-        if daihon_notify_active {
-            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
-                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
         self.daihon_client(&root)
-            .mark_check(
-                &scenario_id,
-                daihon_check_id,
-                passed,
-                reason,
-                !daihon_notify_active,
-                &env,
-            )
+            .mark_check(&scenario_id, daihon_check_id, passed, reason)
             .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
 
         let snap = self.daihon_snapshot(&root);
@@ -2132,15 +2112,8 @@ impl Orchestrator {
             OrchestratorError::InvalidState("このプロジェクトにはリポジトリのパスが設定されていません".into())
         })?;
         let now = Utc::now().to_rfc3339();
-        let mut env = Vec::new();
-        let daihon_notify_active = self.config.notify.enabled && self.config.notify.on_daihon_pass;
-        if daihon_notify_active {
-            if let Some(topic) = self.config.notify.resolve_topic(&system_env) {
-                env.push((DAIHON_NTFY_TOPIC_ENV.to_string(), topic));
-            }
-        }
         self.daihon_client(&root)
-            .mark_check(scenario_id, check_id, passed, reason, !daihon_notify_active, &env)
+            .mark_check(scenario_id, check_id, passed, reason)
             .map_err(|e| OrchestratorError::InvalidState(format!("Daihon チェックの更新に失敗しました: {e}")))?;
 
         let snap = self
@@ -2261,7 +2234,7 @@ impl Orchestrator {
         Ok(updated)
     }
 
-    /// Immediately dispatch a non-blocking `daihon watch` request as soon as
+    /// Immediately dispatch a non-blocking watch (in this process) as soon as
     /// one or more capabilities enter `VerifyPending` (without waiting for the
     /// rest of the plan to finish).
     pub(super) fn request_immediate_daihon_verification(
@@ -3544,7 +3517,7 @@ struct DaihonAutoStop {
     reason: Option<String>,
 }
 
-/// Find the first failing `[auto]` check after `daihon watch` so the
+/// Find the first failing `[auto]` check after the watch so the
 /// orchestrator can autonomously implement missing features and re-watch.
 /// Manual (`[manual]`) checks never trigger auto-fix loops.
 fn daihon_stopped_auto_check(snap: &DaihonSnapshot, focus: Option<&str>) -> Option<DaihonAutoStop> {
