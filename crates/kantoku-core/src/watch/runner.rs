@@ -152,6 +152,26 @@ pub struct VerifySummary {
     /// Format errors found while reading the script (the run continues).
     #[serde(default)]
     pub format_errors: usize,
+    /// Yakusha rehearsals run after the checks (only when turned on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rehearsals: Vec<RehearsalNote>,
+    /// Stuck notices raised for checks that keep failing (one line each).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_notices: Vec<String>,
+}
+
+/// A rehearsal the watch ran as its post-processing step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RehearsalNote {
+    pub scenario: String,
+    /// `reached` / `not_reached` / `aborted`, `refused` or `error`.
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    /// One line for humans.
+    pub summary: String,
 }
 
 impl VerifySummary {

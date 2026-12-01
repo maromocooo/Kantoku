@@ -10,6 +10,9 @@
 //! kantoku watch --root REPO [--once | --interval 15m] [--scenario ID] [--force] [--no-model] [--json]
 //! kantoku watch --root REPO --stop [--scenario ID]
 //! kantoku status --root REPO [--json]
+//! kantoku rehearse --root REPO SCENARIO [--persona ID] [--force] [--json]
+//! kantoku spike run --root REPO [SPIKE] [--force] [--json]
+//! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--json]
 //! ```
 //!
 //! The watch reads the repository's Daihon script with `daihon-core` and
@@ -31,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use clap::{Args, Parser, Subcommand};
 use kantoku_core::daemon::{self, DaemonClient, DaemonLaunch, DaemonStatus, LaunchdConfig};
 use kantoku_core::settings::ExecutionMode;
+use kantoku_core::workers::{WorkerKind, WorkerRunner};
 use kantoku_core::watch::host::WatchSpec;
 use kantoku_core::watch::{
     self, format_interval, ScheduleOwner, TickOutcome, WatchRunner, WatchStatus,
@@ -39,6 +43,7 @@ use kantoku_core::watch::{
 
 pub use kantoku_core::watch::host::{default_runner, RunnerKind};
 
+mod agents;
 mod extra;
 
 /// Exit code: success.
@@ -51,6 +56,9 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_RUNNING: i32 = 3;
 /// Exit code: `watch` — no watch implementation is connected (nothing ran).
 pub const EXIT_NOT_CONNECTED: i32 = 4;
+/// Exit code: an agent run was not started because a condition is not met
+/// (`rehearse` before the auto checks pass, an overdue `spike run`, a declined `fix`…).
+pub const EXIT_REFUSED: i32 = 5;
 
 /// How the CLI was asked to run the watch (passed to [`RunnerFactory`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,10 +69,28 @@ pub struct RunnerConfig {
     pub runner: RunnerKind,
     /// `--no-model`.
     pub no_model: bool,
+    /// `--rehearse`: Yakusha rehearses after the checks (default runner only).
+    pub rehearse: bool,
 }
 
 /// Builds the [`WatchRunner`] for `kantoku watch` (tests inject mocks).
 pub type RunnerFactory = Arc<dyn Fn(&RunnerConfig) -> Arc<dyn WatchRunner> + Send + Sync>;
+
+/// Which agent an agent run needs (see [`AgentFactory`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRole {
+    /// The strong model: Yakusha (`rehearse`) and spike runs. Chosen with
+    /// `KANTOKU_STRONG_MODEL` by default.
+    Strong,
+    /// The developer of `kantoku fix` (`--worker`).
+    Developer(WorkerKind),
+}
+
+/// Builds the agent CLI for an agent run (tests inject mocks).
+pub type AgentFactory = Arc<dyn Fn(AgentRole) -> Result<Arc<dyn WorkerRunner>, String> + Send + Sync>;
+
+/// Asks the person whether to go on (`kantoku fix` without `--yes`).
+pub type ConfirmFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Dependencies the CLI can be given (tests swap them out).
 #[derive(Clone, Default)]
@@ -72,13 +98,60 @@ pub struct CliDeps {
     /// `None` = [`default_runner`]: the daihon-core runner (strong model from
     /// `KANTOKU_STRONG_MODEL`), or the v1 bridge with `--runner daihon-cli`.
     pub runner_factory: Option<RunnerFactory>,
+    /// `None` = the agent CLIs from the default worker settings
+    /// (`KANTOKU_STRONG_MODEL` for [`AgentRole::Strong`]).
+    pub agent_factory: Option<AgentFactory>,
+    /// `None` = read a line from stdin (`y` / `yes` goes on).
+    pub confirm: Option<ConfirmFn>,
 }
 
 impl CliDeps {
     pub fn with_runner(factory: RunnerFactory) -> Self {
         Self {
             runner_factory: Some(factory),
+            ..Default::default()
         }
+    }
+
+    pub fn with_agents(mut self, factory: AgentFactory) -> Self {
+        self.agent_factory = Some(factory);
+        self
+    }
+
+    pub fn with_confirm(mut self, confirm: ConfirmFn) -> Self {
+        self.confirm = Some(confirm);
+        self
+    }
+
+    fn agent(&self, role: AgentRole) -> Result<Arc<dyn WorkerRunner>, String> {
+        if let Some(f) = &self.agent_factory {
+            return f(role);
+        }
+        let workers = kantoku_core::settings::WorkerSettings::default();
+        match role {
+            AgentRole::Strong => kantoku_core::watch::host::strong_worker_from_env(&workers).ok_or_else(|| {
+                format!(
+                    "強いモデルがありません（{}=none）。claude・codex・agy のどれかを選んでください",
+                    kantoku_core::watch::host::STRONG_MODEL_ENV
+                )
+            }),
+            AgentRole::Developer(kind) => kantoku_core::workers::WorkerSet::from_settings(&workers)
+                .get(kind)
+                .ok_or_else(|| format!("開発役 {kind} がありません")),
+        }
+    }
+
+    fn confirm(&self, question: &str, out: &mut dyn Write) -> bool {
+        if let Some(c) = &self.confirm {
+            return c(question);
+        }
+        let _ = write!(out, "{question} [y/N] ");
+        let _ = out.flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
     }
 
     fn runner(&self, cfg: &RunnerConfig) -> Arc<dyn WatchRunner> {
@@ -93,6 +166,7 @@ impl CliDeps {
                     daihon_bin: Some(cfg.daihon_bin.clone()),
                     no_model: cfg.no_model,
                     runner: Some(cfg.runner),
+                    rehearse: cfg.rehearse,
                 },
                 &kantoku_core::settings::WorkerSettings::default(),
             ),
@@ -172,6 +246,11 @@ struct WatchArgs {
     /// a model are reported as `needs_model` and left unchanged.
     #[arg(long)]
     no_model: bool,
+    /// After the checks, let Yakusha rehearse each scenario whose auto checks
+    /// all passed (needs a strong model; never with --no-model). Default: as
+    /// `<ROOT>/.kantoku/rehearse.json` says (off).
+    #[arg(long, conflicts_with = "no_model")]
+    rehearse: bool,
     /// Which watch to run: `core` (daihon-core, the default) or `daihon-cli`
     /// (the old v1 `daihon watch` bridge).
     #[arg(long, value_name = "KIND", default_value = "core")]
@@ -294,7 +373,7 @@ where
         Command::Daemon { action } => run_daemon(action, out, err),
         Command::Watch(args) => run_watch(&args, deps, out, err),
         Command::Status(args) => run_status(&args, out, err),
-        Command::Extra(cmd) => extra::run(cmd, out, err),
+        Command::Extra(cmd) => extra::run(cmd, deps, out, err),
     }
 }
 
@@ -524,6 +603,7 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
         daihon_bin: args.daihon_bin.clone(),
         runner: args.runner,
         no_model: args.no_model,
+        rehearse: args.rehearse,
     });
     let watcher = Watcher::new(target.clone(), runner).skip_unchanged(!args.force);
     let stderr_lock = Mutex::new(());
@@ -563,6 +643,7 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
                 daihon_bin: (args.daihon_bin != "daihon").then(|| args.daihon_bin.clone()),
                 no_model: args.no_model,
                 runner: (args.runner != RunnerKind::Core).then_some(args.runner),
+                rehearse: args.rehearse,
             };
             return match client.watch_add(spec) {
                 Ok(info) => {

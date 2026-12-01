@@ -1,0 +1,324 @@
+//! `kantoku rehearse` / `kantoku spike run` / `kantoku fix` — the flows that
+//! run an agent (design memo 5.2, 6.1, 6.2). The agents come from
+//! [`crate::CliDeps::agent`] (agent CLIs by default; tests inject mocks), the
+//! watch of `fix` from [`crate::CliDeps::runner`].
+//!
+//! ```text
+//! kantoku rehearse --root REPO SCENARIO [--persona ID] [--force] [--json]
+//! kantoku spike run --root REPO [SPIKE] [--force] [--json]
+//! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--no-model] [--json]
+//! ```
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use clap::Args;
+use kantoku_core::agent_runs::fix::{self, FixOptions, FixOutcome};
+use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
+use kantoku_core::agent_runs::spike::{self, SpikeRunOptions, SpikeRunResult};
+use kantoku_core::notice::stuck::RaiseOutcome;
+use kantoku_core::settings::WorkerSettings;
+use kantoku_core::watch::host::{agent_timeout, RunnerKind};
+use kantoku_core::workers::WorkerKind;
+
+use crate::extra::{check_root, print_json, CmdResult, Failure};
+use crate::{AgentRole, CliDeps, RunnerConfig, EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
+
+/// Environment variable choosing the developer agent of `kantoku fix`
+/// (`claude` (default) | `codex` | `agy` | `none`). `--worker` wins.
+pub const WORKER_ENV: &str = "KANTOKU_WORKER";
+
+#[derive(Debug, Args)]
+pub(crate) struct RehearseArgs {
+    /// Repository holding the Daihon v2 script.
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+    /// Scenario to rehearse.
+    #[arg(value_name = "SCENARIO")]
+    scenario: String,
+    /// Persona to play (default: the first persona on the scenario's line).
+    #[arg(long, value_name = "ID")]
+    persona: Option<String>,
+    /// Rehearse even if the auto checks have not all passed or the persona is not approved.
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct SpikeRunArgs {
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+    /// Spike to run (default: the first one to settle, as in `kantoku spike list`).
+    #[arg(value_name = "SPIKE")]
+    spike: Option<String>,
+    /// Run even if the spike is overdue or already has a result.
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct FixArgs {
+    #[arg(long, value_name = "DIR")]
+    root: PathBuf,
+    /// Scenario to fix (default: the first scenario with a failing auto check).
+    #[arg(long, value_name = "ID")]
+    scenario: Option<String>,
+    /// File the task under <ROOT>/.kantoku/tasks/ and stop.
+    #[arg(long)]
+    dry_run: bool,
+    /// Do not ask before handing the task to the developer agent.
+    #[arg(long)]
+    yes: bool,
+    /// How many times the developer agent may try.
+    #[arg(long, value_name = "N", default_value_t = fix::DEFAULT_MAX_RETRIES)]
+    max_retries: u32,
+    /// Developer agent: claude, codex or agy (default: $KANTOKU_WORKER, else claude).
+    #[arg(long, value_name = "KIND")]
+    worker: Option<String>,
+    /// Re-verify with scripts only (no judge model, no strong model).
+    #[arg(long)]
+    no_model: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn timeout() -> std::time::Duration {
+    agent_timeout(&WorkerSettings::default())
+}
+
+fn progress(line: &str) {
+    eprintln!("  │ {line}");
+}
+
+// ---------------------------------------------------------------------------
+// kantoku rehearse
+// ---------------------------------------------------------------------------
+
+pub(crate) fn run_rehearse(a: &RehearseArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
+    let root = check_root(&a.root)?;
+    let opts = RehearseOptions { scenario: a.scenario.clone(), persona: a.persona.clone(), force: a.force, timeout: timeout() };
+    // 条件を先に確かめる（満たさなければモデルを用意せずに断る）。
+    if !a.force {
+        let project = kantoku_core::notice::open_project(&root)?;
+        if let Err(unmet) = rehearse::preconditions(&project, &root, &a.scenario, a.persona.as_deref()) {
+            return Ok(print_rehearse(&RehearseResult::Refused { scenario: a.scenario.clone(), unmet }, a.json, out));
+        }
+    }
+    let yakusha = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
+    let r = rehearse::rehearse(&root, yakusha.as_ref(), &opts)?;
+    Ok(print_rehearse(&r, a.json, out))
+}
+
+fn print_rehearse(r: &RehearseResult, json: bool, out: &mut dyn Write) -> i32 {
+    if json {
+        print_json(out, &serde_json::to_value(r).unwrap_or_default());
+    } else {
+        match r {
+            RehearseResult::Refused { scenario, unmet } => {
+                let _ = writeln!(out, "通し稽古をしません（{scenario}）:");
+                for u in unmet {
+                    let _ = writeln!(out, "  - {}\n    次: {}", u.reason, u.next);
+                }
+                let _ = writeln!(out, "  （条件を飛ばすなら --force）");
+            }
+            RehearseResult::Recorded(rep) => {
+                let _ = write!(out, "{}", rep.render_text());
+            }
+        }
+    }
+    match r {
+        RehearseResult::Refused { .. } => EXIT_REFUSED,
+        RehearseResult::Recorded(_) => EXIT_OK,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kantoku spike run
+// ---------------------------------------------------------------------------
+
+pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
+    let root = check_root(&a.root)?;
+    let runner = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
+    let r = spike::run_spike(
+        &root,
+        runner.as_ref(),
+        &SpikeRunOptions { spike: a.spike.clone(), force: a.force, timeout: timeout() },
+    )?;
+    if a.json {
+        print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+    } else {
+        match &r {
+            SpikeRunResult::NothingToRun { message } => {
+                let _ = writeln!(out, "{message}");
+            }
+            SpikeRunResult::Overdue { spike, prompt, choices, .. } => {
+                let _ = writeln!(out, "先行調査 {spike} は走らせていません。{prompt}");
+                for c in choices {
+                    let _ = writeln!(out, "  - {c}");
+                }
+            }
+            SpikeRunResult::AlreadyDecided { spike, result } => {
+                let _ = writeln!(out, "先行調査 {spike} にはもう結果があります（{result}）。やり直すなら --force");
+            }
+            SpikeRunResult::Undecided { spike, evidence, transcript } => {
+                let _ = writeln!(out, "先行調査 {spike}: 強いモデルは決められませんでした（記録していません）\n  {evidence}");
+                if let Some(t) = transcript {
+                    let _ = writeln!(out, "  やりとり: {t}");
+                }
+            }
+            SpikeRunResult::Recorded(rep) => {
+                let _ = write!(out, "{}", rep.render_text());
+            }
+        }
+    }
+    Ok(match r {
+        SpikeRunResult::Overdue { .. } | SpikeRunResult::AlreadyDecided { .. } => EXIT_REFUSED,
+        SpikeRunResult::Undecided { .. } => EXIT_FAILED,
+        SpikeRunResult::NothingToRun { .. } | SpikeRunResult::Recorded(_) => EXIT_OK,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// kantoku fix
+// ---------------------------------------------------------------------------
+
+fn worker_kind(a: &FixArgs) -> Result<WorkerKind, Failure> {
+    let raw = a.worker.clone().or_else(|| std::env::var(WORKER_ENV).ok()).unwrap_or_else(|| "claude".into());
+    WorkerKind::parse(&raw).ok_or_else(|| {
+        if raw.trim() == "none" {
+            Failure::Failed(format!("開発役がありません（{WORKER_ENV}=none）。--dry-run なら起票だけできます"))
+        } else {
+            Failure::Usage(format!("--worker は claude・codex・agy のどれかです（指定: {raw}）"))
+        }
+    })
+}
+
+pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
+    let root = check_root(&a.root)?;
+    let opts = FixOptions {
+        scenario: a.scenario.clone(),
+        dry_run: a.dry_run,
+        yes: a.yes,
+        max_retries: a.max_retries,
+        timeout: timeout(),
+    };
+    // --dry-run は開発役を用意しない（起票だけ）。
+    let developer = if a.dry_run {
+        None
+    } else {
+        Some(deps.agent(AgentRole::Developer(worker_kind(a)?)).map_err(Failure::Failed)?)
+    };
+    let watch = deps.runner(&RunnerConfig {
+        daihon_bin: "daihon".into(),
+        runner: RunnerKind::Core,
+        no_model: a.no_model,
+        rehearse: false,
+    });
+    let dry = DryRunWorker;
+    let dev_ref: &dyn kantoku_core::workers::WorkerRunner = match &developer {
+        Some(d) => d.as_ref(),
+        None => &dry,
+    };
+    let json = a.json;
+    let mut confirm = |task: &fix::FixTask| {
+        let _ = write!(out, "{}", task.render_text());
+        deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.kind()), out)
+    };
+    let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
+    if json {
+        print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+    } else {
+        print_fix(&r, &root, out);
+    }
+    Ok(match r {
+        FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } | FixOutcome::Resolved { .. } => EXIT_OK,
+        FixOutcome::Declined { .. } => EXIT_REFUSED,
+        FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } => EXIT_FAILED,
+    })
+}
+
+fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
+    let attempts_text = |attempts: &[fix::FixAttempt], out: &mut dyn Write| {
+        for at in attempts {
+            let _ = writeln!(
+                out,
+                "  試行 {}（{}）: {}{}",
+                at.n,
+                at.worker,
+                if at.passed { "通った".to_string() } else { format!("通らない — {}", at.reason.clone().unwrap_or_default()) },
+                at.worker_summary.as_deref().map(|s| format!("（開発役: {s}）")).unwrap_or_default()
+            );
+        }
+    };
+    match r {
+        FixOutcome::NothingFailing { message } => {
+            let _ = writeln!(out, "{message}");
+        }
+        FixOutcome::Planned { task } => {
+            let _ = write!(out, "{}", task.render_text());
+            let _ = writeln!(out, "  （--dry-run なので起票まで。着手させるなら kantoku fix --root {} --scenario {}）", root.display(), task.scenario);
+        }
+        FixOutcome::Declined { task } => {
+            let _ = writeln!(out, "着手させませんでした。タスクは残っています: {}", task.path);
+        }
+        FixOutcome::Resolved { scenario, attempts } => {
+            let _ = writeln!(out, "{scenario}: 落ちていたチェックが通りました（試行 {} 回）", attempts.len());
+            attempts_text(attempts, out);
+        }
+        FixOutcome::ScriptTouched { scenario, attempts, files, notice } => {
+            let _ = writeln!(
+                out,
+                "{scenario}: 開発役が台本ディレクトリを書き換えたため、この回は失敗です。見張りは回していません。Kantoku はファイルを戻していません: {}",
+                files.join(", ")
+            );
+            attempts_text(attempts, out);
+            if let Some(n) = notice {
+                let _ = writeln!(out, "  知らせ: {n}");
+            }
+        }
+        FixOutcome::GaveUp { scenario, attempts, stuck, stuck_error } => {
+            let _ = writeln!(out, "{scenario}: {} 回試しても通りませんでした", attempts.len());
+            attempts_text(attempts, out);
+            match stuck {
+                Some(RaiseOutcome::Sent { receipt, finding }) => {
+                    let _ = writeln!(out, "  詰まりの知らせ: {}", receipt.location);
+                    if let Some(f) = finding {
+                        let _ = writeln!(out, "  相談: sakka consult --finding {f}");
+                    }
+                }
+                Some(RaiseOutcome::AlreadySent { at }) => {
+                    let _ = writeln!(out, "  同じ詰まりは {at} に知らせ済みです");
+                }
+                None => {}
+            }
+            if let Some(e) = stuck_error {
+                let _ = writeln!(out, "  詰まりの知らせを出せませんでした: {e}");
+            }
+        }
+    }
+}
+
+/// `--dry-run` のときの開発役の代わり（呼ばれない）。
+struct DryRunWorker;
+
+impl kantoku_core::workers::WorkerRunner for DryRunWorker {
+    fn kind(&self) -> WorkerKind {
+        WorkerKind::Claude
+    }
+
+    fn execute(&self, task: &kantoku_core::workers::WorkerTask) -> kantoku_core::workers::ExecOutcome {
+        kantoku_core::workers::ExecOutcome {
+            command: "dry-run".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            duration_ms: 0,
+            spawn_error: Some(format!("--dry-run では開発役を動かしません（{}）", task.workdir.display())),
+        }
+    }
+}

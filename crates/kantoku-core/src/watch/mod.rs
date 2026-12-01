@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
 pub use runner::{
-    CheckOutcome, CheckResult, DaihonCliWatchRunner, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
+    CheckOutcome, CheckResult, DaihonCliWatchRunner, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
     WatchRunner, WatchVerdict,
 };
 pub use strong::{AgentCliStrongModel, MockStrongModel, StrongModel};

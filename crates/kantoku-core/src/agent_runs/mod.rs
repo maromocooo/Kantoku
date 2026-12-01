@@ -1,0 +1,132 @@
+//! エージェント（モデル）を動かす流れ（設計メモ 5.2・6.1・6.2）。
+//!
+//! * [`rehearse`] — Yakusha の通し稽古。ペルソナとシナリオの 1 行・概要だけを
+//!   渡し、ユーザーの立場で目的に辿り着けるかを試す。結果は `add_rehearsal`、
+//!   発見は `add_finding`（`from: yakusha`）。
+//! * [`spike`] — 先行調査の実行。問い・合格条件・期限を強いモデルに渡し、
+//!   「可・条件つき可・不可」と根拠を `record_spike` に残す。
+//! * [`fix`] — 修正ループ（`daihon fix` の後継）。落ちたチェックからタスクを起票し、
+//!   開発役 → 見張り、を上限回数まで繰り返す。
+//! * [`stuck_link`] — 見張り・修正ループから詰まりの知らせ（`notice::stuck`）へのつなぎ。
+//!
+//! モデルの呼び出しは既存の差し替え口 [`crate::workers::WorkerRunner`]（エージェント
+//! CLI）だけを使う。テストでは [`crate::workers::MockWorkerRunner`] を差す。
+//! エージェントが台本ディレクトリを変えたら、その答えは使わない
+//! （[`crate::orchestrator::script_guard`]）。
+
+pub mod fix;
+pub mod rehearse;
+pub mod spike;
+pub mod stuck_link;
+
+use std::path::Path;
+
+use daihon_core::Project;
+
+use crate::workers::WorkerRunResult;
+
+/// エージェントの答えから `<marker> <値>` の行を全部拾う（箇条書きの記号や
+/// バッククォートは外す）。
+pub fn marker_values(stdout: &str, marker: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().trim_start_matches(['-', '*', ' ', '`', '>']);
+            line.strip_prefix(marker)
+                .map(|v| v.trim().trim_matches('`').trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .collect()
+}
+
+/// 最後の `<marker>` の値。
+pub fn marker_value(stdout: &str, marker: &str) -> Option<String> {
+    marker_values(stdout, marker).pop()
+}
+
+/// エージェントの 1 回の実行が変えたファイルのうち、台本ディレクトリ
+/// （中身と `state/`）にあるもの。実行の前後の `git status`（git でなければ
+/// フォルダの走査）を比べた結果（[`WorkerRunResult::changed_files`]）から判定する。
+pub fn script_changes(root: &Path, result: &WorkerRunResult) -> Vec<String> {
+    let changed: Vec<String> = result.changed_files.iter().map(|f| f.path.clone()).collect();
+    crate::orchestrator::script_guard::script_paths_in(root, &changed)
+}
+
+/// 起動できなかった・時間切れのときの 1 行（`None` なら走り切った）。
+pub fn run_failure(who: &str, result: &WorkerRunResult) -> Option<String> {
+    if let Some(e) = &result.spawn_error {
+        return Some(format!("{who}（{}）を起動できません: {e}", result.worker));
+    }
+    if result.timed_out {
+        return Some(format!("{who}（{}）が時間内に終わりませんでした", result.worker));
+    }
+    None
+}
+
+/// 今日の日付（`YYYYMMDD`）。
+pub fn today_compact() -> String {
+    chrono::Local::now().format("%Y%m%d").to_string()
+}
+
+/// まだ使われていない発見の id（`<base>-<n>`。状態にもファイルにもないもの）。
+pub fn next_finding_id(project: &Project, base: &str) -> String {
+    (1..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| {
+            !project.script.state.findings.iter().any(|f| &f.id == id)
+                && !project
+                    .abs(&format!("{}/findings/{id}.json", project.script.state_dir()))
+                    .exists()
+        })
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// エージェントのやりとりを `<リポジトリ>/.kantoku/<rel>` に残す（git には載せない）。
+/// 戻り値はリポジトリからの相対パス。
+pub fn save_transcript(root: &Path, rel: &str, prompt: &str, result: &WorkerRunResult) -> Option<String> {
+    let state = crate::watch::state_dir_for(root);
+    crate::watch::ensure_state_dir(&state).ok()?;
+    let path = state.join(rel);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let text = format!(
+        "# {} ({})\n# 開始 {} / 終了 {} / 終了コード {}\n\n## プロンプト\n\n{prompt}\n\n## 標準出力\n\n{}\n\n## 標準エラー\n\n{}\n",
+        result.worker,
+        result.command,
+        result.started_at,
+        result.finished_at,
+        result.exit_code.map_or("なし".into(), |c| c.to_string()),
+        result.stdout,
+        result.stderr
+    );
+    std::fs::write(&path, text).ok()?;
+    Some(format!("{}/{rel}", crate::watch::STATE_DIR_NAME))
+}
+
+/// 1 行にする（改行のあとは捨て、長ければ切る）。
+pub fn one_line(s: &str, max: usize) -> String {
+    let first = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut out: String = first.chars().take(max).collect();
+    if first.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_strip_bullets_and_backticks() {
+        let out = "x\n- KANTOKU_A: `one`\nKANTOKU_A: two\nKANTOKU_A:\n";
+        assert_eq!(marker_values(out, "KANTOKU_A:"), vec!["one", "two"]);
+        assert_eq!(marker_value(out, "KANTOKU_A:").as_deref(), Some("two"));
+        assert_eq!(marker_value(out, "KANTOKU_B:"), None);
+    }
+
+    #[test]
+    fn one_line_cuts() {
+        assert_eq!(one_line("\n abc \nzzz", 10), "abc");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+    }
+}

@@ -1,0 +1,554 @@
+//! `kantoku rehearse` / `spike run` / `fix` and the watch's post-processing
+//! (rehearsal, stuck notices) on throwaway copies of the Daihon v2 sample
+//! script. Every agent is a `MockWorkerRunner`: no real model is ever called,
+//! and notices only go to `<repo>/.kantoku/notifications.jsonl`.
+
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use kantoku_cli::{AgentFactory, AgentRole, CliDeps, RunnerFactory, EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
+use kantoku_core::notice::daihon_core::{By, CheckRecord, Evidence, Project, RecordState};
+use kantoku_core::watch::verify::script_header;
+use kantoku_core::watch::{CoreWatchRunner, TickOutcome, WatchRunner, WatchTarget, Watcher};
+use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerKind, WorkerRunner, WorkerTask};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn commit_all(root: &Path) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "setup", "--allow-empty"]);
+}
+
+/// A temp git repository holding a copy of the sample script.
+fn sample_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new().prefix("ka").tempdir().unwrap();
+    let root = dir.path().join("repo");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daihon-v2"), &root);
+    git(&root, &["init", "-q"]);
+    commit_all(&root);
+    (dir, std::fs::canonicalize(root).unwrap())
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+fn notices(root: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(root.join(".kantoku/notifications.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+type Handler = dyn Fn(&WorkerTask, usize) -> MockResponse + Send + Sync;
+
+/// Agents: every role gets the same mock (the role is remembered).
+struct Agents {
+    mock: Arc<MockWorkerRunner>,
+    roles: Arc<Mutex<Vec<AgentRole>>>,
+}
+
+impl Agents {
+    fn new(handler: impl Fn(&WorkerTask, usize) -> MockResponse + Send + Sync + 'static) -> Self {
+        let h: Arc<Handler> = Arc::new(handler);
+        Self {
+            mock: Arc::new(MockWorkerRunner::new(WorkerKind::Claude, move |t, i| h(t, i))),
+            roles: Default::default(),
+        }
+    }
+
+    fn factory(&self) -> AgentFactory {
+        let mock = self.mock.clone();
+        let roles = self.roles.clone();
+        Arc::new(move |role| {
+            roles.lock().unwrap().push(role);
+            Ok(mock.clone() as Arc<dyn WorkerRunner>)
+        })
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.mock.calls().into_iter().map(|t| t.prompt).collect()
+    }
+}
+
+fn no_agents() -> AgentFactory {
+    Arc::new(|role| panic!("no agent may be built here (asked for {role:?})"))
+}
+
+fn script_watch() -> RunnerFactory {
+    Arc::new(|_cfg| Arc::new(CoreWatchRunner::new().no_model(true)) as Arc<dyn WatchRunner>)
+}
+
+fn run_cli(deps: &CliDeps, args: &[&str]) -> (i32, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut argv = vec!["kantoku"];
+    argv.extend_from_slice(args);
+    let code = kantoku_cli::run(argv, deps, &mut out, &mut err);
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+fn record(root: &Path, scenario: &str, check: &str, rec: CheckRecord) {
+    let mut p = Project::open(root).unwrap();
+    p.record_check(scenario, check, rec).unwrap();
+}
+
+fn pass_by_model(root: &Path, scenario: &str, check: &str) {
+    record(root, scenario, check, CheckRecord::new(RecordState::Passed, By::Model).actor("mock").summary("手順どおりに確かめた"));
+}
+
+fn rehearsals(root: &Path, scenario: &str) -> Vec<serde_json::Value> {
+    read_json(&root.join(format!("daihon/state/scenarios/{scenario}.json")))["rehearsals"].as_array().cloned().unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// kantoku rehearse
+// ---------------------------------------------------------------------------
+
+const YAKUSHA_ANSWER: &str = "試しました。\n\
+KANTOKU_REHEARSAL_OUTCOME: not_reached\n\
+KANTOKU_REHEARSAL_SUMMARY: --help からセッションは作れたが、どれが新しいか一覧で分からなかった\n\
+KANTOKU_REHEARSAL_STUMBLE: 一覧に日時がなく、直前のセッションを選べない\n\
+KANTOKU_REHEARSAL_FINDING: friction | 一覧でどれが新しいか分からない | 作成日時を出して新しい順に並べる\n";
+
+#[test]
+fn rehearse_refuses_until_the_auto_checks_pass_and_the_persona_is_approved() {
+    let (_d, root) = sample_repo();
+    let deps = CliDeps::default().with_agents(no_agents());
+    // s1-c3 has no result yet.
+    let (code, out, err) = run_cli(&deps, &["rehearse", "--root", s(&root), "session-start"]);
+    assert_eq!(code, EXIT_REFUSED, "{out}\n{err}");
+    assert!(out.contains("auto のチェックがまだ全部は通っていません"), "{out}");
+    assert!(out.contains("kantoku watch --root"), "{out}");
+
+    // An edited persona is no longer approved.
+    let persona = root.join("daihon/personas/solo-dev.md");
+    let text = std::fs::read_to_string(&persona).unwrap();
+    std::fs::write(&persona, format!("{text}\n- 夜は通知を見ない\n")).unwrap();
+    let v: serde_json::Value = {
+        let (code, out, _) = run_cli(&deps, &["rehearse", "--root", s(&root), "session-start", "--json"]);
+        assert_eq!(code, EXIT_REFUSED);
+        serde_json::from_str(&out).unwrap()
+    };
+    assert_eq!(v["outcome"], "refused");
+    let nexts: Vec<&str> = v["unmet"].as_array().unwrap().iter().map(|u| u["next"].as_str().unwrap()).collect();
+    assert!(nexts.contains(&"daihon approve persona solo-dev"), "{nexts:?}");
+    assert_eq!(rehearsals(&root, "session-start").len(), 1, "nothing recorded");
+}
+
+#[test]
+fn rehearse_records_the_rehearsal_and_hands_findings_to_sakka_without_showing_steps() {
+    let (_d, root) = sample_repo();
+    pass_by_model(&root, "session-start", "s1-c3");
+    let agents = Agents::new(|_, _| MockResponse { stdout: YAKUSHA_ANSWER.into(), ..Default::default() });
+    let deps = CliDeps::default().with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["rehearse", "--root", s(&root), "session-start"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert_eq!(*agents.roles.lock().unwrap(), vec![AgentRole::Strong]);
+
+    // The prompt: persona + the scenario's line and overview only.
+    let prompts = agents.prompts();
+    assert_eq!(prompts.len(), 1);
+    let p = &prompts[0];
+    assert!(p.contains("作業セッションを作り、一覧で確かめる"), "line: {p}");
+    assert!(p.contains("名前をつけてセッションを作り"), "overview: {p}");
+    assert!(p.contains("ひとりで複数のプロダクト") || p.contains("solo-dev"), "persona: {p}");
+    assert!(p.contains("台本ディレクトリ `daihon/` は読まない・書かない"), "{p}");
+    for hidden in [
+        "s1-c1",
+        "s2-c1",
+        "sample-cli init demo",
+        "already exists",
+        "## ステップ",
+        "## 要件",
+        "r1:",
+        "名前を 1 つ渡すだけでセッションを作れる",
+        "一覧でどれが新しいか分かる",
+        "別のマシンへ引き継いで",
+    ] {
+        assert!(!p.contains(hidden), "the prompt shows `{hidden}`:\n{p}");
+    }
+
+    // Recorded in the state, the finding placed for Sakka.
+    let rh = rehearsals(&root, "session-start");
+    assert_eq!(rh.len(), 2);
+    let last = &rh[1];
+    assert_eq!(last["outcome"], "not_reached");
+    assert_eq!(last["persona"], "solo-dev");
+    assert_eq!(last["actor"], "claude");
+    assert!(last["summary"].as_str().unwrap().contains("つまずいた箇所"), "{last}");
+    let fid = last["findings"][0].as_str().unwrap().to_string();
+    assert!(fid.starts_with("f-") && fid.contains("session-start"), "{fid}");
+    let f = read_json(&root.join(format!("daihon/state/findings/{fid}.json")));
+    assert_eq!(f["from"], "yakusha");
+    assert_eq!(f["kind"], "friction");
+    assert_eq!(f["rehearsal"], last["id"]);
+    assert!(out.contains(&format!("sakka consult --finding {fid}")), "{out}");
+    assert!(last["transcript"].as_str().unwrap().starts_with(".kantoku/rehearsals/"));
+    // The repository still validates.
+    assert_eq!(Project::open(&root).unwrap().report.errors(), 0);
+}
+
+#[test]
+fn rehearse_does_not_use_an_answer_that_touched_the_script() {
+    let (_d, root) = sample_repo();
+    pass_by_model(&root, "session-start", "s1-c3");
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: YAKUSHA_ANSWER.into(),
+        writes: vec![("daihon/scenarios/session-start.md".into(), "---\nid: session-start\n---\n".into())],
+        ..Default::default()
+    });
+    let (code, _out, err) = run_cli(&CliDeps::default().with_agents(agents.factory()), &["rehearse", "--root", s(&root), "session-start"]);
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("台本ディレクトリを変えた"), "{err}");
+}
+
+#[test]
+fn the_watch_rehearses_after_the_checks_only_when_turned_on() {
+    let (_d, root) = sample_repo();
+    pass_by_model(&root, "session-start", "s1-c3");
+    // Make the existing rehearsal stale (the persona changed) and approve it again.
+    let persona = root.join("daihon/personas/solo-dev.md");
+    let text = std::fs::read_to_string(&persona).unwrap();
+    std::fs::write(&persona, format!("{text}\n- 夜は通知を見ない\n")).unwrap();
+    Project::open(&root).unwrap().approve_persona("solo-dev", "owner", None).unwrap();
+    commit_all(&root);
+
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_REHEARSAL_OUTCOME: reached\nKANTOKU_REHEARSAL_SUMMARY: 作って一覧で確かめられた\n".into(),
+        ..Default::default()
+    });
+    let tick = |runner: CoreWatchRunner| {
+        let w = Watcher::new(WatchTarget::new(&root, Some("session-start".into())), Arc::new(runner)).skip_unchanged(false);
+        match w.tick(&|_| {}).unwrap() {
+            TickOutcome::Ran { report } => report.verify.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let rehearser = || agents.mock.clone() as Arc<dyn WorkerRunner>;
+    let secs = std::time::Duration::from_secs(30);
+
+    // Default: off.
+    let v = tick(CoreWatchRunner::new().with_rehearser(rehearser(), secs));
+    assert!(v.rehearsals.is_empty(), "{v:?}");
+    // --no-model: never.
+    let v = tick(CoreWatchRunner::new().no_model(true).with_rehearser(rehearser(), secs).auto_rehearse(Some(true)));
+    assert!(v.rehearsals.is_empty());
+    assert_eq!(agents.mock.calls().len(), 0);
+    // Turned on in .kantoku/rehearse.json.
+    std::fs::create_dir_all(root.join(".kantoku")).unwrap();
+    std::fs::write(root.join(".kantoku/rehearse.json"), "{\"auto\": true}\n").unwrap();
+    let v = tick(CoreWatchRunner::new().with_rehearser(rehearser(), secs));
+    assert_eq!(v.rehearsals.len(), 1, "{v:?}");
+    assert_eq!(v.rehearsals[0].scenario, "session-start");
+    assert_eq!(v.rehearsals[0].outcome, "reached");
+    assert_eq!(agents.mock.calls().len(), 1);
+    assert_eq!(rehearsals(&root, "session-start").last().unwrap()["outcome"], "reached");
+    // Not due any more: no second rehearsal.
+    let v = tick(CoreWatchRunner::new().with_rehearser(rehearser(), secs));
+    assert!(v.rehearsals.is_empty());
+    assert_eq!(agents.mock.calls().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// kantoku spike run
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spike_run_records_no_go_with_evidence_a_finding_and_a_notice() {
+    let (_d, root) = sample_repo();
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SPIKE_RESULT: no_go\nKANTOKU_SPIKE_CRITERION: p1 unmet\nKANTOKU_SPIKE_CRITERION: p2 met\n\
+                 KANTOKU_SPIKE_CRITERION: p3 untested\n\
+                 KANTOKU_SPIKE_EVIDENCE: 実キーボードの入力は前に出ているアプリが先に取り、常駐プロセスに届かなかった\n"
+            .into(),
+        writes: vec![("prototypes/global-hotkey/README.md".into(), "# 再現\n./run.sh\n".into())],
+        ..Default::default()
+    });
+    let deps = CliDeps::default().with_agents(agents.factory());
+    // No id: the spike to settle first (global-hotkey: open, hotkey-resume waits on it).
+    let (code, out, err) = run_cli(&deps, &["spike", "run", "--root", s(&root)]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let p = &agents.prompts()[0];
+    assert!(p.contains("グローバルなキーボードショートカットを受け取れるか"), "{p}");
+    assert!(p.contains("p1: "), "{p}");
+    assert!(p.contains("2026-12-09"), "{p}");
+    assert!(p.contains("prototypes/global-hotkey/"), "{p}");
+
+    let st = read_json(&root.join("daihon/state/spikes/global-hotkey.json"));
+    assert_eq!(st["result"], "no_go");
+    assert_eq!(st["by"], "model");
+    assert_eq!(st["actor"], "claude");
+    assert!(st["evidence"]["summary"].as_str().unwrap().contains("届かなかった"));
+    assert_eq!(st["criteria"]["p1"], "unmet");
+    assert_eq!(st["box"], "prototypes/global-hotkey/");
+
+    let fid = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("発見: "))
+        .unwrap_or_else(|| panic!("no finding line:\n{out}"))
+        .to_string();
+    let f = read_json(&root.join(format!("daihon/state/findings/{fid}.json")));
+    assert_eq!(f["kind"], "spike-result");
+    assert_eq!(f["from"], "spike");
+    assert_eq!(f["spike"], "global-hotkey");
+    let n = notices(&root);
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0]["kind"], "spike_result");
+    assert!(n[0]["body"].as_str().unwrap().contains("sakka consult --spike global-hotkey"));
+    assert!(out.contains("sakka consult --spike global-hotkey"), "{out}");
+    assert_eq!(Project::open(&root).unwrap().report.errors(), 0);
+
+    // Decided now: a second run asks for --force first.
+    let (code, out, _) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey"]);
+    assert_eq!(code, EXIT_REFUSED, "{out}");
+    assert_eq!(agents.mock.calls().len(), 1);
+}
+
+#[test]
+fn spike_run_asks_what_to_do_with_an_overdue_spike_before_running() {
+    let (_d, root) = sample_repo();
+    let path = root.join("daihon/spikes/global-hotkey.md");
+    let text = std::fs::read_to_string(&path).unwrap().replace("deadline: 2026-12-09", "deadline: 2020-01-01");
+    std::fs::write(&path, text).unwrap();
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SPIKE_RESULT: go\nKANTOKU_SPIKE_CRITERION: p1 met\nKANTOKU_SPIKE_CRITERION: p2 met\n\
+                 KANTOKU_SPIKE_CRITERION: p3 met\nKANTOKU_SPIKE_EVIDENCE: 3 台の実機で 10 回とも届いた\n"
+            .into(),
+        ..Default::default()
+    });
+    let deps = CliDeps::default().with_agents(agents.factory());
+    let (code, out, _) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey"]);
+    assert_eq!(code, EXIT_REFUSED, "{out}");
+    assert!(out.contains("続ける・方式を変える・範囲を縮める"), "{out}");
+    assert_eq!(agents.mock.calls().len(), 0);
+
+    let (code, out, err) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey", "--force"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert_eq!(read_json(&root.join("daihon/state/spikes/global-hotkey.json"))["result"], "go");
+    assert!(notices(&root).is_empty(), "go sends no notice");
+}
+
+// ---------------------------------------------------------------------------
+// kantoku fix
+// ---------------------------------------------------------------------------
+
+/// session-start/s1-c3 fails: its re-run script wants `feature/newest-first`.
+fn failing_repo() -> (tempfile::TempDir, PathBuf) {
+    let (d, root) = sample_repo();
+    let project = Project::open(&root).unwrap();
+    let def_hash = project.script.scenario("session-start").unwrap().detail.as_ref().unwrap().steps[0].checks[2].def_hash.clone();
+    let rel = project.script_path("session-start", "s1-c3");
+    let script = root.join(&rel);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\n{}\nset -euo pipefail\ntest -f feature/newest-first || {{ echo '一覧に作成日時が出ない'; exit 1; }}\necho ok\n",
+            script_header("session-start", "s1-c3", &def_hash)
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    record(
+        &root,
+        "session-start",
+        "s1-c3",
+        CheckRecord::new(RecordState::Failed, By::Script).evidence(Evidence {
+            summary: Some("一覧に作成日時が出ない".into()),
+            script: Some(rel),
+            exit_code: Some(1),
+            log: Some("一覧に作成日時が出ない".into()),
+            ..Default::default()
+        }),
+    );
+    commit_all(&root);
+    (d, root)
+}
+
+fn s1c3(root: &Path) -> serde_json::Value {
+    read_json(&root.join("daihon/state/scenarios/session-start.json"))["checks"]["s1-c3"]["result"].clone()
+}
+
+fn fix_deps(agents: &Agents) -> CliDeps {
+    CliDeps::with_runner(script_watch()).with_agents(agents.factory())
+}
+
+#[test]
+fn fix_dry_run_files_the_task_only() {
+    let (_d, root) = failing_repo();
+    let deps = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (code, out, err) = run_cli(&deps, &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let tasks: Vec<PathBuf> = std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(tasks.len(), 1);
+    let body = std::fs::read_to_string(&tasks[0]).unwrap();
+    for want in ["session-start", "### s1-c3", "- 操作: ", "- 期待: ", "落ちた理由: 一覧に作成日時が出ない", "## 要件", "## ステップ"] {
+        assert!(body.contains(want), "missing {want}:\n{body}");
+    }
+    assert!(out.contains("--dry-run"), "{out}");
+    assert_eq!(s1c3(&root)["state"], "failed");
+}
+
+#[test]
+fn fix_lets_the_developer_add_the_feature_and_the_watch_passes_it() {
+    let (_d, root) = failing_repo();
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SUMMARY: 一覧に作成日時を足した\n".into(),
+        writes: vec![("feature/newest-first".into(), "yes\n".into())],
+        ..Default::default()
+    });
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["outcome"], "resolved", "{v}");
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(*agents.roles.lock().unwrap(), vec![AgentRole::Developer(WorkerKind::Claude)]);
+    let r = s1c3(&root);
+    assert_eq!(r["state"], "passed");
+    assert_eq!(r["by"], "script");
+    let p = &agents.prompts()[0];
+    assert!(p.contains("開発役エージェント") && p.contains("s1-c3") && p.contains("を変えない"), "{p}");
+}
+
+#[test]
+fn fix_asks_before_starting_without_yes() {
+    let (_d, root) = failing_repo();
+    let agents = Agents::new(|_, _| MockResponse::default());
+    let deps = fix_deps(&agents).with_confirm(Arc::new(|q| {
+        assert!(q.contains("着手"), "{q}");
+        false
+    }));
+    let (code, out, _) = run_cli(&deps, &["fix", "--root", s(&root), "--worker", "claude"]);
+    assert_eq!(code, EXIT_REFUSED, "{out}");
+    assert!(out.contains("着手させませんでした"), "{out}");
+    assert_eq!(agents.mock.calls().len(), 0);
+}
+
+#[test]
+fn fix_fails_the_attempt_when_the_developer_edits_the_script() {
+    let (_d, root) = failing_repo();
+    let agents = Agents::new(|_, _| MockResponse {
+        // Grading its own work: the re-run script just exits 0.
+        writes: vec![("daihon/state/scripts/session-start/s1-c3.sh".into(), "#!/usr/bin/env bash\nexit 0\n".into())],
+        ..Default::default()
+    });
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--json"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["outcome"], "script_touched", "{v}");
+    assert_eq!(v["files"][0], "daihon/state/scripts/session-start/s1-c3.sh");
+    assert_eq!(agents.mock.calls().len(), 1, "the loop stops");
+    // The watch did not run: the check is still failed. Kantoku did not revert the file.
+    assert_eq!(s1c3(&root)["state"], "failed");
+    assert!(std::fs::read_to_string(root.join("daihon/state/scripts/session-start/s1-c3.sh")).unwrap().contains("exit 0"));
+    let n = notices(&root);
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0]["kind"], "script_guard");
+}
+
+#[test]
+fn fix_raises_a_stuck_notice_when_every_attempt_fails() {
+    let (_d, root) = failing_repo();
+    let agents = Agents::new(|_, i| MockResponse {
+        stdout: format!("KANTOKU_SUMMARY: 試した {i}\n"),
+        writes: vec![(format!("src/try{i}.txt"), "x\n".into())],
+        ..Default::default()
+    });
+    let (code, out, err) = run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--max-retries", "2"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert_eq!(agents.mock.calls().len(), 2);
+    assert!(out.contains("2 回試しても通りませんでした"), "{out}");
+    let n = notices(&root);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0]["kind"], "stuck");
+    let data = &n[0]["data"];
+    assert_eq!(data["trigger"]["type"], "all_attempts_failed");
+    assert_eq!(data["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(data["choices"].as_array().unwrap().len(), 3);
+    assert!(data["capability"].as_str().unwrap().contains("作業セッションを作り"));
+    let fid = data["finding"].as_str().unwrap();
+    assert_eq!(read_json(&root.join(format!("daihon/state/findings/{fid}.json")))["kind"], "stuck");
+    assert!(out.contains(&format!("sakka consult --finding {fid}")), "{out}");
+    // A retry task was filed for the second attempt.
+    assert_eq!(std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "md")).count(), 2);
+}
+
+#[test]
+fn fix_with_nothing_failing_does_nothing() {
+    let (_d, root) = sample_repo();
+    let (code, out, _) = run_cli(&CliDeps::with_runner(script_watch()).with_agents(no_agents()), &["fix", "--root", s(&root), "--scenario", "session-start", "--dry-run"]);
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("落ちている auto のチェックはありません"), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// the watch: a check that keeps failing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_watch_raises_a_stuck_notice_for_a_check_that_keeps_failing() {
+    let (_d, root) = failing_repo();
+    // Make the first failure old (failing for hours), as a previous watch left it.
+    let st_path = root.join("daihon/state/scenarios/session-start.json");
+    let mut st = read_json(&st_path);
+    st["checks"]["s1-c3"]["result"]["at"] = serde_json::json!("2026-01-01T00:00:00+09:00");
+    std::fs::write(&st_path, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    commit_all(&root);
+    let w = Watcher::new(
+        WatchTarget::new(&root, Some("session-start".into())),
+        Arc::new(CoreWatchRunner::new().no_model(true)),
+    )
+    .skip_unchanged(false);
+    let v = match w.tick(&|_| {}).unwrap() {
+        TickOutcome::Ran { report } => report.verify.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(v.stuck_notices.len(), 1, "{v:?}");
+    let n = notices(&root);
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0]["kind"], "stuck");
+    assert_eq!(n[0]["data"]["trigger"]["type"], "unresolved");
+    assert_eq!(n[0]["data"]["attempts"].as_array().unwrap().len(), 2);
+    // Once per incident.
+    let _ = w.tick(&|_| {}).unwrap();
+    assert_eq!(notices(&root).len(), 1);
+}

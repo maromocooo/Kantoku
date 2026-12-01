@@ -20,6 +20,7 @@
 //! (`crates/kantoku-cli`) are thin front-ends over this crate.
 
 pub mod active_agents;
+pub mod agent_runs;
 pub mod app_state;
 pub mod attachments;
 pub mod daemon;

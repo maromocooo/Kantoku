@@ -44,6 +44,10 @@ pub struct WatchSpec {
     /// Which runner (`None` = the daihon-core runner).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<RunnerKind>,
+    /// `--rehearse`: run a Yakusha rehearsal after the checks when a scenario's
+    /// auto checks all passed (otherwise `.kantoku/rehearse.json` decides).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rehearse: bool,
 }
 
 fn default_true() -> bool {
@@ -76,15 +80,31 @@ impl std::str::FromStr for RunnerKind {
 /// `claude` (default), `codex`, `agy`, or `none` (no tier 3).
 pub const STRONG_MODEL_ENV: &str = "KANTOKU_STRONG_MODEL";
 
+/// The agent CLI named by [`STRONG_MODEL_ENV`] (`None` for `none` or an
+/// unknown value).
+pub fn strong_kind_from_env() -> Option<WorkerKind> {
+    match std::env::var(STRONG_MODEL_ENV).unwrap_or_default().trim() {
+        "" | "claude" => Some(WorkerKind::Claude),
+        "codex" => Some(WorkerKind::Codex),
+        "agy" => Some(WorkerKind::Agy),
+        _ => None, // "none" or anything unknown: no strong model
+    }
+}
+
 /// The strong model named by [`STRONG_MODEL_ENV`] (agent CLIs from `workers`).
 pub fn strong_model_from_env(workers: &WorkerSettings) -> Option<Arc<dyn StrongModel>> {
-    let kind = match std::env::var(STRONG_MODEL_ENV).unwrap_or_default().trim() {
-        "" | "claude" => WorkerKind::Claude,
-        "codex" => WorkerKind::Codex,
-        "agy" => WorkerKind::Agy,
-        _ => return None, // "none" or anything unknown: no strong model
-    };
+    let kind = strong_kind_from_env()?;
     AgentCliStrongModel::from_settings(workers, kind).map(|m| Arc::new(m) as Arc<dyn StrongModel>)
+}
+
+/// The same agent CLI as a plain worker (Yakusha rehearsals and spike runs).
+pub fn strong_worker_from_env(workers: &WorkerSettings) -> Option<Arc<dyn crate::workers::WorkerRunner>> {
+    crate::workers::WorkerSet::from_settings(workers).get(strong_kind_from_env()?)
+}
+
+/// Timeout for the agent runs (Yakusha, spikes, the developer of `fix`).
+pub fn agent_timeout(workers: &WorkerSettings) -> Duration {
+    Duration::from_secs(workers.timeout_secs.max(60))
 }
 
 /// The runner for `spec`: the daihon-core runner (honouring `no_model`, with
@@ -100,6 +120,12 @@ pub fn default_runner(spec: &WatchSpec, workers: &WorkerSettings) -> Arc<dyn Wat
             if !spec.no_model {
                 if let Some(m) = strong_model_from_env(workers) {
                     r = r.with_strong(m);
+                }
+                if let Some(w) = strong_worker_from_env(workers) {
+                    r = r.with_rehearser(w, agent_timeout(workers));
+                }
+                if spec.rehearse {
+                    r = r.auto_rehearse(Some(true));
                 }
             }
             Arc::new(r)
@@ -344,6 +370,7 @@ impl WatchHost {
             daihon_bin: None,
             no_model: false,
             runner: None,
+            rehearse: false,
         };
         let id = probe.id();
         let removed = {
@@ -457,6 +484,7 @@ mod tests {
             daihon_bin: None,
             no_model: false,
             runner: None,
+            rehearse: false,
         };
 
         let host = WatchHost::new(&daemon_state, factory.clone(), Arc::new(AtomicBool::new(false)))
