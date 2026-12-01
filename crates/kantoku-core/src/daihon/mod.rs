@@ -2,14 +2,23 @@
 //!
 //! [`DaihonClient::snapshot`] prefers `daihon status --json` (authoritative
 //! for computed fields such as drift and blocked-by-parent) and enriches it
-//! with step / check detail parsed from `scenarios/*.md`. When the CLI is not
+//! with step / check detail read from the script. When the CLI is not
 //! installed or fails, the same snapshot is rebuilt from the files alone
-//! (`scenarios/*.md`, `.daihon/NEXT_TASK.md`, `.daihon/runs/*.json`).
+//! (the script, `.daihon/NEXT_TASK.md`, `.daihon/runs/*.json`).
+//!
+//! The script itself (v1 `scenarios/*.md` or v2 `daihon/`) is read only
+//! through Daihon's shared crate `daihon-core` ([`script`]); Kantoku has no
+//! parser of its own.
 
-mod parse;
+mod next_task;
+pub mod script;
 mod sync;
 
-pub use parse::{parse_next_task, parse_scenario, split_frontmatter, FmValue};
+/// Daihon's shared crate (re-exported so the app and tests use the same
+/// version as Kantoku).
+pub use daihon_core;
+pub use next_task::parse_next_task;
+pub use script::{configured_dirs, read_scenarios};
 pub use sync::{
     ensure_gitignore_entry, infer_target_scenario, is_valid_scenario_id, render_scenario_markdown, unique_scenario_id,
     DaihonSyncResult, SyncOutcome, AUTO_TAG, PLAN_ID_KEY,
@@ -506,6 +515,9 @@ impl DaihonClient {
         match self.mode {
             SnapshotMode::CliOnly => self.snapshot_from_cli(),
             SnapshotMode::FilesOnly => self.snapshot_from_files(),
+            // `daihon status --json` of a v2 script has another shape; the
+            // files (read by daihon-core) carry everything for v2.
+            SnapshotMode::Auto if script::is_v2(&self.project_root) => self.snapshot_from_files(),
             SnapshotMode::Auto => match self.snapshot_from_cli() {
                 Ok(s) => Ok(s),
                 Err(DaihonError::MissingRoot(p)) => Err(DaihonError::MissingRoot(p)),
@@ -652,6 +664,8 @@ impl DaihonClient {
     }
 }
 
+/// Record a check through daihon-core (`by: human`): v1 is written back into
+/// the scenario file (minimal diff), v2 into `state/scenarios/<id>.json`.
 fn mark_check_in_files(
     root: &Path,
     scenario_id: &str,
@@ -659,77 +673,30 @@ fn mark_check_in_files(
     passed: bool,
     reason: Option<&str>,
 ) -> Result<WatchOutcome> {
-    let scenarios = read_scenarios(root)?;
-    let target = scenarios
-        .iter()
-        .find(|s| s.id == scenario_id)
-        .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` not found")))?;
-    let rel = target
-        .path
-        .as_deref()
-        .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` has no path")))?;
-    let path = root.join(rel);
-    let raw = std::fs::read_to_string(&path).map_err(io_err(&path))?;
-    let new_box = if passed { "[x]" } else { "[!]" };
+    use daihon_core::{By, CheckRecord, RecordState};
+    let mut project = script::open_project(root)?
+        .ok_or_else(|| DaihonError::Parse(format!("scenario `{scenario_id}` not found (no Daihon script)")))?;
+    if project.script.scenario(scenario_id).is_none() {
+        return Err(DaihonError::Parse(format!("scenario `{scenario_id}` not found")));
+    }
     let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
-
-    let mut out_lines: Vec<String> = Vec::new();
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut i = 0usize;
-    let mut found = false;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some(replaced) = replace_check_line(line, check_id, new_box) {
-            found = true;
-            out_lines.push(replaced);
-            // Consume any immediately following indented `- reason:` line.
-            if i + 1 < lines.len() && lines[i + 1].trim_start().starts_with("- reason:") {
-                i += 1;
-            }
-            if !passed {
-                if let Some(r) = clean_reason {
-                    out_lines.push(format!("  - reason: {r}"));
-                }
-            }
-        } else {
-            out_lines.push(line.to_string());
-        }
-        i += 1;
+    let mut record = CheckRecord::new(
+        if passed { RecordState::Passed } else { RecordState::Failed },
+        By::Human,
+    )
+    .actor("owner");
+    if !passed {
+        record = record.summary(clean_reason.unwrap_or("人が確かめて落ちた（理由の記入なし）"));
     }
-    if !found {
-        return Err(DaihonError::Parse(format!(
-            "check `{check_id}` not found in scenario `{scenario_id}`"
-        )));
-    }
-    let mut updated = out_lines.join("\n");
-    if raw.ends_with('\n') {
-        updated.push('\n');
-    }
-
-    // Re-parse to compute updated scenario status and bump `last_checked_at`.
-    let parsed = parse_scenario(&updated, Some(rel))
-        .ok_or_else(|| DaihonError::Parse(format!("failed to re-parse scenario `{scenario_id}`")))?;
-    let all_checks: Vec<&CheckItem> = parsed.steps.iter().flat_map(|st| st.checks.iter()).collect();
-    let new_status = if all_checks.iter().any(|c| c.state == CheckState::Failed) {
-        "failed"
-    } else if !all_checks.is_empty() && all_checks.iter().all(|c| c.state == CheckState::Passed) {
-        "passed"
-    } else if !all_checks.is_empty()
-        && all_checks
-            .iter()
-            .filter(|c| c.mode == CheckMode::Auto)
-            .all(|c| c.state == CheckState::Passed)
-        && all_checks
-            .iter()
-            .any(|c| c.mode == CheckMode::Manual && c.state == CheckState::Pending)
-    {
-        "ready_for_manual"
-    } else {
-        parsed.status.as_str()
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    updated = update_frontmatter_fields(&updated, new_status, &now);
-    std::fs::write(&path, &updated).map_err(io_err(&path))?;
+    project
+        .record_check(scenario_id, check_id, record)
+        .map_err(script::core_err)?;
+    let new_status = script::scenarios_of(&project)
+        .into_iter()
+        .find(|s| s.id == scenario_id)
+        .map(|s| s.status)
+        .unwrap_or_default();
+    let new_box = if passed { "[x]" } else { "[!]" };
     Ok(WatchOutcome {
         success: true,
         exit_code: Some(0),
@@ -737,64 +704,6 @@ fn mark_check_in_files(
         stderr: String::new(),
         new_runs: vec![],
     })
-}
-
-fn replace_check_line(line: &str, check_id: &str, new_box: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let indent_len = line.len() - trimmed.len();
-    let after_dash = trimmed.strip_prefix("- [")?;
-    if after_dash.len() < 3 || after_dash.as_bytes()[1] != b']' {
-        return None;
-    }
-    let rest = &after_dash[2..];
-    let rest_trim = rest.trim_start();
-    let id_body = if let Some(after_mode) = rest_trim.strip_prefix('[') {
-        let close = after_mode.find(']')?;
-        after_mode[close + 1..].trim_start()
-    } else {
-        rest_trim
-    };
-    let candidate = id_body
-        .split(|c: char| c == ':' || c == '：' || c.is_whitespace())
-        .next()?;
-    if candidate != check_id {
-        return None;
-    }
-    Some(format!("{}- {new_box}{rest}", &line[..indent_len]))
-}
-
-fn update_frontmatter_fields(md: &str, status: &str, checked_at: &str) -> String {
-    let mut lines: Vec<String> = md.lines().map(ToString::to_string).collect();
-    if lines.first().map(|l| l.trim()) != Some("---") {
-        return md.to_string();
-    }
-    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---").map(|i| i + 1) else {
-        return md.to_string();
-    };
-    let mut saw_status = false;
-    let mut saw_checked = false;
-    for line in &mut lines[1..end_idx] {
-        if line.starts_with("status:") {
-            *line = format!("status: {status}");
-            saw_status = true;
-        } else if line.starts_with("last_checked_at:") {
-            *line = format!("last_checked_at: {checked_at}");
-            saw_checked = true;
-        }
-    }
-    let mut insert_at = end_idx;
-    if !saw_status {
-        lines.insert(insert_at, format!("status: {status}"));
-        insert_at += 1;
-    }
-    if !saw_checked {
-        lines.insert(insert_at, format!("last_checked_at: {checked_at}"));
-    }
-    let mut out = lines.join("\n");
-    if md.ends_with('\n') {
-        out.push('\n');
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -806,50 +715,6 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> DaihonError + '_ {
         path: path.to_path_buf(),
         source,
     }
-}
-
-/// `scenarios_dir` / `state_dir` from `.daihon.toml` (defaults otherwise).
-fn configured_dirs(root: &Path) -> (PathBuf, PathBuf) {
-    let mut scenarios = "scenarios".to_string();
-    let mut state = ".daihon".to_string();
-    if let Ok(text) = std::fs::read_to_string(root.join(".daihon.toml")) {
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') {
-                break; // only top-level keys
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let v = v.trim().trim_matches('"').to_string();
-                match k.trim() {
-                    "scenarios_dir" if !v.is_empty() => scenarios = v,
-                    "state_dir" if !v.is_empty() => state = v,
-                    _ => {}
-                }
-            }
-        }
-    }
-    (root.join(scenarios), root.join(state))
-}
-
-pub fn read_scenarios(root: &Path) -> Result<Vec<ScenarioState>> {
-    let (dir, _) = configured_dirs(root);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(io_err(&dir))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "md"))
-        .collect();
-    paths.sort();
-    let mut out = Vec::new();
-    for p in paths {
-        let text = std::fs::read_to_string(&p).map_err(io_err(&p))?;
-        if let Some(s) = parse_scenario(&text, Some(&p.to_string_lossy())) {
-            out.push(s);
-        }
-    }
-    Ok(out)
 }
 
 pub fn read_next_task(root: &Path) -> Result<Option<NextTask>> {
