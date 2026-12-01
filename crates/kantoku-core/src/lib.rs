@@ -13,6 +13,8 @@
 //! * [`app_state`] — the behaviour behind every IPC command, usable without
 //!   a window; [`daemon`] — the background service and `launchd`;
 //!   [`headless`] — CLI smoke entry.
+//! * [`watch`] — the headless watcher framework (once / periodic, locks,
+//!   skip-if-unchanged, status) around the swappable [`watch::WatchRunner`].
 //!
 //! The Tauri desktop app (`src-tauri`) and the headless `kantoku` CLI
 //! (`crates/kantoku-cli`) are thin front-ends over this crate.
@@ -32,6 +34,7 @@ pub mod orchestrator;
 pub mod process;
 pub mod runtime_log;
 pub mod settings;
+pub mod watch;
 pub mod workers;
 
 use std::path::{Path, PathBuf};
