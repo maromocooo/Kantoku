@@ -3,7 +3,7 @@
 mod common;
 
 use common::seed;
-use kantoku_lib::memory::{HitKind, MemoryError, MemoryStore, NewDecision, NewTerm};
+use kantoku_core::memory::{HitKind, MemoryError, MemoryStore, NewDecision, NewTerm};
 
 // ---------------------------------------------------------------------------
 // Step 1: 対話・設計判断・用語のローカル DB への構造化永続保存

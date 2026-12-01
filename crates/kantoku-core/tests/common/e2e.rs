@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use kantoku_lib::daihon::SnapshotMode;
-use kantoku_lib::llm::{OverseerBrain, PlanDraft, StepDraft};
-use kantoku_lib::memory::MemoryStore;
-use kantoku_lib::orchestrator::{Orchestrator, OrchestratorConfig, ProgressSink};
-use kantoku_lib::workers::{AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerSet};
+use kantoku_core::daihon::SnapshotMode;
+use kantoku_core::llm::{OverseerBrain, PlanDraft, StepDraft};
+use kantoku_core::memory::MemoryStore;
+use kantoku_core::orchestrator::{Orchestrator, OrchestratorConfig, ProgressSink};
+use kantoku_core::workers::{AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerSet};
 
 use super::write_script;
 
@@ -276,7 +276,7 @@ impl E2e {
         Orchestrator::new(store, brain, self.cli_workers(), self.config()).with_sink(sink)
     }
 
-    pub fn project(&self, store: &Arc<Mutex<MemoryStore>>) -> kantoku_lib::memory::Project {
+    pub fn project(&self, store: &Arc<Mutex<MemoryStore>>) -> kantoku_core::memory::Project {
         store
             .lock()
             .unwrap()

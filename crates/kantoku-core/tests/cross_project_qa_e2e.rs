@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use common::e2e::E2e;
 use common::{seed, write_script};
-use kantoku_lib::llm::{CliCompleter, CliOverseerBrain, DeterministicBrain, MockOverseerBrain, OverseerBrain};
-use kantoku_lib::memory::{HitKind, MemoryStore, NewDecision};
-use kantoku_lib::orchestrator::{Intent, Orchestrator, OrchestratorConfig, OverseerContext};
-use kantoku_lib::settings::{BrainSettings, CliKind};
-use kantoku_lib::workers::WorkerSet;
+use kantoku_core::llm::{CliCompleter, CliOverseerBrain, DeterministicBrain, MockOverseerBrain, OverseerBrain};
+use kantoku_core::memory::{HitKind, MemoryStore, NewDecision};
+use kantoku_core::orchestrator::{Intent, Orchestrator, OrchestratorConfig, OverseerContext};
+use kantoku_core::settings::{BrainSettings, CliKind};
+use kantoku_core::workers::WorkerSet;
 
 fn orch(store: Arc<Mutex<MemoryStore>>, brain: Arc<dyn OverseerBrain>, state: &std::path::Path) -> Orchestrator {
     let mut config = OrchestratorConfig::new(state);
@@ -235,7 +235,7 @@ fn s4_c1_qa_after_restart_does_not_touch_project_b_context() {
     let store = e.open_store();
     let b = e.project(&store);
     let brain = Arc::new(MockOverseerBrain::with_plan(common::e2e::greet_plan()));
-    let o = e.orchestrator(store.clone(), brain.clone(), Arc::new(kantoku_lib::orchestrator::NullSink));
+    let o = e.orchestrator(store.clone(), brain.clone(), Arc::new(kantoku_core::orchestrator::NullSink));
     let planned = o.handle_message(&b.id, None, common::e2e::REQUEST).unwrap();
     let plan_before = planned.plan.clone().unwrap();
     let ctx_before = o.overseer_context(&plan_before.id).unwrap();
@@ -330,7 +330,7 @@ fn persistent_memory_s3_c1_past_decisions_shape_new_plans_and_answers() {
     assert_eq!(resp.intent, Intent::DevRequest);
     assert_ne!(resp.session_id, past_session, "new session after restart");
     let plan = resp.plan.unwrap();
-    let details = kantoku_lib::orchestrator::PlanDetails::from_plan(&plan);
+    let details = kantoku_core::orchestrator::PlanDetails::from_plan(&plan);
 
     // Both memories were fed into planning with provenance kept apart.
     let mine = details

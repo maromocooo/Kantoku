@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::active_agents::ActiveAgent;
-use crate::commands::{AppState, RunStarted};
+use crate::app_state::{AppState, RunStarted};
 use crate::memory::MemoryStore;
 use crate::orchestrator::{InvestigationRequest, OrchestratorEvent, ProgressSink};
 use crate::process;

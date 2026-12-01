@@ -5,7 +5,7 @@ pub mod e2e;
 
 use std::path::{Path, PathBuf};
 
-use kantoku_lib::memory::{MemoryStore, NewDecision, NewTerm, Project, Session};
+use kantoku_core::memory::{MemoryStore, NewDecision, NewTerm, Project, Session};
 
 pub fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")

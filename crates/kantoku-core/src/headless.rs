@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::commands::AppState;
+use crate::app_state::AppState;
 use crate::memory::MemoryStore;
 use crate::orchestrator::NullSink;
 

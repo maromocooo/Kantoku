@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use kantoku_lib::daihon::{split_frontmatter, DaihonClient, FmValue, SnapshotMode, SyncOutcome, PLAN_ID_KEY};
-use kantoku_lib::graph::{build_context_graph, project_node_id, scenario_node_id, EdgeKind, NodeKind};
-use kantoku_lib::llm::DeterministicBrain;
-use kantoku_lib::memory::{MemoryStore, Project};
-use kantoku_lib::orchestrator::{
+use kantoku_core::daihon::{split_frontmatter, DaihonClient, FmValue, SnapshotMode, SyncOutcome, PLAN_ID_KEY};
+use kantoku_core::graph::{build_context_graph, project_node_id, scenario_node_id, EdgeKind, NodeKind};
+use kantoku_core::llm::DeterministicBrain;
+use kantoku_core::memory::{MemoryStore, Project};
+use kantoku_core::orchestrator::{
     CollectingSink, Intent, Orchestrator, OrchestratorConfig, OrchestratorEvent, PlanDetails,
 };
-use kantoku_lib::workers::WorkerSet;
+use kantoku_core::workers::WorkerSet;
 
 /// The real `daihon` executable on `PATH`, if installed.
 fn real_daihon() -> Option<PathBuf> {
@@ -134,7 +134,7 @@ fn approve_initialises_daihon_registers_root_then_togaki_and_graphs_them() {
     let first = files[0].clone();
     assert!(file_name(&first).starts_with("01-"), "{}", file_name(&first));
     let root_id = fm_str(&first, "id").unwrap();
-    assert!(kantoku_lib::daihon::is_valid_scenario_id(&root_id));
+    assert!(kantoku_core::daihon::is_valid_scenario_id(&root_id));
     assert_eq!(fm_str(&first, "priority").as_deref(), Some("P0"));
     assert_eq!(fm_str(&first, "status").as_deref(), Some("pending"));
     assert_eq!(fm_str(&first, "kind"), None);

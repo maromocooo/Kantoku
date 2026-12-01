@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use common::e2e::E2e;
 use common::write_script;
-use kantoku_lib::daihon::{DaihonClient, SnapshotMode, WatchOptions};
-use kantoku_lib::llm::{CapabilityDraft, MockOverseerBrain, PlanDraft, StepDraft};
-use kantoku_lib::memory::MemoryStore;
-use kantoku_lib::orchestrator::{
+use kantoku_core::daihon::{DaihonClient, SnapshotMode, WatchOptions};
+use kantoku_core::llm::{CapabilityDraft, MockOverseerBrain, PlanDraft, StepDraft};
+use kantoku_core::memory::MemoryStore;
+use kantoku_core::orchestrator::{
     CapabilityItem, CapabilityOrigin, CapabilityStatus, CollectingSink, Orchestrator, OrchestratorConfig,
     OrchestratorEvent, PlanDetails,
 };
-use kantoku_lib::workers::{
+use kantoku_core::workers::{
     AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerKind, WorkerSet,
 };
 

@@ -5,13 +5,13 @@ mod common;
 use std::collections::HashMap;
 
 use common::{copy_dir, daihon_fixture, seed, Seeded};
-use kantoku_lib::daihon::{DaihonClient, DaihonSnapshot, SnapshotMode};
-use kantoku_lib::graph::{
+use kantoku_core::daihon::{DaihonClient, DaihonSnapshot, SnapshotMode};
+use kantoku_core::graph::{
     build_context_graph, decision_node_id, load_project_snapshots, project_node_id,
     scenario_node_id, term_node_id, ContextGraph, Direction, EdgeKind, EdgeOrigin, GraphError,
     GraphFilter, NodeKind,
 };
-use kantoku_lib::memory::{MemoryStore, NewDecision, NewTerm};
+use kantoku_core::memory::{MemoryStore, NewDecision, NewTerm};
 
 fn snapshot(root: &std::path::Path) -> DaihonSnapshot {
     DaihonClient::new(root)
