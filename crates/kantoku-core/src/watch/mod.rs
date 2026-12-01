@@ -26,6 +26,7 @@ pub mod fingerprint;
 pub mod host;
 pub mod inproc;
 pub mod lock;
+pub mod repair;
 pub mod runner;
 pub mod strong;
 pub mod verify;
@@ -40,7 +41,8 @@ use serde::{Deserialize, Serialize};
 pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
 pub use runner::{
-    CheckOutcome, CheckResult, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
+    CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RunnerOutput, ScenarioNote, ScriptRepair, VerifySummary,
+    WatchRequest,
     WatchRunner, WatchVerdict,
 };
 pub use strong::{AgentCliStrongModel, MockStrongModel, StrongModel};

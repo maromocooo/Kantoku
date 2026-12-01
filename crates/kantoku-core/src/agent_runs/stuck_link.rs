@@ -17,7 +17,7 @@ use daihon_core::{status_report, Project, Record, RecordState, Status};
 use super::one_line;
 use crate::notice::stuck::{
     self, default_choices, dependents, scenario_line, should_notify, Attempt, Diagnosis, RaiseOutcome, StuckReport,
-    StuckSituation,
+    StuckSituation, Trigger,
 };
 use crate::notice::{FileSink, Ledger, NoticeConfig};
 use crate::watch::CheckOutcome;
@@ -122,8 +122,20 @@ pub fn raise_for_watch(
         .filter(|o| o.scenario == scenario && o.result == crate::watch::CheckResult::Failed)
         .collect();
     let mut stuck: Vec<StuckCheck> = Vec::new();
+    // スクリプトの作り直しが続いて作り直さなかったチェックは、落ちた回数や時間を待たずに知らせる。
+    let mut repeated_repairs: Option<u32> = None;
     for o in &failed {
         let chain = failing_chain(project, scenario, &o.check);
+        let limited = o.repair.as_ref().filter(|r| r.outcome == crate::watch::RepairOutcome::Limited);
+        if let Some(r) = limited {
+            if !cfg.stuck.enabled || chain.is_empty() {
+                continue;
+            }
+            repeated_repairs = Some(repeated_repairs.unwrap_or(0).max(r.recent_repairs));
+            let since = parse_at(&chain[0]).unwrap_or(now);
+            stuck.push(StuckCheck { outcome: o, chain, since });
+            continue;
+        }
         // 1 回落ちただけでは「落ち続けている」としない。
         if chain.len() < 2 {
             continue;
@@ -136,8 +148,10 @@ pub fn raise_for_watch(
         stuck.push(StuckCheck { outcome: o, chain, since });
     }
     let since = stuck.iter().map(|s| s.since).min()?;
-    let situation = StuckSituation { since: Some(since), ..Default::default() };
-    let trigger = should_notify(&situation, &cfg.stuck, now)?;
+    let trigger = match repeated_repairs {
+        Some(repairs) => Trigger::ScriptRepairRepeated { repairs },
+        None => should_notify(&StuckSituation { since: Some(since), ..Default::default() }, &cfg.stuck, now)?,
+    };
 
     // 試したこと: 見張り 1 回を 1 行に（新しい記録どうしを揃えて、古い順に最大 5 回）。
     let rounds = stuck.iter().map(|s| s.chain.len()).max().unwrap_or(0).min(5);

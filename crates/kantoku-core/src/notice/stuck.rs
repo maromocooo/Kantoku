@@ -69,6 +69,8 @@ pub enum Trigger {
     AllAttemptsFailed { attempts: u32 },
     /// 一定時間たっても未解決。
     Unresolved { minutes: u64 },
+    /// 同じ定義のまま、再実行用スクリプトの作り直しが続いた（見張り）。
+    ScriptRepairRepeated { repairs: u32 },
 }
 
 impl Trigger {
@@ -78,6 +80,9 @@ impl Trigger {
                 format!("並列試行 {attempts} 件がすべて失敗した")
             }
             Trigger::Unresolved { minutes } => format!("{minutes} 分たっても解けていない"),
+            Trigger::ScriptRepairRepeated { repairs } => {
+                format!("同じ定義のまま、再実行用スクリプトの作り直しが続いた（最近の作り直し {repairs} 回のあと、また作り直しが要ると診断された）")
+            }
         }
     }
 }

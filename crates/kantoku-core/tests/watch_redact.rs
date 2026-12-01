@@ -78,6 +78,7 @@ fn state_files_carry_no_absolute_paths() {
                      echo \"tmp /$v/folders/ab/cd12ef/T/hello.1\"\necho \"error at $(pwd)/src/main.rs\" >&2\nexit 1\n"
                         .into(),
                 ),
+                cause: None,
             },
             // A script naming the repository's absolute path is not placed.
             _ => StrongReply {
@@ -85,6 +86,7 @@ fn state_files_carry_no_absolute_paths() {
                 verdict: StrongVerdict::Passed,
                 summary: "場所が出た".into(),
                 script: Some(format!("#!/usr/bin/env bash\ncd {root}\necho ok\n")),
+                cause: None,
             },
         })
     }));

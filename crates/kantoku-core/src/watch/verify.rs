@@ -21,6 +21,15 @@
 //!    records the script's result; checks that cannot be scripted are
 //!    recorded `by: model` with the model's summary.
 //!
+//! A failing re-run script (current definition, a new failure) is diagnosed
+//! by the strong model, which follows the steps again and says who is at
+//! fault ([`FailureCause`]): the product (recorded `failed` with the
+//! diagnosis), the script (its rewrite is run by Kantoku; only if it passes
+//! does it replace the old script, which is moved under `.kantoku/`, and the
+//! check is recorded `passed`, `by: script`, with the rebuild marked in the
+//! evidence), or unknown (`failed`). Rebuilds are kept rare
+//! ([`super::repair`]).
+//!
 //! With `--no-model` neither judge models nor the strong model are called:
 //! scripts are re-run and the built-in heuristic judge decides; checks that
 //! need a model are reported as `needs_model` and left unchanged.
@@ -40,8 +49,12 @@ use kantoku_judge::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::runner::{CheckOutcome, CheckResult, RehearsalNote, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest};
-use super::strong::{StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
+use super::repair::{self, RepairLog, RepairMemory, DEFAULT_REPAIR_LIMIT, DEFAULT_REPAIR_WINDOW};
+use super::runner::{
+    CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RunnerOutput, ScenarioNote, ScriptRepair, VerifySummary,
+    WatchRequest,
+};
+use super::strong::{FailureCause, StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
 use super::{WatchRunner, WatchVerdict};
 use crate::process::{self, CommandSpec};
 use crate::redact::RedactedWrites;
@@ -53,6 +66,9 @@ pub const CORE_RUNNER: &str = "daihon-core";
 pub const EXIT_UNRUNNABLE: i32 = 77;
 /// Longest log excerpt kept in the evidence (spec: about 2000 characters).
 const LOG_LIMIT: usize = 2000;
+/// Evidence key (unknown keys are kept by daihon-core) marking a check whose
+/// re-run script Kantoku rebuilt: `{ "why": …, "previous": … }`.
+pub const EVIDENCE_REPAIR_KEY: &str = "x-kantoku-script-repair";
 
 /// The daihon-core watch runner.
 pub struct CoreWatchRunner {
@@ -67,6 +83,8 @@ pub struct CoreWatchRunner {
     auto_rehearse: Option<bool>,
     /// Raise stuck notices for checks that keep failing (`.kantoku/notices.json`).
     stuck_notices: bool,
+    /// Rebuild a wrong re-run script (see [`super::repair`]); `(limit, window)`.
+    script_repair: Option<(u32, u32)>,
 }
 
 impl Default for CoreWatchRunner {
@@ -86,7 +104,16 @@ impl CoreWatchRunner {
             rehearser: None,
             auto_rehearse: None,
             stuck_notices: true,
+            script_repair: Some((DEFAULT_REPAIR_LIMIT, DEFAULT_REPAIR_WINDOW)),
         }
+    }
+
+    /// A rebuild of a wrong re-run script that would be the `limit`-th within
+    /// the last `window` watches of that check is refused (default 2 within 3).
+    /// `limit` 0 turns rebuilding off (failures are only diagnosed).
+    pub fn with_repair_limit(mut self, limit: u32, window: u32) -> Self {
+        self.script_repair = (limit > 0).then_some((limit, window.max(1)));
+        self
     }
 
     /// The agent CLI that plays Yakusha in the rehearsal after the checks.
@@ -221,6 +248,7 @@ struct Run<'a> {
     thresholds: Thresholds,
     changed_files: Vec<String>,
     summary: VerifySummary,
+    repairs: RepairMemory,
 }
 
 /// Small per-repository memory of the runner (`.kantoku/watch/verify.json`).
@@ -259,6 +287,7 @@ impl CoreWatchRunner {
             judge_is_model,
             thresholds,
             changed_files,
+            repairs: RepairMemory::load(req.state_dir),
             summary: VerifySummary {
                 script_version: match project.script.version {
                     Version::V1 => "v1".into(),
@@ -274,6 +303,9 @@ impl CoreWatchRunner {
             run.verify_scenario(&mut project, sid);
         }
         run.after_checks(&mut project, &targets);
+        if let Err(e) = run.repairs.save(req.state_dir) {
+            notes.push(format!("スクリプトの作り直しの記録を書けませんでした: {e}"));
+        }
         let head = git(req.root, &["rev-parse", "HEAD"]);
         if head.is_some() {
             let _ = std::fs::create_dir_all(req.state_dir.join("watch"));
@@ -484,6 +516,7 @@ impl Run<'_> {
             summary: None,
             script: None,
             diagnosis: None,
+            repair: None,
         }
     }
 
@@ -613,6 +646,9 @@ impl Run<'_> {
         rel: &str,
         previous: Option<&daihon_core::Record>,
     ) -> CheckOutcome {
+        if let Some((_, window)) = self.runner.script_repair {
+            self.repairs.observe(&repair::key(sid, &check.id), &check.def_hash, window);
+        }
         let run = run_script(&project.abs(rel), self.root, self.runner.script_timeout);
         let mut o = self.outcome(sid, check, CheckResult::Error, "script");
         o.script = Some(rel.to_string());
@@ -702,36 +738,195 @@ impl Run<'_> {
                     "再実行用スクリプトが終了コード {code_text} で落ちた: {}",
                     reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                 );
+                o.result = CheckResult::Failed;
+                // Diagnose only a new failure (not the same one as last time).
+                let same_as_before = previous.is_some_and(|r| {
+                    r.state == RecordState::Failed && r.by == By::Script && r.evidence.exit_code == code.map(i64::from)
+                });
+                let mut summary = reason.clone();
+                if !same_as_before {
+                    if let Some(m) = self.runner.strong_allowed().cloned() {
+                        match self.diagnose(project, &m, sid, step_title, check, context, rel, &run) {
+                            Diagnosed::Repaired(done) => return *done,
+                            Diagnosed::Failed { diagnosis, note, repair } => {
+                                summary = format!("{reason}。{note}");
+                                o.diagnosis = Some(diagnosis);
+                                o.repair = repair;
+                            }
+                        }
+                    }
+                }
                 let rec = CheckRecord::new(RecordState::Failed, By::Script).evidence(Evidence {
-                    summary: Some(reason.clone()),
+                    summary: Some(summary.clone()),
                     script: Some(rel.to_string()),
                     exit_code: code.map(i64::from),
                     log: excerpt(&run.log),
                     ..Default::default()
                 });
-                o.result = CheckResult::Failed;
-                o.summary = Some(reason);
-                // Diagnose only a new failure (not the same one as last time).
-                let same_as_before = previous.is_some_and(|r| {
-                    r.state == RecordState::Failed && r.by == By::Script && r.evidence.exit_code == code.map(i64::from)
-                });
+                o.summary = Some(summary);
                 if self.record(project, sid, check, rec, &mut o) {
                     o.recorded_by = Some("script".into());
-                }
-                if !same_as_before {
-                    if let Some(m) = self.runner.strong_allowed().cloned() {
-                        let req = self.strong_request(project, StrongPurpose::Diagnose, sid, step_title, check, context, Some(run.log));
-                        self.summary.strong_calls += 1;
-                        self.summary.model_calls += 1;
-                        o.diagnosis = Some(match m.verify(&req) {
-                            Ok(r) => r.summary,
-                            Err(e) => format!("診断できませんでした: {e}"),
-                        });
-                    }
                 }
                 o
             }
         }
+    }
+
+    /// Tier 3 on a failing re-run script: the strong model follows the steps
+    /// again and says whether the product or the script is at fault. A wrong
+    /// script is rebuilt only when the rewrite passes when Kantoku runs it.
+    #[allow(clippy::too_many_arguments)]
+    fn diagnose(
+        &mut self,
+        project: &mut Project,
+        model: &Arc<dyn StrongModel>,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        rel: &str,
+        failed: &ScriptRun,
+    ) -> Diagnosed {
+        let mut req =
+            self.strong_request(project, StrongPurpose::Diagnose, sid, step_title, check, context, Some(failed.log.clone()));
+        req.previous_script = std::fs::read_to_string(project.abs(rel)).ok();
+        req.previous_exit_code = failed.exit_code;
+        self.summary.strong_calls += 1;
+        self.summary.model_calls += 1;
+        self.note(&format!("{sid}/{}: 強いモデル（{}）に落ちた理由を切り分けさせています", check.id, model.name()));
+        let reply = match model.verify(&req) {
+            Ok(r) => r,
+            Err(e) => {
+                let d = format!("診断できませんでした: {e}");
+                return Diagnosed::Failed { note: d.clone(), diagnosis: d, repair: None };
+            }
+        };
+        let why = one_line(&reply.summary);
+        let product = || Diagnosed::Failed { note: format!("診断: {why}"), diagnosis: why.clone(), repair: None };
+        let script_wrong = reply.cause == Some(FailureCause::Script);
+        let rewrite = reply.script.as_deref().filter(|b| !b.trim().is_empty());
+        let Some((limit, window)) = self.runner.script_repair else { return product() };
+        if !script_wrong {
+            return product();
+        }
+        if reply.verdict != StrongVerdict::Passed {
+            // "The script is wrong" but the product did not meet the expectation either.
+            return Diagnosed::Failed {
+                note: format!("診断（スクリプトのせいと答えたが、踏み直しても期待を満たさなかったため作り直さない）: {why}"),
+                diagnosis: why.clone(),
+                repair: None,
+            };
+        }
+        let key = repair::key(sid, &check.id);
+        let fail = |this: &mut Self, outcome: RepairOutcome, note: String| {
+            let recent = this.repairs.recent(&key, &check.def_hash);
+            this.repairs.remember(
+                &key,
+                RepairLog {
+                    at: chrono::Local::now().to_rfc3339(),
+                    def_hash: check.def_hash.clone(),
+                    outcome,
+                    why: why.clone(),
+                    previous: None,
+                    actor: Some(reply.actor.clone()),
+                },
+            );
+            Diagnosed::Failed {
+                note,
+                diagnosis: why.clone(),
+                repair: Some(ScriptRepair { outcome, why: why.clone(), previous: None, recent_repairs: recent }),
+            }
+        };
+        let Some(body) = rewrite else {
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、書き直しがなかった（{why}）"));
+        };
+        if !self.repairs.allowed(&key, &check.def_hash, limit) {
+            let recent = self.repairs.recent(&key, &check.def_hash);
+            return fail(
+                self,
+                RepairOutcome::Limited,
+                format!(
+                    "同じ定義のままスクリプトの作り直しが続いている（最近 {window} 回の見張りで {} 回目になる）ため作り直さない: {why}",
+                    recent + 1
+                ),
+            );
+        }
+        if project.redactor().has_private_path(body) {
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、{SCRIPT_HAS_ABSOLUTE_PATH}"));
+        }
+        // Run the rewrite from `.kantoku/` first; the old script stays until it passes.
+        let candidate = self.state_dir.join("watch").join("repair-candidates").join(sid).join(format!("{}.sh", check.id));
+        let text = with_header(body, sid, &check.id, &check.def_hash);
+        if let Err(e) = write_script(&candidate, &text) {
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、書き直しを置けなかった: {e}"));
+        }
+        let run = run_script(&candidate, self.root, self.runner.script_timeout);
+        let _ = std::fs::remove_file(&candidate);
+        if run.error.is_some() || run.exit_code != Some(0) {
+            let how = run.error.clone().unwrap_or_else(|| {
+                format!(
+                    "終了コード {}: {}",
+                    run.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                )
+            });
+            return fail(
+                self,
+                RepairOutcome::RewriteFailed,
+                format!("スクリプトの作り直しを試したが通らなかった（{how}）。強いモデルの見立て: {why}"),
+            );
+        }
+        // The rewrite passed: move the old script away (never delete it), then replace.
+        let abs = project.abs(rel);
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let backup = self.state_dir.join("watch").join("replaced-scripts").join(sid).join(format!("{}-{stamp}.sh", check.id));
+        let moved = backup
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|_| std::fs::copy(&abs, &backup).map(|_| ()));
+        if let Err(e) = moved {
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しは通ったが、古いスクリプトを退避できなかった: {e}"));
+        }
+        if let Err(e) = write_script(&abs, &text) {
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しは通ったが、置き換えられなかった: {e}"));
+        }
+        let previous = backup
+            .strip_prefix(self.root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| format!("{}/watch/replaced-scripts/{sid}/{}-{stamp}.sh", super::STATE_DIR_NAME, check.id));
+        self.repairs.remember(
+            &key,
+            RepairLog {
+                at: chrono::Local::now().to_rfc3339(),
+                def_hash: check.def_hash.clone(),
+                outcome: RepairOutcome::Replaced,
+                why: why.clone(),
+                previous: Some(previous.clone()),
+                actor: Some(reply.actor.clone()),
+            },
+        );
+        let recent = self.repairs.recent(&key, &check.def_hash);
+        let summary = format!("スクリプトを作り直した（古いスクリプトの誤り: {why}）");
+        let mut extra = serde_json::Map::new();
+        extra.insert(EVIDENCE_REPAIR_KEY.into(), serde_json::json!({ "why": why, "previous": previous }));
+        let rec = CheckRecord::new(RecordState::Passed, By::Script).actor(reply.actor.clone()).evidence(Evidence {
+            summary: Some(summary.clone()),
+            script: Some(rel.to_string()),
+            exit_code: Some(0),
+            log: excerpt(&run.log),
+            extra,
+            ..Default::default()
+        });
+        let mut o = self.outcome(sid, check, CheckResult::Passed, "script");
+        o.script = Some(rel.to_string());
+        o.exit_code = Some(0);
+        o.summary = Some(summary);
+        o.repair = Some(ScriptRepair { outcome: RepairOutcome::Replaced, why, previous: Some(previous), recent_repairs: recent });
+        if self.record(project, sid, check, rec, &mut o) {
+            o.recorded_by = Some("script".into());
+        }
+        Diagnosed::Repaired(Box::new(o))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -759,6 +954,8 @@ impl Run<'_> {
             header: script_header(sid, &check.id, &check.def_hash),
             context: context.to_string(),
             previous_log: previous_log.map(|l| excerpt(&l).unwrap_or_default()),
+            previous_script: None,
+            previous_exit_code: None,
         }
         .with_project_dir(project)
     }
@@ -867,6 +1064,20 @@ impl Run<'_> {
             }
         }
     }
+}
+
+/// What [`Run::diagnose`] decided.
+enum Diagnosed {
+    /// The script was rebuilt and the check recorded passed.
+    Repaired(Box<CheckOutcome>),
+    /// Record `failed`; `note` goes into the reason.
+    Failed { diagnosis: String, note: String, repair: Option<ScriptRepair> },
+}
+
+/// One line of at most 200 characters.
+fn one_line(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.chars().take(200).collect()
 }
 
 trait WithProjectDir {

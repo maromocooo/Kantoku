@@ -8,6 +8,11 @@
 //! check that cannot be scripted is recorded from the model's own
 //! observation (`by: model`, with its summary as evidence).
 //!
+//! When a re-run script fails, the strong model also tells whether the
+//! product or the script is at fault ([`FailureCause`]); for a wrong script it
+//! leaves a rewrite, which Kantoku uses only if it passes when Kantoku runs it
+//! (see `verify.rs`).
+//!
 //! Implementations:
 //! * [`AgentCliStrongModel`] — the existing agent CLIs (`claude` / `codex` /
 //!   `agy`, through [`crate::workers`]).
@@ -34,8 +39,10 @@ pub enum StrongPurpose {
     Regenerate,
     /// The judge was not sure about a result: verify (and script) again.
     Escalated,
-    /// The re-run script failed: say why (the result stays as the script
-    /// recorded it; nothing is rewritten).
+    /// The re-run script failed: follow the steps again and say whether the
+    /// product or the script is at fault ([`StrongReply::cause`]). For a wrong
+    /// script, leave a rewrite (Kantoku runs it and replaces the old script
+    /// only when the rewrite passes).
     Diagnose,
 }
 
@@ -64,6 +71,25 @@ pub struct StrongRequest {
     /// For [`StrongPurpose::Diagnose`]: the failing script's output.
     #[serde(default)]
     pub previous_log: Option<String>,
+    /// For [`StrongPurpose::Diagnose`]: the failing script itself.
+    #[serde(default)]
+    pub previous_script: Option<String>,
+    /// For [`StrongPurpose::Diagnose`]: the failing script's exit code.
+    #[serde(default)]
+    pub previous_exit_code: Option<i32>,
+}
+
+/// For [`StrongPurpose::Diagnose`]: who is at fault for the failing script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCause {
+    /// The product does not meet the check's definition (the script is right).
+    Product,
+    /// The product meets the definition; the script is wrong (stricter than
+    /// the expectation, relies on an old output format or on the environment).
+    Script,
+    /// Cannot tell.
+    Unknown,
 }
 
 /// What the strong model observed.
@@ -85,8 +111,13 @@ pub struct StrongReply {
     /// One line of what it saw (or, for a diagnosis, why it failed).
     pub summary: String,
     /// The re-run script it wrote (`None` = the check cannot be scripted).
+    /// For a diagnosis: the rewrite of a wrong script (only with
+    /// [`FailureCause::Script`]).
     #[serde(default)]
     pub script: Option<String>,
+    /// For a diagnosis: who is at fault (`None` = not answered = unknown).
+    #[serde(default)]
+    pub cause: Option<FailureCause>,
 }
 
 /// The swap point for tier 3.
@@ -128,6 +159,7 @@ impl MockStrongModel {
                 verdict,
                 summary: format!("手順を踏んで {} のスクリプトを書いた", req.check),
                 script: Some(format!("#!/usr/bin/env bash\n{}\nset -euo pipefail\n{body}\n", req.header)),
+                cause: None,
             })
         })
     }
@@ -186,13 +218,31 @@ impl AgentCliStrongModel {
 
 pub const RESULT_MARKER: &str = "KANTOKU_VERIFY_RESULT:";
 pub const SUMMARY_MARKER: &str = "KANTOKU_VERIFY_SUMMARY:";
+/// The diagnosis line: `KANTOKU_VERIFY_CAUSE: product|script|unknown`.
+pub const CAUSE_MARKER: &str = "KANTOKU_VERIFY_CAUSE:";
+
+/// What a script (first one or rewrite) checks: exactly the expectation.
+const SCRIPT_SCOPE_RULES: &str = "- 期待に書かれたことは 1 つも落とさずに全部確かめる。\n\
+     - 期待に書かれていないこと（行全体の完全一致・行数・順番・ほかの出力がないことなど）は確かめない。定義にない厳しさを足さない。\n";
 
 /// The prompt given to the agent CLI.
 pub fn agent_prompt(req: &StrongRequest) -> String {
+    let diagnose = req.purpose == StrongPurpose::Diagnose;
     let task = match req.purpose {
         StrongPurpose::Diagnose => format!(
-            "再実行用スクリプトが落ちました。手順を実際に踏み、落ちた理由を 1 行で答えてください。スクリプトは書き直さないでください。\n\nスクリプトの出力:\n```\n{}\n```",
-            req.previous_log.as_deref().unwrap_or("（出力なし）")
+            "このチェックの再実行用スクリプトが落ちました。落ちたのがプロダクトのせいか、スクリプトのせいかを切り分けてください。\n\
+             1. スクリプトの出力だけで決めず、チェックの操作を自分で実際に踏み直し、結果が期待を満たすか確かめる。\n\
+             2. 次のどれかに決める:\n\
+             \x20  - product: プロダクトが期待を満たしていない（スクリプトは正しい）。\n\
+             \x20  - script: プロダクトは期待を満たしていて、スクリプトのほうが間違っている（期待より厳しい・古い出力の形に頼っている・環境に頼っている）。\
+             このときだけ、書き直したスクリプトを `{draft}` に書く。\n\
+             \x20  - unknown: どちらか判断できない。\n\
+             3. 書き直しは「落ちたスクリプトを通るようにする」ことではない。期待を確かめるスクリプトを書き直す。甘くしない。\n\n\
+             落ちたスクリプト（終了コード {code}）:\n```bash\n{script}\n```\n\nスクリプトの出力:\n```\n{log}\n```",
+            draft = req.draft_path.display(),
+            code = req.previous_exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+            script = req.previous_script.as_deref().unwrap_or("（読めなかった）").trim_end(),
+            log = req.previous_log.as_deref().unwrap_or("（出力なし）"),
         ),
         _ => format!(
             "このチェックの手順を実際に踏んで確かめ、2 回目からモデルなしで確かめ直せる再実行用スクリプト（bash）を `{}` に書いてください。",
@@ -208,16 +258,15 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          - 期待: {expect}\n\n\
          {task}\n\n\
          スクリプトの決まり（docs/scenario-format.md 18.6）:\n\
-         {draft_line}\
+         - 書く場所（リポジトリのルートから）: {draft}\n\
          - 先頭 10 行以内に次の 2 行を入れる:\n{header}\n\
          - カレントディレクトリはリポジトリのルート。終了コードは 0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた。\n\
+         {scope}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
          {rules}\
-         - 自分で「通った」と記録しない。結果は最後に次の 2 行で答える:\n\
-         {RESULT_MARKER} passed|failed|cannot\n\
-         {SUMMARY_MARKER} <見たことを 1 行で>\n\n\
+         - 自分で「通った」と記録しない。{answer}\n\n\
          シナリオの文脈:\n{context}\n",
         root = req.root.display(),
         scenario = req.scenario,
@@ -227,12 +276,20 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         op = req.operation,
         expect = req.expect,
         header = req.header,
-        draft_line = if req.purpose == StrongPurpose::Diagnose {
-            String::new()
+        draft = req.draft_path.strip_prefix(&req.root).unwrap_or(&req.draft_path).display(),
+        scope = SCRIPT_SCOPE_RULES,
+        answer = if diagnose {
+            format!(
+                "結果は最後に次の 3 行で答える:\n\
+                 {CAUSE_MARKER} product|script|unknown\n\
+                 {RESULT_MARKER} passed|failed|cannot（自分で踏み直して、期待を満たしたか）\n\
+                 {SUMMARY_MARKER} <product なら落ちた理由、script なら古いスクリプトがなぜ間違っていたかを 1 行で>"
+            )
         } else {
             format!(
-                "- 書く場所（リポジトリのルートから）: {}\n",
-                req.draft_path.strip_prefix(&req.root).unwrap_or(&req.draft_path).display()
+                "結果は最後に次の 2 行で答える:\n\
+                 {RESULT_MARKER} passed|failed|cannot\n\
+                 {SUMMARY_MARKER} <見たことを 1 行で>"
             )
         },
         context = req.context,
@@ -261,6 +318,23 @@ pub fn parse_agent_output(stdout: &str) -> (Option<StrongVerdict>, Option<String
         }
     }
     (verdict, summary)
+}
+
+/// Read the diagnosis line (`KANTOKU_VERIFY_CAUSE:`) from the agent's output.
+pub fn parse_cause(stdout: &str) -> Option<FailureCause> {
+    let mut cause = None;
+    for line in stdout.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', ' ', '`']);
+        if let Some(v) = line.strip_prefix(CAUSE_MARKER) {
+            cause = match v.trim().trim_matches('`').to_ascii_lowercase().as_str() {
+                "product" => Some(FailureCause::Product),
+                "script" => Some(FailureCause::Script),
+                "unknown" => Some(FailureCause::Unknown),
+                _ => cause,
+            };
+        }
+    }
+    cause
 }
 
 fn is_under(rel: &str, prefix: &Path) -> bool {
@@ -311,11 +385,14 @@ impl StrongModel for AgentCliStrongModel {
         let verdict = verdict.ok_or_else(|| {
             format!("強いモデル（{}）の答えに `{RESULT_MARKER}` の行がありません", self.name())
         })?;
+        let cause = if req.purpose == StrongPurpose::Diagnose { parse_cause(&result.stdout) } else { None };
         Ok(StrongReply {
             actor: self.name().to_string(),
             verdict,
             summary: summary.unwrap_or_else(|| "（所見の行なし）".into()),
-            script: if req.purpose == StrongPurpose::Diagnose { None } else { script },
+            // A diagnosis carries a script only as the rewrite of a wrong script.
+            script: if req.purpose == StrongPurpose::Diagnose && cause != Some(FailureCause::Script) { None } else { script },
+            cause,
         })
     }
 }
@@ -340,6 +417,8 @@ mod tests {
             header: "# daihon-check: s/s1-c1\n# def-hash: sha256:x".into(),
             context: String::new(),
             previous_log: None,
+            previous_script: None,
+            previous_exit_code: None,
         }
     }
 
@@ -359,6 +438,46 @@ mod tests {
         assert!(p.contains(".kantoku/verify/drafts/s/s1-c1.sh"));
         assert!(p.contains(RESULT_MARKER));
         assert!(p.contains("自分で「通った」と記録しない"));
+        assert!(p.contains("期待に書かれていないこと"), "no extra strictness: {p}");
+        assert!(p.contains("1 つも落とさずに"), "everything in the expectation: {p}");
+        assert!(!p.contains(CAUSE_MARKER));
+    }
+
+    #[test]
+    fn diagnosis_prompt_asks_for_the_cause_and_a_rewrite_only_for_a_wrong_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path());
+        req.purpose = StrongPurpose::Diagnose;
+        req.previous_script = Some("sample-cli list | grep -qx demo".into());
+        req.previous_exit_code = Some(1);
+        req.previous_log = Some("(no output)".into());
+        let p = agent_prompt(&req);
+        assert!(p.contains(CAUSE_MARKER) && p.contains("product|script|unknown"), "{p}");
+        assert!(p.contains("grep -qx demo") && p.contains("終了コード 1"), "{p}");
+        assert!(p.contains("自分で実際に踏み直し"), "{p}");
+        assert!(p.contains("1 つも落とさずに") && p.contains("甘くしない"), "{p}");
+        assert_eq!(parse_cause("x\n- KANTOKU_VERIFY_CAUSE: `script`\n"), Some(FailureCause::Script));
+        assert_eq!(parse_cause("KANTOKU_VERIFY_CAUSE: maybe"), None);
+    }
+
+    #[test]
+    fn agent_cli_diagnosis_keeps_the_draft_only_for_a_wrong_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path());
+        req.purpose = StrongPurpose::Diagnose;
+        let answer = |cause: &'static str| {
+            Arc::new(MockWorkerRunner::new(WorkerKind::Claude, move |_, _| MockResponse {
+                stdout: format!("KANTOKU_VERIFY_CAUSE: {cause}\nKANTOKU_VERIFY_RESULT: passed\nKANTOKU_VERIFY_SUMMARY: 完全一致は要らない\n"),
+                writes: vec![(".kantoku/verify/drafts/s/s1-c1.sh".into(), "#!/usr/bin/env bash\ntrue\n".into())],
+                ..Default::default()
+            }))
+        };
+        let r = AgentCliStrongModel::new(answer("script"), Duration::from_secs(5)).verify(&req).unwrap();
+        assert_eq!(r.cause, Some(FailureCause::Script));
+        assert!(r.script.is_some());
+        let r = AgentCliStrongModel::new(answer("product"), Duration::from_secs(5)).verify(&req).unwrap();
+        assert_eq!(r.cause, Some(FailureCause::Product));
+        assert!(r.script.is_none());
     }
 
     #[test]
