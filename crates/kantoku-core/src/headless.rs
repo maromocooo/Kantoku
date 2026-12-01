@@ -1,7 +1,7 @@
 //! Headless entry points used as launch-verification commands, e.g.
 //!
 //! ```text
-//! kantoku --headless-chat --project demo --root /path/to/repo "挨拶 CLI が欲しい"
+//! kantoku-app --headless-chat --project demo --root /path/to/repo "挨拶 CLI が欲しい"
 //! ```
 //!
 //! sends one message to the overseer through the same [`AppState`] used by
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::commands::AppState;
+use crate::app_state::AppState;
 use crate::memory::MemoryStore;
 use crate::orchestrator::NullSink;
 
@@ -50,7 +50,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<HeadlessArgs>, String> {
     }
     out.message = rest.join(" ");
     if out.message.trim().is_empty() {
-        return Err("usage: kantoku --headless-chat [--project NAME] [--root DIR] [--db PATH] [--provider deterministic|cli|anthropic_api|openai_api] <message>".into());
+        return Err("usage: kantoku-app --headless-chat [--project NAME] [--root DIR] [--db PATH] [--provider deterministic|cli|anthropic_api|openai_api] <message>".into());
     }
     Ok(Some(out))
 }

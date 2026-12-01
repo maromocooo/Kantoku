@@ -1,0 +1,26 @@
+[package]
+name = "kantoku-core"
+version = "0.1.0"
+description = "Kantoku core: memory, Daihon bridge, orchestrator, workers, daemon and watch — everything that runs without a window"
+edition = "2021"
+# 1.89: std::fs::File::try_lock (watch locks)
+rust-version = "1.89"
+publish = false
+
+[lib]
+name = "kantoku_core"
+path = "src/lib.rs"
+
+# Keep this crate free of tauri / wry / tao so it (and kantoku-cli) builds on
+# headless Linux machines.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

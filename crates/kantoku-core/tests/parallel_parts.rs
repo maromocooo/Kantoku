@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 
 use common::e2e::E2e;
 use common::write_script;
-use kantoku_lib::commands::AppState;
-use kantoku_lib::llm::{MockOverseerBrain, PlanDraft, StepDraft};
-use kantoku_lib::memory::MemoryStore;
-use kantoku_lib::orchestrator::{
+use kantoku_core::app_state::AppState;
+use kantoku_core::llm::{MockOverseerBrain, PlanDraft, StepDraft};
+use kantoku_core::memory::MemoryStore;
+use kantoku_core::orchestrator::{
     CollectingSink, ExecutionStrategy, NullSink, Orchestrator, OrchestratorEvent, PartDecisionSignal, PartStatus,
     PlanDetails,
 };
-use kantoku_lib::workers::{
+use kantoku_core::workers::{
     AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerKind, WorkerSet,
 };
 

@@ -1,76 +1,13 @@
-//! Kantoku backend.
-//!
-//! * [`memory`] — SQLite persistent context store (projects, sessions,
-//!   messages, decisions, glossary, plans, worker runs, settings, events)
-//!   with Japanese-aware cross-project search.
-//! * [`daihon`] — bridge to the Daihon scenario harness (CLI + file fallback).
-//! * [`graph`] — context graph over memory and Daihon scenarios.
-//! * [`llm`] — the overseer brain (local CLI, HTTP API, deterministic).
-//! * [`workers`] — claude / codex / agy routing and runners.
-//! * [`orchestrator`] — planning → autonomous execution → Daihon course
-//!   correction → verified completion report, and cross-project Q&A.
-//! * [`runtime_log`] — ring buffer of live process activity for the UI.
-//! * [`commands`] — Tauri IPC surface; [`headless`] — CLI smoke entry.
+//! Kantoku desktop app (Tauri). Everything that runs without a window lives
+//! in [`kantoku_core`]; this crate only holds the IPC surface
+//! ([`commands`]) and the window lifecycle ([`run`]).
 
-pub mod active_agents;
-pub mod attachments;
 pub mod commands;
-pub mod daemon;
-pub mod daihon;
-pub mod graph;
-pub mod headless;
-pub mod llm;
-pub mod memory;
-pub mod models;
-pub mod notify;
-pub mod orchestrator;
-pub mod process;
-pub mod runtime_log;
-pub mod settings;
-pub mod workers;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use kantoku_core::{daemon, orchestrator, process, settings};
 use tauri::Manager;
-
-/// Resolve a user-supplied or stored directory path to an absolute directory
-/// path. Expands a leading `~/` and recovers Unix paths missing their leading
-/// `/` (e.g. `Users/alice/proj` accepted when a macOS `.app` launches with
-/// `cwd = /`). Existing absolute paths are returned unchanged so symlinks and
-/// test temp dirs keep their spelling.
-pub fn normalize_dir_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let expanded = if trimmed == "~" {
-        std::env::var_os("HOME").map(PathBuf::from)?
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
-    } else {
-        PathBuf::from(trimmed)
-    };
-    if expanded.is_absolute() {
-        return expanded.is_dir().then_some(expanded);
-    }
-    if expanded.is_dir() {
-        if let Ok(cwd) = std::env::current_dir() {
-            let joined = cwd.join(&expanded);
-            if joined.is_dir() {
-                return Some(joined);
-            }
-        }
-        return std::fs::canonicalize(&expanded).ok();
-    }
-    #[cfg(unix)]
-    {
-        let rooted = Path::new("/").join(&expanded);
-        if rooted.is_dir() {
-            return Some(rooted);
-        }
-    }
-    None
-}
 
 /// Database location: `$KANTOKU_DB_PATH`, else `<app data dir>/kantoku.db`.
 fn database_path(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -88,8 +25,8 @@ pub fn run() {
                 .parent()
                 .map(|p| p.join("state"))
                 .unwrap_or_else(|| PathBuf::from("state"));
-            let store = memory::MemoryStore::open(&db)?;
-            let state = commands::AppState::new(store, state_dir.clone()).with_db_path(&db);
+            let store = kantoku_core::memory::MemoryStore::open(&db)?;
+            let state = kantoku_core::app_state::AppState::new(store, state_dir.clone()).with_db_path(&db);
             let logs = state.runtime_logs.clone();
             let local_agents = state.active_agents.clone();
             let daemon_agents = state.daemon_active_agents.clone();

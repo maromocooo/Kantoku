@@ -20,16 +20,16 @@ use std::time::{Duration, Instant};
 
 use common::e2e::E2e;
 use common::write_script;
-use kantoku_lib::commands::AppState;
-use kantoku_lib::llm::{
+use kantoku_core::app_state::AppState;
+use kantoku_core::llm::{
     ClarificationOption, ClarificationQuestion, ClarifyDraft, MockOverseerBrain, PlanDraft, StepDraft,
 };
-use kantoku_lib::memory::MemoryStore;
-use kantoku_lib::orchestrator::{
+use kantoku_core::memory::MemoryStore;
+use kantoku_core::orchestrator::{
     ClarificationAnswerInput, CollectingSink, Intent, NullSink, Orchestrator, OrchestratorEvent, PartDecisionSignal,
     PartStatus, PendingQuestionKind, PlanDetails,
 };
-use kantoku_lib::workers::{
+use kantoku_core::workers::{
     AgyWorkerRunner, ClaudeWorkerRunner, CodexWorkerRunner, TaskKind, WorkerKind, WorkerSet,
 };
 
@@ -163,7 +163,7 @@ fn pre_plan_clarification_has_no_question_cap_saves_decisions_and_creates_plan_w
         .any(|d| d.conclusion.contains("SQLite + CRDT")));
 
     // Pending question is now cleared.
-    assert!(kantoku_lib::orchestrator::clarify::list_open_questions(
+    assert!(kantoku_core::orchestrator::clarify::list_open_questions(
         &store.lock().unwrap(),
         Some(&project.id)
     )
@@ -237,7 +237,7 @@ fn worker_blocker_question_pauses_only_that_part_while_peer_runs_then_resumes_on
     cfg.require_part_approval = false;
     cfg.daihon_watch_after_plan = false;
 
-    let brain: Arc<dyn kantoku_lib::llm::OverseerBrain> = Arc::new(MockOverseerBrain::with_plan(draft_with_assumptions()));
+    let brain: Arc<dyn kantoku_core::llm::OverseerBrain> = Arc::new(MockOverseerBrain::with_plan(draft_with_assumptions()));
     let orch = Orchestrator::new(store.clone(), brain.clone(), workers.clone(), cfg.clone())
         .with_part_signal(signal.clone());
     let plan = orch
@@ -378,7 +378,7 @@ fn two_way_ntfy_server_receives_question_and_applies_phone_replies_for_question_
     let ntfy_state = Arc::new(Mutex::new(MockNtfyState::default()));
     let ntfy_url = spawn_mock_ntfy_server(ntfy_state.clone());
 
-    let brain: Arc<dyn kantoku_lib::llm::OverseerBrain> = Arc::new(
+    let brain: Arc<dyn kantoku_core::llm::OverseerBrain> = Arc::new(
         MockOverseerBrain::with_plan(draft_with_assumptions()).with_clarification(six_question_clarify()),
     );
     let mem = MemoryStore::open(&e.db).unwrap();

@@ -8,13 +8,13 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 
 use common::write_script;
-use kantoku_lib::llm::{
+use kantoku_core::llm::{
     build_brain, ApiCompleter, ApiOverseerBrain, CliCompleter, CliOverseerBrain, FallbackBrain, OverseerBrain,
     PlanRequest, TextCompleter,
 };
-use kantoku_lib::memory::MemoryStore;
-use kantoku_lib::settings::{BrainSettings, CliKind, KantokuSettings, ProviderKind};
-use kantoku_lib::workers::{TaskKind, WorkerKind};
+use kantoku_core::memory::MemoryStore;
+use kantoku_core::settings::{BrainSettings, CliKind, KantokuSettings, ProviderKind};
+use kantoku_core::workers::{TaskKind, WorkerKind};
 
 const PLAN_JSON: &str = r#"{"goal":"挨拶 CLI","summary":"2 ステップ","approach":"最小構成",
  "steps":[{"title":"greet.sh を実装","kind":"implement","instructions":"greet.sh を作る","expected_paths":["greet.sh"],"recommended_worker":"claude"},
@@ -123,7 +123,7 @@ fn cli_brain_attaches_read_only_repo_flags_when_project_root_exists() {
     let brain = CliOverseerBrain::new(c);
 
     let reply = brain
-        .chat(&kantoku_lib::llm::ChatRequest {
+        .chat(&kantoku_core::llm::ChatRequest {
             project_name: "my-repo".into(),
             project_root: Some(repo.to_string_lossy().into_owned()),
             message: "試す手順をコマンド付きで教えて".into(),

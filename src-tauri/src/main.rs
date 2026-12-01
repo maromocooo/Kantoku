@@ -3,11 +3,11 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(code) = kantoku_lib::daemon::run_from_args(&args) {
+    if let Some(code) = kantoku_core::daemon::run_from_args(&args) {
         std::process::exit(code);
     }
-    if let Some(code) = kantoku_lib::headless::run_from_args(&args) {
+    if let Some(code) = kantoku_core::headless::run_from_args(&args) {
         std::process::exit(code);
     }
-    kantoku_lib::run();
+    kantoku_app_lib::run();
 }

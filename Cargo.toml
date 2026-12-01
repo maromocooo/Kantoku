@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+# `crates/*` picks up every library / CLI crate (kantoku-core, kantoku-cli and
+# later additions such as kantoku-judge) without editing this list.
+members = ["src-tauri", "crates/*"]
+default-members = ["src-tauri", "crates/*"]
+
+[profile.dev.package."*"]
+opt-level = 1

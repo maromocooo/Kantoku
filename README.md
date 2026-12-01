@@ -26,12 +26,14 @@ It also persists conversations, design decisions, and glossary terms across proj
 - **Non-Blocking Blocker Questions**: If a worker gets genuinely blocked on a human decision, only that part pauses in `Needs Input` while independent peer parts keep progressing in parallel.
 - **Unified Two-Way Smartphone Notifications (`ntfy`)**: Configure `ntfy` once in Settings to receive pre-plan questions, part review alerts, and Daihon scenario pass notifications on your phone—and answer or approve directly by tapping action buttons or replying from the `ntfy` app.
 - **Daihon Alignment & Auto-Fix Loop**: Auto-initializes Daihon scenarios/togaki on plan approval, watches for `[DRIFT]` warnings, automatically triggers targeted fix rounds when checks fail, and keeps the Daihon view synced in the background.
-- **Background Daemon & Live Agent Telemetry**: Optionally run plans inside a `launchd` background daemon (`kantoku --daemon`) so work continues even if you close the window. Track every live agent/subagent instance and filter runtime logs per instance.
+- **One Background Daemon & Live Agent Telemetry**: Optionally run plans inside a single background daemon (started by the app as `kantoku-app --daemon`, by the headless CLI as `kantoku daemon start`, or by `launchd`) so work continues even if you close the window. The same daemon also hosts periodic watches. Track every live agent/subagent instance and filter runtime logs per instance.
+- **Headless CLI (`kantoku`)**: Run the daemon and the watcher without the app (also on Linux machines without a screen). See [Headless CLI](#headless-cli-kantoku).
 - **Cross-Project Memory & Interactive Context Graph**: Local SQLite store with provenance-backed Q&A and an interactive SVG graph linking Projects, Decisions, Glossary Terms, and Daihon Scenarios.
 
 ## Requirements
 
-- macOS 11+, Node.js 20+, Rust (stable), Xcode Command Line Tools
+- Desktop app: macOS 11+, Node.js 20+, Rust (stable, 1.89+), Xcode Command Line Tools
+- Headless CLI only: Rust (stable, 1.89+) on macOS or Linux
 - Local CLIs on your shell `PATH` (automatically discovered even when launched from Finder/Dock): `claude` (default overseer brain & worker), `codex`, `agy`, `daihon`
 - Or an Anthropic / OpenAI API key (configured in **Settings** or via `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
 
@@ -41,21 +43,50 @@ It also persists conversations, design decisions, and glossary terms across proj
 npm install
 npm run tauri dev                          # desktop app with hot reload
 npm run tauri build -- --bundles app       # release build (.app)
-open src-tauri/target/release/bundle/macos/Kantoku.app
+open target/release/bundle/macos/Kantoku.app
 ```
 
 **Browser-only preview (without Tauri)**: run `npm run dev` and open <http://localhost:1420>. When the Tauri IPC bridge is absent, Kantoku runs on built-in demo data. Append `#parts`, `#graph`, `#memory`, `#daihon`, or `#settings` to open a screen directly.
 
 Local data is stored in `~/Library/Application Support/com.kantoku.desktop/kantoku.db` (override with `KANTOKU_DB_PATH`).
 
+The Rust code is a Cargo workspace: `crates/kantoku-core` (everything that runs without a window), `crates/kantoku-cli` (the headless `kantoku` binary) and `src-tauri` (the desktop app, binary `kantoku-app`). Build output goes to `target/` at the repository root.
+
+> **Upgrading from a build before the split:** the app binary inside `Kantoku.app` is now `kantoku-app` (was `kantoku`). If you had installed the `launchd` daemon, reinstall it once from **Settings** (or `kantoku daemon install`) so the agent points at the new binary.
+
 ### Headless Smoke Check
 
 ```bash
-src-tauri/target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku \
+target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku-app \
   --headless-chat --project demo --db /tmp/kantoku-check.db "Build a greeting CLI"
+# or, without bundling: cargo run -p kantoku-app -- --headless-chat ...
 ```
 
 Runs one turn through the same IPC `AppState` and outputs the overseer's reply and plan as JSON (`--provider deterministic` by default, so no login is required).
+
+## Headless CLI (`kantoku`)
+
+`crates/kantoku-cli` builds the `kantoku` binary. It depends only on `kantoku-core` (no Tauri), so it also builds on Linux.
+
+```bash
+cargo install --path crates/kantoku-cli        # or: cargo build -p kantoku-cli --release
+
+# The one background daemon (plan runs + periodic watches)
+kantoku daemon start | stop | status [--json]   # detached; `status` exits 3 when stopped
+kantoku daemon run                              # foreground (what launchd / `start` execute)
+kantoku daemon install | uninstall              # macOS launchd user agent
+
+# The watcher, on a bare repository (no database, no app)
+kantoku watch  --root ~/projects/xxx --once                 # run once
+kantoku watch  --root ~/projects/xxx --interval 15m         # periodic
+kantoku watch  --root ~/projects/xxx --stop
+kantoku status --root ~/projects/xxx [--json]
+```
+
+- The daemon uses `--db` / `--state-dir`, else `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`, else the desktop app's database, so on macOS the CLI and the app share one daemon. On Linux the default database is `$XDG_DATA_HOME/kantoku/kantoku.db`.
+- `kantoku watch` keeps its state in `<repo>/.kantoku/` (the folder ignores itself in Git). It skips a run when the code has not changed since the last completed watch (`--force` runs anyway), and never runs two watches on one repository at once. With `--interval`, a running daemon takes the periodic watch over; otherwise the loop runs in the foreground (`--foreground` forces this).
+- The watch itself currently calls the Daihon CLI (`daihon watch`, `--daihon-bin`). If `daihon` is not installed, `kantoku watch` reports that the watcher is not connected (exit code 4); a `daihon-core` based watcher replaces it in the next stage.
+- `launchd` paths can be redirected for sandboxes and tests: `KANTOKU_LAUNCH_AGENTS_DIR`, `KANTOKU_LAUNCHD_LABEL`, `KANTOKU_LAUNCHCTL` (`none` disables `launchctl`).
 
 ## Screens
 
@@ -93,8 +124,8 @@ Light and dark themes automatically follow macOS appearance.
 ```bash
 npm test                                    # Vitest + React Testing Library
 npm run build                               # tsc --noEmit + Vite production bundle
-cd src-tauri && cargo test                  # Rust unit / integration / E2E tests
-cd src-tauri && cargo clippy --all-targets -- -D warnings
+cargo test --workspace                      # Rust unit / integration / E2E tests (all crates)
+cargo clippy --workspace --all-targets
 ```
 
 ### Repository Layout
@@ -103,7 +134,9 @@ cd src-tauri && cargo clippy --all-targets -- -D warnings
 - `src/mockApi.ts`: in-memory stand-in for browser preview and UI tests
 - `src/views/`: Chat, Parts Board, Context Graph, Memory, Daihon & Workers, Settings
 - `src/components/`: PlanCard, ClarificationCard, ReportCard, RunStatusBar, ActiveAgentsPopover, RuntimeLogDrawer, Sidebar, Composer, Markdown
-- `src-tauri/src/`: `memory` (SQLite), `daihon` (bridge & auto-sync), `graph`, `llm` (CLI / API / deterministic brain), `workers` (runners, router, `git worktree`), `orchestrator` (sequential & parallel pipelines, clarify, verify, drift), `notify` (two-way `ntfy`), `daemon` (`launchd`), `process` (enriched PATH & process groups), `commands` (IPC)
+- `crates/kantoku-core/src/`: `memory` (SQLite), `daihon` (bridge & auto-sync), `graph`, `llm` (CLI / API / deterministic brain), `workers` (runners, router, `git worktree`), `orchestrator` (sequential & parallel pipelines, clarify, verify, drift), `notify` (two-way `ntfy`), `daemon` (the one daemon & `launchd`), `watch` (headless watcher framework), `process` (enriched PATH & process groups), `app_state` (behaviour behind every IPC command)
+- `crates/kantoku-cli/`: the headless `kantoku` CLI
+- `src-tauri/src/`: `commands` (Tauri IPC wrappers) and `run()` (window lifecycle)
 
 ## Documentation
 

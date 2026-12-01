@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{copy_dir, daihon_fixture, fixtures, write_script};
-use kantoku_lib::daihon::{
+use kantoku_core::daihon::{
     CheckMode, CheckState, DaihonClient, DaihonError, ScenarioKind, SnapshotMode, SnapshotSource,
     WatchOptions,
 };
@@ -239,6 +239,6 @@ fn snapshot_serializes_for_the_ui() {
     assert_eq!(json["source"], "files");
     assert_eq!(json["scenarios"][1]["kind"], "togaki");
     assert_eq!(json["drift_warnings"][0]["consecutive_same_stop"], 3);
-    let back: kantoku_lib::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
+    let back: kantoku_core::daihon::DaihonSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(back, snap);
 }

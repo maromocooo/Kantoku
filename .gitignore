@@ -1,10 +1,11 @@
 .daihon/
 node_modules/
 dist/
+/target/
 src-tauri/target/
 .DS_Store
 *.db
 *.db-shm
 *.db-wal
 src-tauri/gen/
-!src-tauri/tests/fixtures/daihon/*/.daihon/
+!crates/kantoku-core/tests/fixtures/daihon/*/.daihon/

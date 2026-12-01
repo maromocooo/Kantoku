@@ -3,7 +3,7 @@
 mod common;
 
 use common::seed;
-use kantoku_lib::memory::{group_by_project, HitKind, MemoryStore, NewTerm};
+use kantoku_core::memory::{group_by_project, HitKind, MemoryStore, NewTerm};
 
 // ---------------------------------------------------------------------------
 // Step 1: 複数プロジェクトのコンテキストと意思決定記録の永続蓄積

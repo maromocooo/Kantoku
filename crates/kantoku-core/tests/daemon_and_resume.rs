@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kantoku_lib::commands::AppState;
-use kantoku_lib::daemon::{self, DaemonClient};
-use kantoku_lib::llm::DeterministicBrain;
-use kantoku_lib::memory::{MemoryStore, StepUpdate};
-use kantoku_lib::orchestrator::{NullSink, OrchestratorEvent};
-use kantoku_lib::workers::{MockResponse, MockWorkerRunner, WorkerKind, WorkerSet};
+use kantoku_core::app_state::AppState;
+use kantoku_core::daemon::{self, DaemonClient};
+use kantoku_core::llm::DeterministicBrain;
+use kantoku_core::memory::{MemoryStore, StepUpdate};
+use kantoku_core::orchestrator::{NullSink, OrchestratorEvent};
+use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerKind, WorkerSet};
 
 fn mock_workers(log: Arc<std::sync::Mutex<Vec<String>>>) -> WorkerSet {
     let make = |kind: WorkerKind| {
@@ -185,8 +185,8 @@ fn daemon_socket_executes_plan_and_streams_events_for_reconnecting_clients() {
 
 #[test]
 fn chat_investigation_spawns_background_subagent_tracks_active_agent_and_reports_back() {
-    use kantoku_lib::active_agents::AgentRole;
-    use kantoku_lib::orchestrator::{CollectingSink, Intent};
+    use kantoku_core::active_agents::AgentRole;
+    use kantoku_core::orchestrator::{CollectingSink, Intent};
     use std::sync::mpsc;
 
     let dir = tempfile::tempdir().unwrap();

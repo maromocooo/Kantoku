@@ -37,7 +37,7 @@ daihon notify test
 
 ### 1-2. `Kantoku.app` の起動と設定確認
 ```bash
-open ~/kantoku/src-tauri/target/release/bundle/macos/Kantoku.app
+open ~/kantoku/target/release/bundle/macos/Kantoku.app
 ```
 左サイドバー **「設定」** を 1 度だけ確認します（既定のままでも動きます）：
 - **俯瞰エージェントの脳**: `ローカル CLI`（既定: `claude --model opus --effort high`）※ Anthropic / OpenAI API キー方式も選択可
@@ -113,11 +113,14 @@ daihon tui
 # 独立見張り役で今すぐ全シナリオを検証
 daihon watch --dry-run-notify
 
-# 長時間開発の裏見張りデーモン（任意）
-daihon watch --interval 15m --background
-daihon watch --daemon-status   # 稼働確認
-daihon watch --stop            # 停止
+# 長時間開発の裏見張り（任意）：Kantoku のデーモン 1 本が引き受けます
+kantoku daemon start                       # アプリの「デーモン実行」と同じ 1 本のデーモン
+kantoku watch --root . --interval 15m      # 定期の見張りをデーモンに登録
+kantoku status --root .                    # 見張りの状況
+kantoku watch --root . --stop              # 停止
 ```
+
+> `kantoku` は画面なしの CLI です（`cargo install --path crates/kantoku-cli`）。アプリがなくても、Ubuntu などコードのある機械で同じように動きます。旧来の `daihon watch --background` の常駐は、この Kantoku のデーモンに一本化していきます。
 
 ### 4-3. 追加条件（ト書き）を後から足したいとき
 どちらから足しても OK です（両方同じ `scenarios/` に統一されます）：
@@ -184,6 +187,8 @@ daihon fix        # 停止ステップからタスク起票 → 開発役 → �
 - **見張り実行ログ**: `<repo>/.daihon/runs/*.json`
 - **レート制限等の中断ログ**: `<repo>/.daihon/aborts/*.json`（`status` / TUI に `[中断]` 表示）
 - **Kantoku DB**: `~/Library/Application Support/com.kantoku.desktop/kantoku.db`（テスト分離は `KANTOKU_DB_PATH`）
+- **Kantoku デーモン**: `kantoku daemon status`（ログは `~/Library/Application Support/com.kantoku.desktop/state/kantokud.log`、状態フォルダは `KANTOKU_STATE_DIR` で変更可）
+- **Kantoku の見張りの状態**: `kantoku status --root <repo>`（中身は `<repo>/.kantoku/watch/`）
 - **`.daihon.toml` のおすすめ追加設定（任意）**:
   - `watcher_fallbacks = ["agy"]`（見張り役が上限到達したときの自動フォールバック）
   - `[agents.extra_args] claude = ["--model", "opus", "--effort", "high"]`

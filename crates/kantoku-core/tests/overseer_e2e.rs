@@ -4,19 +4,18 @@
 
 mod common;
 
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::e2e::{git, greet_plan, E2e, REQUEST};
-use kantoku_lib::commands::AppState;
-use kantoku_lib::llm::{DeterministicBrain, DeviationKind, MockOverseerBrain, OverseerBrain};
-use kantoku_lib::memory::{FileChange, MemoryStore};
-use kantoku_lib::orchestrator::{
+use kantoku_core::app_state::AppState;
+use kantoku_core::llm::{DeterministicBrain, DeviationKind, MockOverseerBrain, OverseerBrain};
+use kantoku_core::memory::{FileChange, MemoryStore};
+use kantoku_core::orchestrator::{
     CollectingSink, Intent, NullSink, Orchestrator, OrchestratorError, OrchestratorEvent, OverseerContext,
 };
-use kantoku_lib::process::run_shell;
-use kantoku_lib::workers::{run_worker, WorkerKind, WorkerRunner, WorkerTask};
+use kantoku_core::process::run_shell;
+use kantoku_core::workers::{run_worker, WorkerKind, WorkerRunner, WorkerTask};
 
 fn mock_brain() -> Arc<MockOverseerBrain> {
     Arc::new(MockOverseerBrain::with_plan(greet_plan()))
@@ -81,26 +80,8 @@ fn list_plans_returns_plan_history_through_ipc_state() {
     assert_eq!(plans[0].status, "planning");
 }
 
-/// s1-c1 (launch verification): the built `kantoku` app binary starts in
-/// headless mode and completes a send / receive with the overseer.
-#[test]
-fn s1_c1_app_binary_headless_chat_launch_check() {
-    let e = E2e::new();
-    let out = Command::new(env!("CARGO_BIN_EXE_kantoku"))
-        .args(["--headless-chat", "--project", "launch-check", "--db"])
-        .arg(e.dir.path().join("headless.db"))
-        .arg("--root")
-        .arg(&e.root)
-        .arg(REQUEST)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["sent"], REQUEST);
-    assert_eq!(v["intent"], "dev_request");
-    assert_eq!(v["plan_status"], "planning");
-    assert!(v["reply"].as_str().unwrap().contains("承認"));
-}
+// s1-c1 (launch verification of the built app binary) lives in
+// `src-tauri/tests/headless_launch.rs`, next to the binary it launches.
 
 /// s1-c2: a request produces a plan (approach + steps + recommended worker)
 /// instead of implementation; nothing runs until approval; approval moves
@@ -515,10 +496,10 @@ fn persistent_failure_stops_after_correction_budget() {
     let mut config = e.config();
     config.max_course_corrections = 1;
     // Every launch fails: both claude and the fallback codex binary are missing.
-    let workers = kantoku_lib::workers::WorkerSet::new()
-        .with(kantoku_lib::workers::ClaudeWorkerRunner::new("/nonexistent/claude"))
-        .with(kantoku_lib::workers::CodexWorkerRunner::new("/nonexistent/codex"))
-        .with(kantoku_lib::workers::AgyWorkerRunner::new("/nonexistent/agy"));
+    let workers = kantoku_core::workers::WorkerSet::new()
+        .with(kantoku_core::workers::ClaudeWorkerRunner::new("/nonexistent/claude"))
+        .with(kantoku_core::workers::CodexWorkerRunner::new("/nonexistent/codex"))
+        .with(kantoku_core::workers::AgyWorkerRunner::new("/nonexistent/agy"));
     let orch = Orchestrator::new(store.clone(), mock_brain(), workers, config);
     let plan = orch.handle_message(&project.id, None, REQUEST).unwrap().plan.unwrap();
     let outcome = orch.approve_and_run_plan(&plan.id).unwrap();
@@ -631,7 +612,7 @@ fn s5_untrusted_worker_commands_are_not_executed() {
 /// steps of the report.
 #[test]
 fn s5_built_artifact_usage_is_verified_after_build_and_reported() {
-    use kantoku_lib::workers::{MockResponse, MockWorkerRunner, WorkerSet};
+    use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerSet};
     let e = E2e::new();
     let store = e.open_store();
     let project = e.project(&store);
@@ -672,7 +653,7 @@ fn s5_built_artifact_usage_is_verified_after_build_and_reported() {
 /// deterministic variant used for unit-level checks).
 #[test]
 fn in_memory_mock_workers_drive_the_same_flow() {
-    use kantoku_lib::workers::{MockResponse, MockWorkerRunner, WorkerSet};
+    use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerSet};
     let e = E2e::new();
     let store = e.open_store();
     let project = e.project(&store);
@@ -743,7 +724,7 @@ fn runtime_log_records_and_emits_orchestrator_worker_and_daihon_activity() {
     assert!(msgs.iter().any(|m| m.starts_with("作業エージェント codex 完了: exit Some(0)")), "{msgs:?}");
     assert!(logs.iter().any(|l| l.source == "daihon" && l.message.starts_with("daihon: 状態取得完了")));
     assert!(logs.iter().any(|l| l.source == "verify" && l.message.starts_with("検証コマンドを")));
-    assert!(logs.len() <= kantoku_lib::runtime_log::RUNTIME_LOG_CAPACITY);
+    assert!(logs.len() <= kantoku_core::runtime_log::RUNTIME_LOG_CAPACITY);
 
     state.clear_runtime_logs();
     assert!(state.get_runtime_logs().is_empty());
