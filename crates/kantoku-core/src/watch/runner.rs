@@ -2,10 +2,10 @@
 //!
 //! The framework around it ([`super::Watcher`]: scheduling, locking,
 //! skip-if-unchanged, state and status) does not care how a watch is done.
-//! Today the only real runner is [`DaihonCliWatchRunner`], which bridges to
-//! the v1 `daihon watch` CLI exactly like the desktop app does. The next
-//! stage replaces it with a runner built on Daihon's shared `daihon-core`
-//! crate (script re-run → judge model → strong model).
+//! The default runner is [`super::verify::CoreWatchRunner`], built on
+//! Daihon's shared `daihon-core` crate (script re-run → judge model → strong
+//! model). [`DaihonCliWatchRunner`], the bridge to the v1 `daihon watch` CLI,
+//! stays selectable (`--runner daihon-cli`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -58,6 +58,126 @@ pub struct RunnerOutput {
     pub details: Option<String>,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// Per-check results of the daihon-core runner (`None` for runners that
+    /// do not verify check by check, such as the v1 CLI bridge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifySummary>,
+}
+
+/// What happened to one check in a watch run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckResult {
+    /// Verified and passed (recorded).
+    Passed,
+    /// Verified and failed (recorded with a one-line reason).
+    Failed,
+    /// Cannot be run in this environment (script exit 77, or the strong model
+    /// could not do it). The state is unchanged.
+    Skipped,
+    /// Needs a model (judge or strong) that was not available or not allowed
+    /// (`--no-model`). The state is unchanged.
+    NeedsModel,
+    /// The re-run script was written for an older definition of the check;
+    /// it was not used and must be regenerated. The state is unchanged.
+    StaleScript,
+    /// Not re-verified: the judge saw no reason to (no script, already
+    /// passed, nothing related changed). The state is unchanged.
+    Kept,
+    /// Kantoku could not verify it (script could not start, model error…).
+    Error,
+}
+
+impl CheckResult {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            CheckResult::Passed => "通った",
+            CheckResult::Failed => "落ちた",
+            CheckResult::Skipped => "この環境では実行できない",
+            CheckResult::NeedsModel => "モデル待ち",
+            CheckResult::StaleScript => "スクリプトの作り直しが要る",
+            CheckResult::Kept => "据え置き",
+            CheckResult::Error => "エラー",
+        }
+    }
+}
+
+/// One check's outcome in [`VerifySummary::checks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckOutcome {
+    pub scenario: String,
+    pub check: String,
+    pub result: CheckResult,
+    /// Which tier decided: `script` (1), `judge` (2), `model` (3) or `none`.
+    pub via: String,
+    /// `by` of the record written to `state/` (`None` = nothing recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// One line: the reason of a failure, why a check was skipped, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Re-run script (relative to the repository root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// The strong model's diagnosis of a failure (not recorded as a result).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<String>,
+}
+
+/// A scenario the run did not verify, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioNote {
+    pub scenario: String,
+    pub reason: String,
+}
+
+/// Check-by-check result of a daihon-core watch run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifySummary {
+    /// `v1` or `v2`.
+    pub script_version: String,
+    /// `--no-model` was in effect.
+    pub no_model: bool,
+    /// Calls of a model: the strong model plus judges that are models
+    /// (the built-in heuristic judge is not a model and is not counted).
+    pub model_calls: u32,
+    pub strong_calls: u32,
+    pub judge_calls: u32,
+    pub checks: Vec<CheckOutcome>,
+    /// Scenarios that were not verified (blocked, undetailed, declined…).
+    #[serde(default)]
+    pub not_verified: Vec<ScenarioNote>,
+    /// Format errors found while reading the script (the run continues).
+    #[serde(default)]
+    pub format_errors: usize,
+}
+
+impl VerifySummary {
+    pub fn count(&self, r: CheckResult) -> usize {
+        self.checks.iter().filter(|c| c.result == r).count()
+    }
+
+    /// `通った 2・落ちた 0・…（モデル呼び出し 0 回）`
+    pub fn headline(&self) -> String {
+        let parts: Vec<String> = [
+            CheckResult::Passed,
+            CheckResult::Failed,
+            CheckResult::Skipped,
+            CheckResult::NeedsModel,
+            CheckResult::StaleScript,
+            CheckResult::Kept,
+            CheckResult::Error,
+        ]
+        .into_iter()
+        .filter_map(|r| {
+            let n = self.count(r);
+            (n > 0 || matches!(r, CheckResult::Passed | CheckResult::Failed)).then(|| format!("{} {n}", r.label_ja()))
+        })
+        .collect();
+        format!("{}（モデル呼び出し {} 回）", parts.join("・"), self.model_calls)
+    }
 }
 
 impl RunnerOutput {
@@ -67,6 +187,7 @@ impl RunnerOutput {
             summary: summary.into(),
             details: None,
             exit_code: None,
+            verify: None,
         }
     }
 

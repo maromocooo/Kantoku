@@ -21,7 +21,10 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 ureq = { version = "2", features = ["json"] }
+# The one parser of the Daihon script format (v1 and v2). Kantoku keeps no
+# parser of its own.
 daihon-core = { git = "https://github.com/maromocooo/Daihon", branch = "dev" }
+kantoku-judge = { path = "../kantoku-judge" }
 
 [dev-dependencies]
 tempfile = "3"

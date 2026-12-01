@@ -3,10 +3,17 @@
 //! Ported from Daihon's `watcher::drift::compute_worktree_fingerprint`: the
 //! hash covers `git rev-parse HEAD` plus every dirty path from
 //! `git status --porcelain` (with its size and mtime), so a commit or an
-//! uncommitted edit both change it. Harness state, scenario files written back
-//! by the v1 watcher, agent instruction files and build output are ignored so
-//! the watcher's own write-backs never look like code edits. Non-Git
-//! directories fall back to a shallow (2-level) file scan.
+//! uncommitted edit both change it. Harness state, agent instruction files and
+//! build output are ignored so the watcher's own write-backs never look like
+//! code edits:
+//!
+//! * v2 script: only its `state/` (`daihon/state/` by default) is ignored —
+//!   editing the script's content (steps, expectations) does count, so the
+//!   watch runs again;
+//! * v1 script: the whole scenario directory (`scenarios/`), because the
+//!   watch writes its results into those files.
+//!
+//! Non-Git directories fall back to a shallow (2-level) file scan.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -21,7 +28,6 @@ use serde::{Deserialize, Serialize};
 pub const IGNORED_DIRS: &[&str] = &[
     ".kantoku",
     ".daihon",
-    "scenarios",
     ".agents",
     ".claude",
     ".git",
@@ -49,6 +55,10 @@ pub fn compute(root: &Path, state_dir: Option<&Path>) -> Fingerprint {
     let prefix = run_git(root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
     let porcelain = run_git(root, &["status", "--porcelain", "--untracked-files=all", "--", "."]);
     let state_rel = state_dir.and_then(|p| p.strip_prefix(root).ok());
+    let script_ignored = script_ignored_dirs(root);
+    let is_ignored = |rel: &Path, state_rel: Option<&Path>| {
+        is_ignored(rel, state_rel) || script_ignored.iter().any(|d| rel.starts_with(d))
+    };
 
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     if let Some(head) = &git_head {
@@ -73,7 +83,7 @@ pub fn compute(root: &Path, state_dir: Option<&Path>) -> Fingerprint {
         }
     } else {
         let mut entries = BTreeSet::new();
-        collect_shallow_files(root, root, 0, state_rel, &mut entries);
+        collect_shallow_files(root, root, 0, &|rel: &Path| is_ignored(rel, state_rel), &mut entries);
         for rel in entries {
             fnv1a_update(&mut hash, rel.to_string_lossy().as_bytes());
             fnv1a_update(&mut hash, b"|");
@@ -109,11 +119,30 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
+/// Directories of the Daihon script that the watch itself writes to: the
+/// v2 `state/`, or the whole v1 scenario directory (results are written into
+/// the scenario files). Without a script, the v1 default `scenarios/`.
+pub fn script_ignored_dirs(root: &Path) -> Vec<PathBuf> {
+    let src = daihon_core::FsSource::new(root);
+    let cfg = daihon_core::CoreConfig::load(&src);
+    let dir = match daihon_core::detect(&src, &cfg) {
+        daihon_core::Detected::V2 { dir } => Path::new(&dir).join("state"),
+        daihon_core::Detected::V1 { dir } => PathBuf::from(dir),
+        daihon_core::Detected::None => PathBuf::from(cfg.scenarios_dir),
+    };
+    let dir: PathBuf = dir.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
+    if dir.as_os_str().is_empty() {
+        // A v1 script at the root itself: nothing sensible to ignore.
+        return Vec::new();
+    }
+    vec![dir]
+}
+
 fn collect_shallow_files(
     root: &Path,
     dir: &Path,
     depth: usize,
-    state_rel: Option<&Path>,
+    ignored: &dyn Fn(&Path) -> bool,
     out: &mut BTreeSet<PathBuf>,
 ) {
     if depth > 2 {
@@ -127,11 +156,11 @@ fn collect_shallow_files(
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        if is_ignored(rel, state_rel) {
+        if ignored(rel) {
             continue;
         }
         if path.is_dir() {
-            collect_shallow_files(root, &path, depth + 1, state_rel, out);
+            collect_shallow_files(root, &path, depth + 1, ignored, out);
         } else if path.is_file() {
             out.insert(rel.to_path_buf());
         }
@@ -161,7 +190,6 @@ pub(crate) mod tests {
     #[test]
     fn ignores_harness_state_and_agent_files() {
         assert!(is_ignored(Path::new(".kantoku/watch/state.json"), None));
-        assert!(is_ignored(Path::new("scenarios/p0.md"), None));
         assert!(is_ignored(Path::new("CLAUDE.md"), None));
         assert!(is_ignored(Path::new("custom-state/x"), Some(Path::new("custom-state"))));
         assert!(!is_ignored(Path::new("src/main.rs"), None));

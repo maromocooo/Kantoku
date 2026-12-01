@@ -20,9 +20,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use daihon_core::scaffold::{append_v1_steps, render_v1_scenario, NewV1Scenario};
+use daihon_core::Mode;
+
+use super::script::{core_err, fm_string, v1_front_matter};
 use super::{
-    configured_dirs, io_err, order_scenarios, read_scenarios, split_frontmatter, DaihonClient, DaihonError,
-    FmValue, Result, ScenarioState, SnapshotMode,
+    configured_dirs, io_err, order_scenarios, read_scenarios, DaihonClient, DaihonError, Result, ScenarioState,
+    SnapshotMode,
 };
 use crate::memory::Plan;
 use crate::orchestrator::PlanDetails;
@@ -335,8 +339,8 @@ fn scan_scenario_files(dir: &Path) -> Result<Vec<ScenarioFile>> {
     let mut out = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(&path).map_err(io_err(&path))?;
-        let (fm, _) = split_frontmatter(&text);
-        let get = |k: &str| fm.get(k).and_then(FmValue::as_str).map(str::to_string);
+        let Some(fm) = v1_front_matter(&text) else { continue };
+        let get = |k: &str| fm_string(&fm, k);
         let Some(id) = get("id") else { continue };
         out.push(ScenarioFile {
             is_togaki: get("kind").as_deref() == Some("togaki"),
@@ -495,11 +499,6 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// Double-quoted YAML scalar.
-fn yaml_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 /// Free text as a markdown blockquote, so no line can be mistaken for a
 /// heading, step or check item by Daihon's parser.
 fn blockquote(text: &str) -> String {
@@ -527,7 +526,35 @@ fn scenario_title(plan: &Plan) -> String {
         .unwrap_or_else(|| format!("Kantoku プラン {}", short_plan_id(&plan.id)))
 }
 
-/// The scenario markdown for `plan`.
+/// v1 steps for daihon-core's scaffold: (step title, (mode, check id, text)).
+type V1Steps = Vec<(String, Vec<(Mode, String, String)>)>;
+
+/// Approved capability items as one v1 step of check lines.
+fn capability_steps(capabilities: &[crate::orchestrator::capabilities::CapabilityItem]) -> V1Steps {
+    let mut checks = Vec::new();
+    let mut next_idx = 1usize;
+    for cap in capabilities {
+        let cid = cap.daihon_check_id.trim();
+        let cid = if cid.is_empty() {
+            format!("s1-c{next_idx}")
+        } else {
+            cid.to_string()
+        };
+        let mode = if cap.mode.eq_ignore_ascii_case("manual") {
+            Mode::Manual
+        } else {
+            Mode::Auto
+        };
+        let desc = one_line(&cap.title, 200);
+        if !desc.is_empty() {
+            checks.push((mode, cid, desc));
+            next_idx += 1;
+        }
+    }
+    vec![("できることチェックリスト".to_string(), checks)]
+}
+
+/// The scenario markdown for `plan` (v1 format, rendered by daihon-core).
 pub fn render_scenario_markdown(
     plan: &Plan,
     details: &PlanDetails,
@@ -535,153 +562,104 @@ pub fn render_scenario_markdown(
     parent: Option<&str>,
     priority: &str,
 ) -> String {
-    let mut out = String::from("---\n");
-    out.push_str(&format!("id: {id}\n"));
-    out.push_str(&format!("title: {}\n", yaml_quote(&scenario_title(plan))));
-    if let Some(p) = parent {
-        out.push_str("kind: togaki\n");
-        out.push_str(&format!("parent: {p}\n"));
-    }
-    out.push_str(&format!("priority: {priority}\n"));
-    out.push_str("status: pending\n");
-    out.push_str("last_checked_at: null\n");
-    out.push_str("last_checked_by: null\n");
-    out.push_str("notified_pass_at: null\n");
-    out.push_str(&format!("{PLAN_ID_KEY}: {}\n", yaml_quote(&plan.id)));
-    out.push_str(&format!("tags:\n  - {AUTO_TAG}\n"));
-    out.push_str("---\n\n## 概要\n");
-
+    let mut overview = String::new();
     let request = plan.request.as_deref().unwrap_or(&plan.goal);
-    out.push_str("**ユーザーの要望**\n\n");
-    out.push_str(&blockquote(request));
-    out.push_str("\n\n");
+    overview.push_str("**ユーザーの要望**\n\n");
+    overview.push_str(&blockquote(request));
+    overview.push_str("\n\n");
     if let Some(approach) = plan.approach.as_deref().filter(|a| !a.trim().is_empty()) {
-        out.push_str("**実装方針**\n\n");
-        out.push_str(&blockquote(approach));
-        out.push_str("\n\n");
+        overview.push_str("**実装方針**\n\n");
+        overview.push_str(&blockquote(approach));
+        overview.push_str("\n\n");
     }
     if let Some(d) = details.deliverable.as_deref().filter(|d| !d.trim().is_empty()) {
-        out.push_str(&format!("**成果物**: {}\n\n", one_line(d, 200)));
+        overview.push_str(&format!("**成果物**: {}\n\n", one_line(d, 200)));
     }
-    out.push_str(&format!(
-        "（Kantoku のプラン `{}` の承認時に自動登録されました）\n\n## ステップ\n",
+    overview.push_str(&format!(
+        "（Kantoku のプラン `{}` の承認時に自動登録されました）",
         plan.id
     ));
-
-    struct StepView {
-        title: String,
-        check: String,
-    }
-    let mut steps: Vec<StepView> = plan
-        .steps
-        .iter()
-        .map(|s| {
-            let title = one_line(&s.title, 100);
-            let instr = s
-                .instructions
-                .as_deref()
-                .map(|i| one_line(i, 160))
-                .filter(|i| !i.is_empty() && *i != title);
-            let check = match instr {
-                Some(i) => format!("『{title}』が完了し、自動テストまたはコマンド検証で確認できる（{i}）"),
-                None => format!("『{title}』が完了し、自動テストまたはコマンド検証で確認できる"),
-            };
-            StepView { title, check }
-        })
-        .filter(|s| !s.title.is_empty())
-        .collect();
-    if steps.is_empty() {
-        let goal = one_line(&plan.goal, 120);
-        steps.push(StepView {
-            title: "プランの成果物を完成させる".into(),
-            check: format!("「{goal}」が実装され、自動テストまたはコマンド検証で確認できる"),
-        });
-    }
-
-    let verify: Vec<String> = details
-        .verification_commands
-        .iter()
-        .map(|c| one_line(c, 160).replace('`', "'"))
-        .filter(|c| !c.is_empty())
-        .collect();
 
     // When the user reviewed & approved capability items ("できること"), write
     // ONLY those approved items as the authoritative Daihon check items so
     // Daihon TUI & watcher judge against user-observable capabilities.
-    if !details.capabilities.is_empty() {
-        out.push_str("\n### Step 1: できることチェックリスト\n- status: pending\n\n");
-        let mut next_idx = 1usize;
-        for cap in &details.capabilities {
-            let cid = cap.daihon_check_id.trim();
-            let cid = if cid.is_empty() {
-                format!("s1-c{next_idx}")
-            } else {
-                cid.to_string()
-            };
-            let mode = if cap.mode.eq_ignore_ascii_case("manual") {
-                "manual"
-            } else {
-                "auto"
-            };
-            let desc = one_line(&cap.title, 200);
-            if !desc.is_empty() {
-                out.push_str(&format!("- [ ] [{mode}] {cid}: {desc}\n"));
-                next_idx += 1;
-            }
+    let steps = if !details.capabilities.is_empty() {
+        capability_steps(&details.capabilities)
+    } else {
+        let mut steps: Vec<(String, String)> = plan
+            .steps
+            .iter()
+            .map(|s| {
+                let title = one_line(&s.title, 100);
+                let instr = s
+                    .instructions
+                    .as_deref()
+                    .map(|i| one_line(i, 160))
+                    .filter(|i| !i.is_empty() && *i != title);
+                let check = match instr {
+                    Some(i) => format!("『{title}』が完了し、自動テストまたはコマンド検証で確認できる（{i}）"),
+                    None => format!("『{title}』が完了し、自動テストまたはコマンド検証で確認できる"),
+                };
+                (title, check)
+            })
+            .filter(|(title, _)| !title.is_empty())
+            .collect();
+        if steps.is_empty() {
+            let goal = one_line(&plan.goal, 120);
+            steps.push((
+                "プランの成果物を完成させる".into(),
+                format!("「{goal}」が実装され、自動テストまたはコマンド検証で確認できる"),
+            ));
         }
-        return out;
-    }
+        let verify: Vec<String> = details
+            .verification_commands
+            .iter()
+            .map(|c| one_line(c, 160).replace('`', "'"))
+            .filter(|c| !c.is_empty())
+            .collect();
+        let last = steps.len();
+        steps
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, check))| {
+                let n = i + 1;
+                let mut checks = vec![(Mode::Auto, format!("s{n}-c1"), check)];
+                if n == last {
+                    for (k, cmd) in verify.iter().enumerate() {
+                        checks.push((
+                            Mode::Auto,
+                            format!("s{n}-c{}", k + 2),
+                            format!("検証コマンド `{cmd}` が exit 0 で通る"),
+                        ));
+                    }
+                }
+                (title, checks)
+            })
+            .collect()
+    };
 
-    let last = steps.len();
-    for (i, step) in steps.iter().enumerate() {
-        let n = i + 1;
-        out.push_str(&format!("\n### Step {n}: {}\n- status: pending\n\n", step.title));
-        out.push_str(&format!("- [ ] [auto] s{n}-c1: {}\n", step.check));
-        if n == last {
-            for (k, cmd) in verify.iter().enumerate() {
-                out.push_str(&format!(
-                    "- [ ] [auto] s{n}-c{}: 検証コマンド `{cmd}` が exit 0 で通る\n",
-                    k + 2
-                ));
-            }
-        }
-    }
-    out
+    render_v1_scenario(&NewV1Scenario {
+        id: id.to_string(),
+        title: scenario_title(plan),
+        parent: parent.map(str::to_string),
+        priority: priority.parse().ok(),
+        extra: vec![(PLAN_ID_KEY.to_string(), plan.id.clone())],
+        tags: vec![AUTO_TAG.to_string()],
+        overview,
+        steps,
+    })
 }
 
 /// Append user-approved capability checks ONLY to an existing scenario file
-/// that has zero check items (never alters existing frontmatter or body).
+/// that has zero check items (never alters existing frontmatter or body;
+/// daihon-core refuses files that already have checks).
 fn append_approved_capabilities_to_empty_scenario(
     path: &Path,
     capabilities: &[crate::orchestrator::capabilities::CapabilityItem],
 ) -> Result<()> {
     let existing = std::fs::read_to_string(path).map_err(io_err(path))?;
-    let mut extra = String::new();
-    if !existing.ends_with('\n') {
-        extra.push('\n');
-    }
-    if !existing.contains("## ステップ") {
-        extra.push_str("\n## ステップ\n");
-    }
-    extra.push_str("\n### Step 1: できることチェックリスト\n- status: pending\n\n");
-    for (idx, cap) in capabilities.iter().enumerate() {
-        let cid = if cap.daihon_check_id.trim().is_empty() {
-            format!("s1-c{}", idx + 1)
-        } else {
-            cap.daihon_check_id.trim().to_string()
-        };
-        let mode = if cap.mode.eq_ignore_ascii_case("manual") {
-            "manual"
-        } else {
-            "auto"
-        };
-        let desc = one_line(&cap.title, 200);
-        if !desc.is_empty() {
-            extra.push_str(&format!("- [ ] [{mode}] {cid}: {desc}\n"));
-        }
-    }
-    let mut f = OpenOptions::new().append(true).open(path).map_err(io_err(path))?;
-    f.write_all(extra.as_bytes()).map_err(io_err(path))
+    let updated = append_v1_steps(&existing, &capability_steps(capabilities)).map_err(core_err)?;
+    std::fs::write(path, updated).map_err(io_err(path))
 }
 
 /// `.daihon.toml` written when the `daihon` CLI is unavailable (mirrors
@@ -783,14 +761,14 @@ mod tests {
     }
 
     #[test]
-    fn markdown_round_trips_through_kantoku_parser() {
+    fn markdown_round_trips_through_daihon_core() {
         let p = plan("pid-1", "タイトル \"引用\" と \\ を含む: 例", "要望\n### Step 9: 偽", &["作る", "試す"]);
         let details = PlanDetails {
             verification_commands: vec!["cargo test".into()],
             ..Default::default()
         };
         let md = render_scenario_markdown(&p, &details, "kantoku-x", Some("root-a"), "P1");
-        let s = super::super::parse_scenario(&md, None).unwrap();
+        let s = super::super::script::scenario_from_v1_text(&md, None).unwrap();
         assert_eq!(s.id, "kantoku-x");
         assert_eq!(s.title, "タイトル \"引用\" と \\ を含む: 例");
         assert!(s.is_togaki());
@@ -800,8 +778,8 @@ mod tests {
         assert_eq!(s.steps[1].checks.len(), 2);
         assert_eq!(s.steps[1].checks[1].id, "s2-c2");
         assert!(s.tags.contains(&AUTO_TAG.to_string()));
-        let (fm, _) = split_frontmatter(&md);
-        assert_eq!(fm.get(PLAN_ID_KEY).and_then(FmValue::as_str), Some("pid-1"));
+        let fm = v1_front_matter(&md).unwrap();
+        assert_eq!(fm_string(&fm, PLAN_ID_KEY).as_deref(), Some("pid-1"));
     }
 
     #[test]

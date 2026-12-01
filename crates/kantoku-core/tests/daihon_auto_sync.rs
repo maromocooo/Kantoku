@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use kantoku_core::daihon::{split_frontmatter, DaihonClient, FmValue, SnapshotMode, SyncOutcome, PLAN_ID_KEY};
+use kantoku_core::daihon::script::{fm_string, v1_front_matter};
+use kantoku_core::daihon::{DaihonClient, SnapshotMode, SyncOutcome, PLAN_ID_KEY};
 use kantoku_core::graph::{build_context_graph, project_node_id, scenario_node_id, EdgeKind, NodeKind};
 use kantoku_core::llm::DeterministicBrain;
 use kantoku_core::memory::{MemoryStore, Project};
@@ -94,12 +95,8 @@ fn scenario_files(root: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn fm(path: &Path) -> std::collections::BTreeMap<String, FmValue> {
-    split_frontmatter(&std::fs::read_to_string(path).unwrap()).0
-}
-
 fn fm_str(path: &Path, key: &str) -> Option<String> {
-    fm(path).get(key).and_then(FmValue::as_str).map(str::to_string)
+    v1_front_matter(&std::fs::read_to_string(path).unwrap()).and_then(|fm| fm_string(&fm, key))
 }
 
 fn file_name(p: &Path) -> String {

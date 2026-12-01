@@ -157,6 +157,8 @@ fn watch_once_without_daihon_reports_not_connected() {
         "--root",
         repo.to_str().unwrap(),
         "--once",
+        "--runner",
+        "daihon-cli",
         "--daihon-bin",
         "/nonexistent/daihon",
     ]);
@@ -198,7 +200,17 @@ fn foreground_interval_loop_runs_until_stopped() {
     let repo_s = repo.to_str().unwrap();
     let child = sb
         .cmd()
-        .args(["watch", "--root", repo_s, "--interval", "1s", "--daihon-bin", "/nonexistent/daihon"])
+        .args([
+            "watch",
+            "--root",
+            repo_s,
+            "--interval",
+            "1m",
+            "--runner",
+            "daihon-cli",
+            "--daihon-bin",
+            "/nonexistent/daihon",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -206,14 +218,23 @@ fn foreground_interval_loop_runs_until_stopped() {
         .unwrap();
     let mut guard = ChildGuard(Some(child));
 
-    let v = wait_status(&sb, &repo, "two foreground ticks", |v| {
-        v["targets"][0]["runs"].as_u64().unwrap_or(0) >= 2
+    let v = wait_status(&sb, &repo, "the first foreground tick", |v| {
+        v["targets"][0]["runs"].as_u64().unwrap_or(0) >= 1
     });
     assert_eq!(v["targets"][0]["schedule"]["owner"], "foreground", "{v}");
-    assert_eq!(v["targets"][0]["schedule"]["interval_secs"], 1);
+    assert_eq!(v["targets"][0]["schedule"]["interval_secs"], 60);
+    assert_eq!(v["targets"][0]["last_tick_by"], "foreground", "{v}");
+    assert_eq!(v["periodic"]["registered"], true, "{v}");
+    assert_eq!(v["periodic"]["watches"][0]["interval"], "1m", "{v}");
+    assert!(v["periodic"]["watches"][0]["next_run_at"].is_string(), "{v}");
+
+    // Intervals under a minute are refused.
+    let short = sb.run(&["watch", "--root", repo_s, "--interval", "30s", "--foreground"]);
+    assert_eq!(short.status.code(), Some(2), "{}", stderr(&short));
+    assert!(stderr(&short).contains("短すぎます"), "{}", stderr(&short));
 
     // A second scheduler for the same target is refused.
-    let dup = sb.run(&["watch", "--root", repo_s, "--interval", "1s", "--foreground"]);
+    let dup = sb.run(&["watch", "--root", repo_s, "--interval", "1m", "--foreground"]);
     assert_eq!(dup.status.code(), Some(1));
     assert!(stderr(&dup).contains("すでに動いています"), "{}", stderr(&dup));
 
@@ -224,6 +245,7 @@ fn foreground_interval_loop_runs_until_stopped() {
     assert!(exit.success());
     let v = status_json(&sb, &repo);
     assert!(v["targets"][0]["schedule"].is_null(), "{v}");
+    assert_eq!(v["periodic"]["registered"], false, "{v}");
 }
 
 /// With a daemon running, `--interval` hands the periodic watch to the
@@ -239,7 +261,18 @@ fn interval_watch_is_taken_over_by_a_running_daemon() {
     let pid = d["pid"].as_u64().unwrap();
     sb.remember_pid(pid as u32);
 
-    let add = sb.run(&["watch", "--root", repo_s, "--interval", "1h", "--daihon-bin", "/nonexistent/daihon"]);
+    let add = sb.run(&[
+        "watch",
+        "--root",
+        repo_s,
+        "--interval",
+        "1h",
+        "--no-model",
+        "--runner",
+        "daihon-cli",
+        "--daihon-bin",
+        "/nonexistent/daihon",
+    ]);
     assert!(add.status.success(), "{}", stderr(&add));
     assert!(stdout(&add).contains(&format!("デーモン（pid {pid}）が定期見張りを引き受けました")), "{}", stdout(&add));
 
@@ -254,13 +287,90 @@ fn interval_watch_is_taken_over_by_a_running_daemon() {
     assert_eq!(v["targets"][0]["schedule"]["pid"].as_u64(), Some(pid));
     assert_eq!(v["targets"][0]["last_report"]["verdict"], "not_connected");
     assert_eq!(v["daemon_pid"].as_u64(), Some(pid));
+    assert_eq!(v["periodic"]["registered"], true, "{v}");
+    let w = &v["periodic"]["watches"][0];
+    assert_eq!(w["owner"], "daemon", "{v}");
+    assert_eq!(w["interval"], "1h", "{v}");
+    assert_eq!(w["no_model"], true, "{v}");
+    assert!(w["next_run_at"].is_string(), "{v}");
+    assert_eq!(w["last_run_by"], "daemon", "{v}");
 
     let stop = sb.run(&["watch", "--root", repo_s, "--stop"]);
     assert!(stop.status.success());
     assert!(stdout(&stop).contains("デーモン"), "{}", stdout(&stop));
     assert_eq!(sb.status_json()["watches"].as_array().map(|a| a.len()), Some(0));
-    wait_status(&sb, &repo, "schedule released", |v| v["targets"][0]["schedule"].is_null());
+    let v = wait_status(&sb, &repo, "schedule released", |v| v["targets"][0]["schedule"].is_null());
+    assert_eq!(v["periodic"]["registered"], false, "{v}");
 
     let stopped = sb.run(&["daemon", "stop"]);
     assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+/// The default runner is the daihon-core one: `--no-model --json` re-runs the
+/// script, reports per-check results and `model_calls`, and an unchanged
+/// repository is skipped (`skipped_run: true`).
+#[test]
+fn watch_v2_no_model_json_reports_checks_and_skips_unchanged_code() {
+    let sb = Sandbox::new();
+    let root = sb.dir.path().join("v2");
+    let w = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    w("daihon/spec.md", "---\ndaihon: 2\nproject: demo\n---\n\n# デモ\n\n## 目的\n試す。\n");
+    w(
+        "daihon/personas/dev.md",
+        "---\nid: dev\nname: 開発者\n---\n\n## 人物像\n一人。\n\n## 目的\n作る。\n\n## 前提知識\nCLI。\n",
+    );
+    w("daihon/scenarios.md", "# シナリオ一覧\n\n## シナリオ\n- `hello` [P0] @dev: あいさつする\n");
+    w(
+        "daihon/scenarios/hello.md",
+        "---\nid: hello\n---\n\n## 概要\nあいさつ。\n\n## 要件\n- r1: 出る\n\n## ステップ\n\n### Step 1: 出す\n- [auto] s1-c1: `echo hi` を実行する → `hi` と出る\n  - covers: r1\n- [auto] s1-c2: `hello` を読む → 親しみがある\n  - covers: r1\n",
+    );
+    let project = kantoku_core::daihon::daihon_core::Project::open(&root).unwrap();
+    let hash = project.script.scenario("hello").unwrap().check("s1-c1").unwrap().def_hash.clone();
+    w(
+        "daihon/state/scripts/hello/s1-c1.sh",
+        &format!("#!/usr/bin/env bash\n# daihon-check: hello/s1-c1\n# def-hash: {hash}\nset -euo pipefail\ntest \"$(echo hi)\" = hi\n"),
+    );
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    let root_s = root.to_str().unwrap();
+
+    let out = sb.cmd().env("KANTOKU_STRONG_MODEL", "none").args(["watch", "--root", root_s, "--once", "--no-model", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["skipped_run"], false, "{v}");
+    assert_eq!(v["model_calls"], 0, "{v}");
+    assert_eq!(v["report"]["runner"], "daihon-core", "{v}");
+    let results: Vec<(String, String)> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["check"].as_str().unwrap().to_string(), c["result"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        results,
+        vec![("s1-c1".to_string(), "passed".to_string()), ("s1-c2".to_string(), "needs_model".to_string())]
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("daihon/state/scenarios/hello.json")).unwrap()).unwrap();
+    assert_eq!(state["checks"]["s1-c1"]["result"]["by"], "script");
+
+    // The state file changed, the code did not: the next watch is skipped.
+    let again = sb.cmd().env("KANTOKU_STRONG_MODEL", "none").args(["watch", "--root", root_s, "--once", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(v["skipped_run"], true, "{v}");
+    assert_eq!(v["model_calls"], 0, "{v}");
+
+    // Editing the script's content (a check's steps) counts as a change.
+    w(
+        "daihon/scenarios/hello.md",
+        &std::fs::read_to_string(root.join("daihon/scenarios/hello.md")).unwrap().replace("親しみがある", "やさしい"),
+    );
+    let edited = sb.cmd().env("KANTOKU_STRONG_MODEL", "none").args(["watch", "--root", root_s, "--once", "--no-model", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&edited.stdout).unwrap();
+    assert_eq!(v["skipped_run"], false, "{v}");
 }

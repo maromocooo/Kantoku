@@ -20,6 +20,7 @@ pub mod drift;
 pub mod intent;
 pub mod parallel;
 pub mod parts;
+pub mod script_guard;
 pub mod verify;
 
 pub use capabilities::{CapabilityItem, CapabilityOrigin, CapabilityStatus, TaskProgressReport};

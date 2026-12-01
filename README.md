@@ -77,15 +77,19 @@ kantoku daemon run                              # foreground (what launchd / `st
 kantoku daemon install | uninstall              # macOS launchd user agent
 
 # The watcher, on a bare repository (no database, no app)
-kantoku watch  --root ~/projects/xxx --once                 # run once
-kantoku watch  --root ~/projects/xxx --interval 15m         # periodic
+kantoku watch  --root ~/projects/xxx --once [--json]        # run once
+kantoku watch  --root ~/projects/xxx --once --no-model      # scripts only, no model at all
+kantoku watch  --root ~/projects/xxx --interval 15m         # periodic (at least 1m)
 kantoku watch  --root ~/projects/xxx --stop
 kantoku status --root ~/projects/xxx [--json]
 ```
 
 - The daemon uses `--db` / `--state-dir`, else `KANTOKU_DB_PATH` / `KANTOKU_STATE_DIR`, else the desktop app's database, so on macOS the CLI and the app share one daemon. On Linux the default database is `$XDG_DATA_HOME/kantoku/kantoku.db`.
 - `kantoku watch` keeps its state in `<repo>/.kantoku/` (the folder ignores itself in Git). It skips a run when the code has not changed since the last completed watch (`--force` runs anyway), and never runs two watches on one repository at once. With `--interval`, a running daemon takes the periodic watch over; otherwise the loop runs in the foreground (`--foreground` forces this).
-- The watch itself currently calls the Daihon CLI (`daihon watch`, `--daihon-bin`). If `daihon` is not installed, `kantoku watch` reports that the watcher is not connected (exit code 4); a `daihon-core` based watcher replaces it in the next stage.
+- The watch reads the repository's Daihon script (v2 `daihon/`, or v1 `scenarios/`) with Daihon's shared crate `daihon-core` and verifies the `[auto]` checks of the scenarios that can be worked on (dependencies met, not declined, detailed), in three tiers: (1) re-run `state/scripts/<scenario>/<check>.sh` without a model (exit 0 passed, 77 cannot run here, else failed); (2) the judge model (`kantoku-judge`, `<repo>/.kantoku/judge.toml`; the built-in heuristic by default); (3) the strong model (an agent CLI, `KANTOKU_STRONG_MODEL=claude|codex|agy|none`) for first-time checks, stale scripts, unsure judges and failure diagnosis — it leaves a re-run script that Kantoku runs itself before recording. Each result is written with its evidence (`by: script` / `judge` / `model`) to the script's `state/`; the watch writes nothing else but `.kantoku/`. `[manual]` checks are for people only.
+- `--no-model` calls no model; checks that need one are reported as `needs_model` and left unchanged. `--json` prints each check's result (`passed`, `failed`, `skipped`, `needs_model`, `stale_script`, `kept`), `model_calls`, and `skipped_run: true` when the code was unchanged (changes under the v2 `state/` and `.kantoku/` do not count; edits to the script's content do). `--runner daihon-cli` still runs the old `daihon watch` CLI.
+- `kantoku daemon start` refuses to start a second daemon. `kantoku status --root R --json` shows the periodic watch (`periodic`: interval, next run, last run and whether the daemon ran it).
+- Work agents cannot mark checks: a part whose branch changes the script (content or `state/`) is not merged.
 - `launchd` paths can be redirected for sandboxes and tests: `KANTOKU_LAUNCH_AGENTS_DIR`, `KANTOKU_LAUNCHD_LABEL`, `KANTOKU_LAUNCHCTL` (`none` disables `launchctl`).
 
 ## Screens

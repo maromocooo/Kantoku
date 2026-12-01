@@ -64,6 +64,11 @@ fn daemon_start_is_detached_and_idempotent() {
     let second = sb.run(&["daemon", "start", "--json"]);
     let v2: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(v2["pid"].as_u64(), Some(u64::from(pid)), "no second daemon");
+    assert_eq!(v2["already_running"], true, "{v2}");
+    let third = sb.run(&["daemon", "start"]);
+    assert!(third.status.success());
+    assert!(stdout(&third).contains("すでに動いています"), "{}", stdout(&third));
+    assert_eq!(sb.status_json()["pid"].as_u64(), Some(u64::from(pid)));
 
     let stop = sb.run(&["daemon", "stop", "--json"]);
     assert!(stop.status.success(), "{}", stderr(&stop));

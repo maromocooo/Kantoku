@@ -1978,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "daihon-core",
+ "kantoku-judge",
  "rusqlite",
  "serde",
  "serde_json",
