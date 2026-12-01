@@ -42,6 +42,8 @@ impl Sandbox {
             .env("KANTOKU_LAUNCH_AGENTS_DIR", &self.agents)
             .env("KANTOKU_LAUNCHD_LABEL", "com.kantoku.test")
             .env("KANTOKU_LAUNCHCTL", "none")
+            // Never reach a real model from tests (tier 3 of the watch).
+            .env("KANTOKU_STRONG_MODEL", "none")
             .env_remove("DAIHON_NTFY_TOPIC")
             .env_remove("KANTOKU_NTFY_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")

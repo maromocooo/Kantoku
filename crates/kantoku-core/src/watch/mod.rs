@@ -26,6 +26,8 @@ pub mod fingerprint;
 pub mod host;
 pub mod lock;
 pub mod runner;
+pub mod strong;
+pub mod verify;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,7 +38,12 @@ use serde::{Deserialize, Serialize};
 
 pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
-pub use runner::{DaihonCliWatchRunner, RunnerOutput, WatchRequest, WatchRunner, WatchVerdict};
+pub use runner::{
+    CheckOutcome, CheckResult, DaihonCliWatchRunner, RunnerOutput, ScenarioNote, VerifySummary, WatchRequest,
+    WatchRunner, WatchVerdict,
+};
+pub use strong::{AgentCliStrongModel, MockStrongModel, StrongModel};
+pub use verify::{CoreWatchRunner, CORE_RUNNER};
 
 /// Name of the per-repository state directory.
 pub const STATE_DIR_NAME: &str = ".kantoku";
@@ -57,6 +64,8 @@ pub enum WatchError {
     AlreadyScheduled { key: String, pid: Option<u32> },
     #[error("インターバルを解釈できません: {0}（例: 30s, 15m, 1h）")]
     BadInterval(String),
+    #[error("インターバルが短すぎます: {0}（{MIN_INTERVAL_SECS} 秒以上。例: 1m, 15m, 1h）")]
+    IntervalTooShort(String),
 }
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WatchError + '_ {
@@ -100,6 +109,19 @@ pub fn state_dir_for(root: &Path) -> PathBuf {
     root.join(STATE_DIR_NAME)
 }
 
+/// Shortest interval accepted for a periodic watch (`--interval 1m`).
+pub const MIN_INTERVAL_SECS: u64 = 60;
+
+/// Parse an interval for a periodic watch: like [`parse_interval`], and at
+/// least [`MIN_INTERVAL_SECS`].
+pub fn parse_watch_interval(raw: &str) -> Result<Duration, WatchError> {
+    let d = parse_interval(raw)?;
+    if d.as_secs() < MIN_INTERVAL_SECS {
+        return Err(WatchError::IntervalTooShort(raw.to_string()));
+    }
+    Ok(d)
+}
+
 /// Parse `30s`, `15m`, `1h` or bare seconds (ported from Daihon).
 pub fn parse_interval(raw: &str) -> Result<Duration, WatchError> {
     let s = raw.trim().to_ascii_lowercase();
@@ -138,6 +160,38 @@ fn now_rfc3339() -> String {
 // Reports and persisted state
 // ---------------------------------------------------------------------------
 
+/// Who started a watch run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunTrigger {
+    /// `kantoku watch --once` (or another one-off call).
+    #[default]
+    Once,
+    /// A foreground `kantoku watch --interval` loop.
+    Foreground,
+    /// The Kantoku daemon's periodic watch.
+    Daemon,
+}
+
+impl RunTrigger {
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            RunTrigger::Once => "1 回の実行",
+            RunTrigger::Foreground => "フォアグラウンドの定期見張り",
+            RunTrigger::Daemon => "デーモン",
+        }
+    }
+}
+
+impl From<ScheduleOwner> for RunTrigger {
+    fn from(o: ScheduleOwner) -> Self {
+        match o {
+            ScheduleOwner::Foreground => RunTrigger::Foreground,
+            ScheduleOwner::Daemon => RunTrigger::Daemon,
+        }
+    }
+}
+
 /// One completed (or attempted) watch run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchReport {
@@ -154,11 +208,18 @@ pub struct WatchReport {
     pub finished_at: String,
     /// Fingerprint of the code the run looked at.
     pub fingerprint: String,
+    /// Who started the run.
+    #[serde(default)]
+    pub trigger: RunTrigger,
+    /// Per-check results (daihon-core runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifySummary>,
 }
 
 /// Result of one [`Watcher::tick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TickOutcome {
     Ran { report: WatchReport },
     /// The code is unchanged since the last completed run of this target.
@@ -202,6 +263,14 @@ pub struct TargetState {
     pub runs: u64,
     #[serde(default)]
     pub skips: u64,
+    /// Last time the watch of this target was carried out — a full run or a
+    /// skip because the code was unchanged — and by whom.
+    #[serde(default)]
+    pub last_tick_at: Option<String>,
+    #[serde(default)]
+    pub last_tick_by: Option<RunTrigger>,
+    #[serde(default)]
+    pub last_tick_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +478,11 @@ impl Watcher {
     /// One watch: take the repository lock, skip if unchanged, otherwise run
     /// the runner and record the report.
     pub fn tick(&self, progress: &(dyn Fn(&str) + Sync)) -> Result<TickOutcome, WatchError> {
+        self.tick_as(RunTrigger::Once, progress)
+    }
+
+    /// [`Self::tick`], recording who started it.
+    pub fn tick_as(&self, trigger: RunTrigger, progress: &(dyn Fn(&str) + Sync)) -> Result<TickOutcome, WatchError> {
         if !self.target.root.is_dir() {
             return Err(WatchError::MissingRoot(self.target.root.clone()));
         }
@@ -425,7 +499,11 @@ impl Watcher {
         let entry = state.targets.entry(key.clone()).or_default();
         entry.scenario = self.target.scenario.clone();
         if self.skip_unchanged && entry.last_fingerprint.as_deref() == Some(fp.value.as_str()) {
-            entry.last_skipped_at = Some(now_rfc3339());
+            let now = now_rfc3339();
+            entry.last_skipped_at = Some(now.clone());
+            entry.last_tick_at = Some(now);
+            entry.last_tick_by = Some(trigger);
+            entry.last_tick_outcome = Some("skipped_unchanged".into());
             entry.skips += 1;
             let last_run_at = entry.last_report.as_ref().map(|r| r.finished_at.clone());
             write_json_atomic(&state_file(&self.state_dir), &state)?;
@@ -452,6 +530,8 @@ impl Watcher {
             started_at,
             finished_at: now_rfc3339(),
             fingerprint: fp.value.clone(),
+            trigger,
+            verify: out.verify,
         };
         // Re-read: another target's run may have written meanwhile (we hold
         // the repository lock, so only stale reads before it are possible).
@@ -459,6 +539,9 @@ impl Watcher {
         let entry = state.targets.entry(key.clone()).or_default();
         entry.scenario = self.target.scenario.clone();
         entry.runs += 1;
+        entry.last_tick_at = Some(report.finished_at.clone());
+        entry.last_tick_by = Some(trigger);
+        entry.last_tick_outcome = Some("ran".into());
         if report.verdict.completed() {
             entry.last_fingerprint = Some(fp.value);
         }
@@ -496,7 +579,8 @@ impl Watcher {
                 started_at: now_rfc3339(),
                 last_tick_at: None,
                 last_outcome: None,
-                next_run_at: None,
+                // The first tick runs right away.
+                next_run_at: Some(now_rfc3339()),
             },
         };
         guard.save();
@@ -515,22 +599,26 @@ impl Watcher {
     ) {
         let interval = Duration::from_secs(guard.info.interval_secs.max(1));
         let should_stop = |g: &ScheduleGuard| stop() || g.stop_requested();
+        let trigger = RunTrigger::from(guard.info.owner);
         loop {
             if should_stop(&guard) {
                 break;
             }
-            let result = self.tick(progress);
+            // Fixed rate: the next tick is due one interval after this one
+            // started (immediately if this one took longer).
+            let tick_started = Instant::now();
+            let next = chrono::Utc::now() + chrono::Duration::from_std(interval).unwrap_or_default();
+            guard.info.next_run_at = Some(next.to_rfc3339());
+            guard.save();
+            let result = self.tick_as(trigger, progress);
             guard.info.last_tick_at = Some(now_rfc3339());
             guard.info.last_outcome = Some(match &result {
                 Ok(o) => o.summary_ja(),
                 Err(e) => format!("エラー: {e}"),
             });
-            let next = chrono::Utc::now() + chrono::Duration::from_std(interval).unwrap_or_default();
-            guard.info.next_run_at = Some(next.to_rfc3339());
             guard.save();
             on_tick(&result);
-            let wait_started = Instant::now();
-            while wait_started.elapsed() < interval {
+            while tick_started.elapsed() < interval {
                 if should_stop(&guard) {
                     return;
                 }
@@ -562,6 +650,13 @@ pub struct TargetStatus {
     /// The live scheduler of this target, if one runs.
     #[serde(default)]
     pub schedule: Option<ScheduleInfo>,
+    /// Last time the watch was carried out (a run or an unchanged-skip).
+    #[serde(default)]
+    pub last_tick_at: Option<String>,
+    #[serde(default)]
+    pub last_tick_by: Option<RunTrigger>,
+    #[serde(default)]
+    pub last_tick_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +713,9 @@ pub fn status(root: &Path) -> WatchStatus {
                 runs: t.runs,
                 skips: t.skips,
                 schedule,
+                last_tick_at: t.last_tick_at,
+                last_tick_by: t.last_tick_by,
+                last_tick_outcome: t.last_tick_outcome,
             }
         })
         .collect();

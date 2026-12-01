@@ -327,9 +327,21 @@ fn commit_worktree_changes(wt: &PartWorktree, part_key: &str) -> Result<bool, St
     Ok(true)
 }
 
+/// Files the part branch changed since it left `root`'s history
+/// (`git diff --name-only <merge-base> <branch>`).
+pub fn part_branch_changed_files(root: &Path, branch: &str) -> Result<Vec<String>, String> {
+    let base = git_stdout(root, &["merge-base", "HEAD", branch])?;
+    let names = git_stdout(root, &["diff", "--name-only", base.trim(), branch])?;
+    Ok(names.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
 /// Merge a completed & approved part branch back into `root`.
 /// Callers must serialize calls to this function with a mutex so only one part
 /// merges into `root` at a time.
+///
+/// A branch that changes the Daihon script (its content or its `state/`) is
+/// refused with an error and left as it is: work agents cannot mark checks
+/// ([`crate::orchestrator::script_guard`]).
 pub fn merge_part_worktree(root: &Path, wt: &PartWorktree, part_key: &str) -> Result<MergeOutcome, String> {
     if !wt.isolated {
         return Ok(MergeOutcome::Merged { commit: None });
@@ -342,6 +354,10 @@ pub fn merge_part_worktree(root: &Path, wt: &PartWorktree, part_key: &str) -> Re
     if ahead == 0 {
         return Ok(MergeOutcome::NoChanges);
     }
+    let changed = part_branch_changed_files(root, &wt.branch)
+        .map_err(|e| format!("パーツ `{part_key}` の変更ファイルを調べられません: {e}"))?;
+    crate::orchestrator::script_guard::check_agent_change(root, &changed)
+        .map_err(|e| format!("パーツ `{part_key}`: {e}"))?;
 
     let msg = format!("kantoku: パーツ統合 ({part_key})");
     let merge = git_commit_cmd(root, &["merge", "--no-ff", "--no-edit", "-m", &msg, &wt.branch])?;
@@ -592,6 +608,44 @@ mod tests {
         finalize_merge_after_conflict(repo.path(), "part-b").unwrap();
         cleanup_part_worktree(repo.path(), &wt_b);
         assert_eq!(std::fs::read_to_string(repo.path().join("README.md")).unwrap(), "# from A and B\n");
+    }
+
+    #[test]
+    fn a_part_that_marks_checks_in_the_script_is_not_merged() {
+        let repo = init_repo();
+        let run = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(repo.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::create_dir_all(repo.path().join("daihon/state/scenarios")).unwrap();
+        std::fs::write(
+            repo.path().join("daihon/spec.md"),
+            "---\ndaihon: 2\nproject: x\n---\n\n# x\n\n## 目的\nx\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "script"]);
+
+        let wt = create_part_worktree(repo.path(), "plan-guard", "part-a").unwrap();
+        std::fs::write(wt.path.join("feature.txt"), "done\n").unwrap();
+        std::fs::create_dir_all(wt.path.join("daihon/state/scenarios")).unwrap();
+        std::fs::write(
+            wt.path.join("daihon/state/scenarios/hello.json"),
+            "{\"daihon\": 2, \"scenario\": \"hello\"}\n",
+        )
+        .unwrap();
+        let err = merge_part_worktree(repo.path(), &wt, "part-a").unwrap_err();
+        assert!(err.contains("agent-cannot-check") && err.contains("daihon/state/scenarios/hello.json"), "{err}");
+        assert!(!repo.path().join("feature.txt").exists(), "nothing was integrated");
+        assert!(wt.path.join("feature.txt").exists(), "the part's work is left for inspection");
+
+        // A part that leaves the script alone merges as before.
+        let ok = create_part_worktree(repo.path(), "plan-guard", "part-b").unwrap();
+        std::fs::write(ok.path.join("other.txt"), "x\n").unwrap();
+        assert!(matches!(
+            merge_part_worktree(repo.path(), &ok, "part-b").unwrap(),
+            MergeOutcome::Merged { .. }
+        ));
     }
 
     #[test]
