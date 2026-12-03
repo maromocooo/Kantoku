@@ -49,6 +49,7 @@ use kantoku_judge::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::limits::{self, ScriptLimits};
 use super::lint;
 use super::repair::{self, RepairLog, RepairMemory, DEFAULT_REPAIR_LIMIT, DEFAULT_REPAIR_WINDOW};
 use super::runner::{
@@ -65,11 +66,17 @@ use crate::workers::WorkerRunner;
 pub const CORE_RUNNER: &str = "daihon-core";
 /// Exit code of a script meaning "cannot run in this environment".
 pub const EXIT_UNRUNNABLE: i32 = 77;
+/// Exit code given to a script Kantoku stopped at the per-script time limit
+/// (as `timeout(1)` does; a failure).
+pub const EXIT_TIMED_OUT: i32 = 124;
 /// Longest log excerpt kept in the evidence (spec: about 2000 characters).
 const LOG_LIMIT: usize = 2000;
 /// Evidence key (unknown keys are kept by daihon-core) marking a check whose
 /// re-run script Kantoku rebuilt: `{ "why": …, "previous": … }`.
 pub const EVIDENCE_REPAIR_KEY: &str = "x-kantoku-script-repair";
+/// Evidence key of a check failed because the run right after its first pass
+/// failed (the script's fault, r16/r17): `{"first": {...}, "second": {...}}`.
+pub const EVIDENCE_FIRST_PASS_KEY: &str = "x-kantoku-first-pass-rerun";
 /// How many times, within one watch, the strong model is asked to rewrite a
 /// script that failed a check before placing — the model-free check
 /// ([`lint`]) or the run-twice check (two runs in a row gave different
@@ -81,7 +88,8 @@ pub struct CoreWatchRunner {
     no_model: bool,
     strong: Option<Arc<dyn StrongModel>>,
     judge: Option<(Arc<dyn Judge>, bool, Thresholds)>,
-    script_timeout: Duration,
+    /// Overrides the per-script time limit of [`ScriptLimits`] (tests).
+    script_timeout: Option<Duration>,
     escalate_unrunnable: bool,
     /// Yakusha (an agent CLI) and its timeout, for the rehearsal after the checks.
     rehearser: Option<(Arc<dyn WorkerRunner>, Duration)>,
@@ -105,7 +113,7 @@ impl CoreWatchRunner {
             no_model: false,
             strong: None,
             judge: None,
-            script_timeout: Duration::from_secs(300),
+            script_timeout: None,
             escalate_unrunnable: false,
             rehearser: None,
             auto_rehearse: None,
@@ -163,8 +171,10 @@ impl CoreWatchRunner {
         self
     }
 
+    /// Use this per-script time limit instead of the repository's
+    /// ([`ScriptLimits`]: `KANTOKU_SCRIPT_TIMEOUT_SECS`, `.kantoku/scripts.json`).
     pub fn with_script_timeout(mut self, timeout: Duration) -> Self {
-        self.script_timeout = timeout;
+        self.script_timeout = Some(timeout);
         self
     }
 
@@ -255,6 +265,8 @@ struct Run<'a> {
     changed_files: Vec<String>,
     summary: VerifySummary,
     repairs: RepairMemory,
+    /// Time limits of the scripts (per script, and of each run before placing).
+    limits: ScriptLimits,
 }
 
 /// Small per-repository memory of the runner (`.kantoku/watch/verify.json`).
@@ -284,7 +296,12 @@ impl CoreWatchRunner {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let changed_files = changed_files(req.root, memory.last_head.as_deref(), &project.script.state_dir());
+        let mut limits = ScriptLimits::load_for_root(req.root);
+        if let Some(t) = self.script_timeout {
+            limits.per_script = t;
+        }
         let mut run = Run {
+            limits,
             runner: self,
             root: req.root,
             state_dir: req.state_dir,
@@ -693,16 +710,38 @@ impl Run<'_> {
         if let Some((_, window)) = self.runner.script_repair {
             self.repairs.observe(&repair::key(sid, &check.id), &check.def_hash, window);
         }
-        let run = run_script(&project.abs(rel), self.root, self.runner.script_timeout);
+        let mut run = run_script(&project.abs(rel), self.root, self.limits.per_script);
         let mut o = self.outcome(sid, check, CheckResult::Error, "script");
         o.script = Some(rel.to_string());
         o.exit_code = run.exit_code;
-        if let Some(e) = run.error {
+        if let Some(e) = run.error.clone() {
             o.summary = Some(e);
             return o;
         }
+        // A script stopped at the time limit fails with "時間切れ" as its reason.
         match run.exit_code {
-            Some(0) => {
+            Some(0) if !run.timed_out => {
+                // First pass of a check that had not passed (no record, failed,
+                // pending): run it once more right away, without a model; only a
+                // second pass counts (r15). A script that calls a real model runs
+                // once (r18).
+                let first_pass = daihon_core::derive::check_status(check, previous) != CheckStatus::Passed
+                    && !std::fs::read_to_string(project.abs(rel)).is_ok_and(|t| limits::calls_real_model(&t));
+                let mut first_pass_note: Option<&str> = None;
+                if first_pass {
+                    let second = run_script(&project.abs(rel), self.root, self.limits.per_script);
+                    if second.error.is_some() || second.timed_out || second.exit_code != Some(0) {
+                        return self.first_pass_rerun_failed(project, sid, step_title, check, context, rel, &run, &second);
+                    }
+                    self.note(&format!(
+                        "{sid}/{}: 初めて通ったので、続けてもう 1 回走らせました（2 回目も通った）",
+                        check.id
+                    ));
+                    first_pass_note = Some("初めて通ったので、続けてもう 1 回走らせ、2 回目も通った");
+                    run = second;
+                    o.exit_code = run.exit_code;
+                }
+                o.summary = first_pass_note.map(str::to_string);
                 let q = Question::new(QuestionKind::LogMatches, check.text.clone())
                     .with_id(format!("{sid}/{}", check.id))
                     .with_context(Context {
@@ -722,6 +761,7 @@ impl Run<'_> {
                 match d.action {
                     Action::PromoteToPassed | Action::Keep => {
                         let rec = CheckRecord::new(RecordState::Passed, By::Script).evidence(Evidence {
+                            summary: first_pass_note.map(str::to_string),
                             script: Some(rel.to_string()),
                             exit_code: Some(0),
                             log: excerpt(&run.log),
@@ -763,7 +803,7 @@ impl Run<'_> {
                     }
                 }
             }
-            Some(EXIT_UNRUNNABLE) => {
+            Some(EXIT_UNRUNNABLE) if !run.timed_out => {
                 o.result = CheckResult::Skipped;
                 o.summary = Some(format!(
                     "この環境では実行できない（終了コード 77）{}",
@@ -778,10 +818,17 @@ impl Run<'_> {
             }
             code => {
                 let code_text = code.map(|c| c.to_string()).unwrap_or_else(|| "なし（シグナル）".into());
-                let reason = format!(
-                    "再実行用スクリプトが終了コード {code_text} で落ちた: {}",
-                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
-                );
+                let reason = if run.timed_out {
+                    format!(
+                        "再実行用スクリプトが時間切れ（上限 {} 秒）で止められて落ちた",
+                        self.limits.per_script.as_secs()
+                    )
+                } else {
+                    format!(
+                        "再実行用スクリプトが終了コード {code_text} で落ちた: {}",
+                        reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                    )
+                };
                 o.result = CheckResult::Failed;
                 // Diagnose only a new failure: the same one as last time is a
                 // failure by the script with the same exit code and the same
@@ -791,6 +838,9 @@ impl Run<'_> {
                         && r.by == By::Script
                         && r.evidence.exit_code == code.map(i64::from)
                         && r.evidence.log.as_deref().and_then(reason_line) == reason_line(&run.log)
+                        // A failed run right after a first pass is the script's
+                        // fault, not the product's: never skip the next diagnosis.
+                        && !r.evidence.extra.contains_key(EVIDENCE_FIRST_PASS_KEY)
                 });
                 let mut summary = reason.clone();
                 if !same_as_before {
@@ -844,7 +894,7 @@ impl Run<'_> {
         self.summary.strong_calls += 1;
         self.summary.model_calls += 1;
         self.note(&format!("{sid}/{}: 強いモデル（{}）に落ちた理由を切り分けさせています", check.id, model.name()));
-        let linted = match self.ask_linted(project, model, req, sid, check) {
+        let linted = match self.ask_linted(project, model, req, sid, check, Vec::new()) {
             Ok(r) => r,
             Err(e) => {
                 let d = format!("診断できませんでした: {e}");
@@ -935,7 +985,7 @@ impl Run<'_> {
                 if let Err(e) = write_script(&candidate, &text) {
                     return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、書き直しを置けなかった: {e}"));
                 }
-                let run = run_script(&candidate, self.root, self.runner.script_timeout);
+                let run = run_script(&candidate, self.root, self.limits.per_script);
                 let _ = std::fs::remove_file(&candidate);
                 run
             }
@@ -1007,6 +1057,192 @@ impl Run<'_> {
         Diagnosed::Repaired(Box::new(o))
     }
 
+    /// A check that had not passed passed its script for the first time, and
+    /// the run right after it failed: the script leans on what an earlier run
+    /// left behind (r16, r17). The diagnosis is skipped; with a model the strong
+    /// model is asked to rewrite the script (counted as one of the
+    /// [`LINT_REWRITE_LIMIT`] rewrites; the rewrite goes through the lint and
+    /// the run-twice check before it replaces the script). Without a model the
+    /// check fails with that as its reason. Never "passed" from the old script.
+    #[allow(clippy::too_many_arguments)]
+    fn first_pass_rerun_failed(
+        &mut self,
+        project: &mut Project,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        rel: &str,
+        first: &ScriptRun,
+        second: &ScriptRun,
+    ) -> CheckOutcome {
+        let (a, b) = (draft_run(first), draft_run(second));
+        let shown = lint::rerun_one_line(&a, &b);
+        let base = format!(
+            "初めて通ったあとに続けて走らせた 2 回目が落ちた（スクリプトの書き方の落ち。製品の落ちとはしない）: {shown}"
+        );
+        let mut o = self.outcome(sid, check, CheckResult::Failed, "script");
+        o.script = Some(rel.to_string());
+        o.exit_code = second.exit_code;
+        let summary = match self.runner.strong_allowed().cloned() {
+            None => {
+                self.note(&format!(
+                    "{sid}/{}: {base}。モデルを使わない見張りなので書き直させられず、通ったにしません",
+                    check.id
+                ));
+                format!("{base}。モデルを使わない見張りのため書き直させられない（通ったにしない）")
+            }
+            Some(m) => match self.rewrite_after_first_pass(project, &m, sid, step_title, check, context, rel, &a, &b, &shown) {
+                Ok(done) => return done,
+                Err((note, exhausted)) => {
+                    o.rewrites_exhausted = exhausted;
+                    format!("{base}。{note}")
+                }
+            },
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            EVIDENCE_FIRST_PASS_KEY.into(),
+            serde_json::json!({
+                "first": { "exit_code": a.exit_code, "last_line": a.last_line },
+                "second": { "exit_code": b.exit_code, "last_line": b.last_line },
+            }),
+        );
+        let rec = CheckRecord::new(RecordState::Failed, By::Script).evidence(Evidence {
+            summary: Some(summary.clone()),
+            script: Some(rel.to_string()),
+            exit_code: second.exit_code.map(i64::from),
+            log: excerpt(&second.log),
+            extra,
+            ..Default::default()
+        });
+        o.summary = Some(summary);
+        if self.record(project, sid, check, rec, &mut o) {
+            o.recorded_by = Some("script".into());
+        }
+        o
+    }
+
+    /// The rewrite of [`Self::first_pass_rerun_failed`] with a model. `Ok`: the
+    /// rewrite replaced the script and the check was recorded passed. `Err`:
+    /// the note for the failed record (and the given-up rewrites, if any).
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_after_first_pass(
+        &mut self,
+        project: &mut Project,
+        model: &Arc<dyn StrongModel>,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        rel: &str,
+        first: &lint::DraftRun,
+        second: &lint::DraftRun,
+        shown: &str,
+    ) -> Result<CheckOutcome, (String, Option<RewritesExhausted>)> {
+        let mut req = self.strong_request(project, StrongPurpose::Regenerate, sid, step_title, check, context, None);
+        req.previous_script = std::fs::read_to_string(project.abs(rel)).ok();
+        req.previous_exit_code = second.exit_code;
+        req.lint_feedback = Some(lint::first_pass_request(first, second));
+        self.summary.strong_calls += 1;
+        self.summary.model_calls += 1;
+        self.note(&format!(
+            "{sid}/{}: 初めて通ったあとに続けて走らせた 2 回目が落ちたため、スクリプトの書き方の落ちとして、切り分けを飛ばして強いモデル（{}）に書き直させています（1 回目）: {shown}",
+            check.id,
+            model.name()
+        ));
+        let counted = vec![format!("初めて通ったあとの 2 回目が落ちた: {shown}")];
+        let linted = self
+            .ask_linted(project, model, req, sid, check, counted)
+            .map_err(|e| (format!("強いモデルに書き直させられなかった: {e}"), None))?;
+        let lint_note = linted.note().unwrap_or_default();
+        let Linted { reply, rejected, checked, .. } = linted;
+        if let Some(ex) = rejected {
+            let note = format!(
+                "書き直させたが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置き換えなかった（通ったにしない）: {}",
+                ex.reason.failed_ja(),
+                ex.last
+            );
+            return Err((note, Some(ex)));
+        }
+        let Some(body) = reply.script.as_deref().filter(|b| !b.trim().is_empty()) else {
+            return Err((format!("書き直させたが、書き直しがなかった（強いモデルの所見: {}）", one_line(&reply.summary)), None));
+        };
+        if project.redactor().has_private_path(body) {
+            return Err((format!("書き直させたが、{SCRIPT_HAS_ABSOLUTE_PATH}"), None));
+        }
+        let Some(run) = checked else {
+            return Err(("書き直させたが、置く前に走らせられなかった".into(), None));
+        };
+        if run.error.is_some() || run.exit_code != Some(0) {
+            let how = run.error.clone().unwrap_or_else(|| {
+                format!(
+                    "終了コード {}: {}",
+                    run.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                )
+            });
+            return Err((format!("書き直させたスクリプトが通らなかったため置き換えなかった（{how}）"), None));
+        }
+        // The rewrite passed twice before placing: move the old script away
+        // (never delete it), then replace it.
+        let abs = project.abs(rel);
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let backup = self.state_dir.join("watch").join("replaced-scripts").join(sid).join(format!("{}-{stamp}.sh", check.id));
+        let moved = backup
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|_| std::fs::copy(&abs, &backup).map(|_| ()));
+        if let Err(e) = moved {
+            return Err((format!("書き直しは通ったが、古いスクリプトを退避できなかった: {e}"), None));
+        }
+        let text = with_header(body, sid, &check.id, &check.def_hash);
+        if let Err(e) = write_script(&abs, &text) {
+            return Err((format!("書き直しは通ったが、置き換えられなかった: {e}"), None));
+        }
+        let previous = backup
+            .strip_prefix(self.root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| format!("{}/watch/replaced-scripts/{sid}/{}-{stamp}.sh", super::STATE_DIR_NAME, check.id));
+        let why = format!("初めて通ったあとに続けて走らせた 2 回目が落ちた（{shown}）");
+        let key = repair::key(sid, &check.id);
+        self.repairs.remember(
+            &key,
+            RepairLog {
+                at: chrono::Local::now().to_rfc3339(),
+                def_hash: check.def_hash.clone(),
+                outcome: RepairOutcome::Replaced,
+                why: why.clone(),
+                previous: Some(previous.clone()),
+                actor: Some(reply.actor.clone()),
+            },
+        );
+        let recent = self.repairs.recent(&key, &check.def_hash);
+        let summary = format!(
+            "初めて通ったあとに続けて走らせた 2 回目が落ちたため、スクリプトの書き方の落ちとして切り分けを飛ばし、スクリプトを書き直させた（{shown}）{lint_note}"
+        );
+        let mut extra = serde_json::Map::new();
+        extra.insert(EVIDENCE_REPAIR_KEY.into(), serde_json::json!({ "why": why, "previous": previous }));
+        let rec = CheckRecord::new(RecordState::Passed, By::Script).actor(reply.actor.clone()).evidence(Evidence {
+            summary: Some(summary.clone()),
+            script: Some(rel.to_string()),
+            exit_code: Some(0),
+            log: excerpt(&run.log),
+            extra,
+            ..Default::default()
+        });
+        let mut o = self.outcome(sid, check, CheckResult::Passed, "script");
+        o.script = Some(rel.to_string());
+        o.exit_code = Some(0);
+        o.summary = Some(summary);
+        o.repair = Some(ScriptRepair { outcome: RepairOutcome::Replaced, why, previous: Some(previous), recent_repairs: recent });
+        if self.record(project, sid, check, rec, &mut o) {
+            o.recorded_by = Some("script".into());
+        }
+        Ok(o)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn strong_request(
         &self,
@@ -1055,9 +1291,12 @@ impl Run<'_> {
         mut req: StrongRequest,
         sid: &str,
         check: &Check,
+        counted: Vec<String>,
     ) -> Result<Linted, String> {
         let mut reply = model.verify(&req)?;
-        let mut rewrites: Vec<String> = Vec::new();
+        // `counted`: rewrites asked for before this call (the request itself is
+        // one when it is the rewrite after a failed run right after a first pass).
+        let mut rewrites: Vec<String> = counted;
         loop {
             // A diagnosis carries a script only as the rewrite of a wrong one.
             let uses_script = req.purpose != StrongPurpose::Diagnose
@@ -1068,18 +1307,26 @@ impl Run<'_> {
             let text = with_header(body, sid, &check.id, &check.def_hash);
             let issues = lint::lint_script(&text, &self.state_dir.join("verify").join("lint"));
             let (reason, shown, feedback) = if issues.is_empty() {
-                let (first, second, run) = self.run_twice(&text, sid, &check.id);
-                if first.class() == second.class() {
+                // A script that calls a real model runs once, not twice (r18).
+                let times = if limits::calls_real_model(&text) { 1 } else { 2 };
+                let (runs, run) = self.run_drafts(&text, sid, &check.id, times);
+                let limit = self.limits.pre_place;
+                let private = project.redactor().has_private_path(body);
+                if runs.iter().any(|r| r.elapsed > limit) {
+                    (RewriteReason::Slow, lint::slow_one_line(&runs, limit), lint::slow_request(&runs, limit, private))
+                } else if runs.len() == 2 && runs[0].class() != runs[1].class() {
+                    let (first, second) = (&runs[0], &runs[1]);
+                    (RewriteReason::Rerun, lint::rerun_one_line(first, second), lint::rerun_request(first, second, private))
+                } else {
                     return Ok(Linted { reply, rewrites, rejected: None, checked: Some(run) });
                 }
-                let private = project.redactor().has_private_path(body);
-                (RewriteReason::Rerun, lint::rerun_one_line(&first, &second), lint::rerun_request(&first, &second, private))
             } else {
                 (RewriteReason::Lint, lint::one_line(&issues), lint::rewrite_request(&issues))
             };
             let what = match reason {
                 RewriteReason::Lint => format!("検査に引っかかった: {shown}"),
                 RewriteReason::Rerun => format!("続けて 2 回走らせた結果が違った: {shown}"),
+                RewriteReason::Slow => format!("時間が上限を超えた: {shown}"),
             };
             if rewrites.len() >= LINT_REWRITE_LIMIT {
                 self.note(&format!(
@@ -1105,6 +1352,7 @@ impl Run<'_> {
             let why = match reason {
                 RewriteReason::Lint => "検査に引っかかった",
                 RewriteReason::Rerun => "続けて 2 回走らせた結果が違った",
+                RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた",
             };
             self.note(&format!(
                 "{sid}/{}: 強いモデルが書いたスクリプトが{why}ため、置かずに書き直させています（{} 回目）: {shown}",
@@ -1118,28 +1366,29 @@ impl Run<'_> {
         }
     }
 
-    /// Run a draft twice in a row from `.kantoku/` (repository root as the
-    /// working directory), as the placed script would be run. Returns both
-    /// runs and the second run in full.
-    fn run_twice(&self, text: &str, sid: &str, cid: &str) -> (lint::DraftRun, lint::DraftRun, ScriptRun) {
+    /// Run a draft `times` times in a row (twice; once for a script that
+    /// calls a real model) from `.kantoku/` (repository root as the working
+    /// directory), as the placed script would be run. Returns every run and
+    /// the last run in full.
+    fn run_drafts(&self, text: &str, sid: &str, cid: &str, times: usize) -> (Vec<lint::DraftRun>, ScriptRun) {
         let path = self.state_dir.join("verify").join("rerun").join(sid).join(format!("{cid}.sh"));
         if let Err(e) = write_script(&path, text) {
             let why = format!("下書きを置けなかった: {e}");
-            let run = lint::DraftRun { exit_code: None, last_line: why.clone() };
-            return (run.clone(), run, ScriptRun { exit_code: None, log: String::new(), error: Some(why) });
+            let run = lint::DraftRun { exit_code: None, last_line: why.clone(), elapsed: Duration::ZERO };
+            return (
+                vec![run; times.max(1)],
+                ScriptRun { exit_code: None, log: String::new(), error: Some(why), timed_out: false, elapsed: Duration::ZERO },
+            );
         }
-        let draft_run = |r: &ScriptRun| lint::DraftRun {
-            exit_code: r.exit_code,
-            last_line: r
-                .error
-                .clone()
-                .or_else(|| reason_line(&r.log))
-                .unwrap_or_else(|| "（出力なし）".into()),
-        };
-        let first = run_script(&path, self.root, self.runner.script_timeout);
-        let second = run_script(&path, self.root, self.runner.script_timeout);
+        let mut runs = Vec::new();
+        let mut last = run_script(&path, self.root, self.limits.per_script);
+        runs.push(draft_run(&last));
+        for _ in 1..times.max(1) {
+            last = run_script(&path, self.root, self.limits.per_script);
+            runs.push(draft_run(&last));
+        }
         let _ = std::fs::remove_file(&path);
-        (draft_run(&first), draft_run(&second), second)
+        (runs, last)
     }
 
     /// Tier 3: the strong model follows the steps; Kantoku runs the script it
@@ -1160,7 +1409,7 @@ impl Run<'_> {
         self.summary.model_calls += 1;
         self.note(&format!("{sid}/{}: 強いモデル（{}）に確かめさせています", check.id, model.name()));
         let mut o = self.outcome(sid, check, CheckResult::Error, "model");
-        let linted = match self.ask_linted(project, model, req, sid, check) {
+        let linted = match self.ask_linted(project, model, req, sid, check, Vec::new()) {
             Ok(r) => r,
             Err(e) => {
                 o.summary = Some(format!("強いモデルで確かめられませんでした: {e}"));
@@ -1197,7 +1446,7 @@ impl Run<'_> {
             o.script = Some(rel.clone());
             // Kantoku ran the script itself (twice, before placing it) before
             // recording anything; the second run is the result.
-            let run = checked.unwrap_or_else(|| run_script(&abs, self.root, self.runner.script_timeout));
+            let run = checked.unwrap_or_else(|| run_script(&abs, self.root, self.limits.per_script));
             o.exit_code = run.exit_code;
             if let Some(e) = run.error {
                 o.summary = Some(e);
@@ -1295,6 +1544,15 @@ enum Diagnosed {
     Failed { diagnosis: String, note: String, repair: Option<ScriptRepair>, exhausted: Option<RewritesExhausted> },
 }
 
+/// One run as the run-twice check sees it.
+fn draft_run(r: &ScriptRun) -> lint::DraftRun {
+    lint::DraftRun {
+        exit_code: r.exit_code,
+        last_line: r.error.clone().or_else(|| reason_line(&r.log)).unwrap_or_else(|| "（出力なし）".into()),
+        elapsed: r.elapsed,
+    }
+}
+
 /// One line of at most 200 characters.
 fn one_line(text: &str) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1366,6 +1624,10 @@ pub(crate) struct ScriptRun {
     pub(crate) exit_code: Option<i32>,
     pub(crate) log: String,
     pub(crate) error: Option<String>,
+    /// Stopped at the per-script time limit (the log ends with "時間切れ").
+    pub(crate) timed_out: bool,
+    /// From the start until the script itself ended.
+    pub(crate) elapsed: Duration,
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1387,6 +1649,13 @@ fn is_executable(path: &Path) -> bool {
 /// ([`crate::workers::DEVELOPER_MARK_ENV`]) is never passed on: the watcher's
 /// re-run scripts are not the developer, even when the developer started the
 /// watcher (`kantoku watch --once --no-record` inside the fix loop).
+///
+/// The script runs in a process group of its own. When the script itself
+/// ends, what is left of the group (background children holding the output
+/// open) is killed and the run is over. A script that takes longer than
+/// `timeout` is stopped (the whole group); its log ends with the line
+/// `時間切れ（上限 N 秒）…`, [`ScriptRun::timed_out`] is set and the exit code
+/// is [`EXIT_TIMED_OUT`].
 pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
     let mut spec = if is_executable(path) {
         CommandSpec::new(path.to_string_lossy().into_owned())
@@ -1396,31 +1665,46 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
     spec = spec
         .cwd(root)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env_remove(crate::workers::DEVELOPER_MARK_ENV);
-    match process::run_with_progress(&spec, timeout, None, &mut |_| {}) {
-        Ok(out) if out.timed_out => ScriptRun {
-            exit_code: None,
-            log: format!("{}\n{}", out.stdout, out.stderr),
-            error: Some(format!("再実行用スクリプトが {} 秒で終わりませんでした", timeout.as_secs())),
-        },
-        Ok(out) => {
-            let mut log = out.stdout.trim_end().to_string();
-            if !out.stderr.trim().is_empty() {
-                if !log.is_empty() {
-                    log.push('\n');
-                }
-                log.push_str(out.stderr.trim_end());
+        .env_remove(crate::workers::DEVELOPER_MARK_ENV)
+        .kill_leftovers(true);
+    let join = |out: &process::ProcessOutput| {
+        let mut log = out.stdout.trim_end().to_string();
+        if !out.stderr.trim().is_empty() {
+            if !log.is_empty() {
+                log.push('\n');
             }
+            log.push_str(out.stderr.trim_end());
+        }
+        log
+    };
+    match process::run_with_progress(&spec, timeout, None, &mut |_| {}) {
+        Ok(out) if out.timed_out => {
+            let mut log = join(&out);
+            if !log.is_empty() {
+                log.push('\n');
+            }
+            log.push_str(&format!("時間切れ（上限 {} 秒）: Kantoku が再実行用スクリプトを止めた", timeout.as_secs()));
             ScriptRun {
-                exit_code: out.exit_code,
+                exit_code: Some(EXIT_TIMED_OUT),
                 log,
                 error: None,
+                timed_out: true,
+                elapsed: Duration::from_millis(out.duration_ms),
             }
         }
+        Ok(out) => ScriptRun {
+            exit_code: out.exit_code,
+            log: join(&out),
+            error: None,
+            timed_out: false,
+            elapsed: Duration::from_millis(out.duration_ms),
+        },
         Err(e) => ScriptRun {
             exit_code: None,
             log: String::new(),
             error: Some(format!("再実行用スクリプトを起動できませんでした: {e}")),
+            timed_out: false,
+            elapsed: Duration::ZERO,
         },
     }
 }

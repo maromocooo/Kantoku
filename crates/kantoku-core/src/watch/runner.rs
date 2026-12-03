@@ -126,7 +126,7 @@ pub struct CheckOutcome {
     pub repair: Option<ScriptRepair>,
     /// The strong model was asked to rewrite its script within this watch
     /// until the limit and the script still did not pass the checks before
-    /// placing (lint or run-twice): not placed, not passed, raised as stuck.
+    /// placing (lint, run-twice or the time limit): not placed, not passed, raised as stuck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrites_exhausted: Option<RewritesExhausted>,
 }
@@ -139,6 +139,8 @@ pub enum RewriteReason {
     Lint,
     /// Two runs in a row gave different results.
     Rerun,
+    /// A run before placing took longer than the time limit before placing.
+    Slow,
 }
 
 impl RewriteReason {
@@ -147,6 +149,7 @@ impl RewriteReason {
         match self {
             RewriteReason::Lint => "検査に通らなかった",
             RewriteReason::Rerun => "続けて 2 回走らせた結果が同じにならなかった",
+            RewriteReason::Slow => "置く前に走らせたときにかかった時間が上限を超えた",
         }
     }
 }

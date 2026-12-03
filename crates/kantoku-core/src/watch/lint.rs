@@ -15,6 +15,9 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use super::limits::{secs_ja, REAL_MODEL_MARK};
 
 /// What a script failed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,23 @@ pub const RERUN_RULE: &str = "- 再実行用スクリプトは、続けて何度
 前の回（自分の前の回やほかのチェック）の残りに頼らない。決まった場所のフォルダやファイルを作りっぱなしにしない。\n\
 - 書いたスクリプトは、置く前にモデルなしで続けて 2 回走らせ、2 回の結果（終了コードが 0・77・それ以外のどれか）が同じときだけ置く。違ったスクリプトは使われず、書き直しを頼まれる。\n";
 
+/// The rules about background processes and time limits (given to the
+/// strong model whenever it writes a script, and with a rewrite request for a
+/// script that took too long).
+pub const BACKGROUND_RULE: &str = "- 裏で動かしたもの（`&` で動かしたプロセスや、起動したデーモンなど）は、スクリプトの終わりまでに全部止める（`trap` で止めるなど）。\
+止めずに残すと、裏に残ったプロセスが出力の口を握ったままになり、見張りが待たされる。出力の口を握らせない。\n\
+- スクリプトの中に、時間切れの見張り番（裏で sleep して kill する形）を書かない。時間切れは Kantoku が見る（1 個ごとの時間の上限を超えたスクリプトは Kantoku が止めて落とし、\
+本体が終わったら裏に残ったプロセスも Kantoku が止める）。\n\
+- 待つ必要のない sleep を入れない。置く前にモデルなしで走らせるときはかかった時間も測り、置く前の時間の上限（既定 60 秒）を超えたスクリプトは使われず、書き直しを頼まれる。\n";
+
+/// The rule about the mark of a script that calls a real model (r18).
+pub fn real_model_rule() -> String {
+    format!(
+        "- 本物のモデル（Claude などのモデルの API やエージェントの CLI）を呼ぶスクリプトにだけ、先頭 10 行以内に `{REAL_MODEL_MARK}` の 1 行の印を付ける。\
+印のあるスクリプトは、呼ぶ回数を増やさないよう、続けて 2 回ではなく 1 回だけ走らせる。本物のモデルを呼ばないスクリプトには印を付けない。\n"
+    )
+}
+
 /// One run of a draft for the run-twice check (r9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRun {
@@ -73,6 +93,8 @@ pub struct DraftRun {
     pub exit_code: Option<i32>,
     /// The last output line (or why it did not run).
     pub last_line: String,
+    /// From the start until the script itself ended.
+    pub elapsed: Duration,
 }
 
 impl DraftRun {
@@ -85,7 +107,7 @@ impl DraftRun {
         }
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let code = self.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into());
         format!("終了コード {code}（出力の最後の行: {}）", self.last_line)
     }
@@ -109,6 +131,52 @@ pub fn rerun_request(first: &DraftRun, second: &DraftRun, private_path: bool) ->
     s.push_str(&format!("- 2 回目: {}\n\n", second.render()));
     s.push_str("決まり:\n");
     s.push_str(RERUN_RULE);
+    if private_path {
+        s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
+    }
+    s
+}
+
+/// The section added to the prompt when a placed script that had not passed
+/// before passed for the first time, and the run right after it failed (r16):
+/// the script leans on what an earlier run left behind.
+pub fn first_pass_request(first: &DraftRun, second: &DraftRun) -> String {
+    let mut s = String::from(
+        "このチェックの今の再実行用スクリプトは、それまで通っていなかったところ初めて通ったため、モデルなしで続けてもう 1 回走らせたところ、2 回目が落ちました。\
+         製品の落ちではなく、スクリプトの書き方の落ち（前の回の残りに頼っている）と見なし、落ちた理由の切り分けは飛ばしています。\
+         続けて何度走らせても同じ結果になるように直したスクリプトを、上の場所に書き直してください。手順を踏み直す必要はありません。\n\n\
+         初めて通ったあと続けて 2 回走らせた結果:\n",
+    );
+    s.push_str(&format!("- 1 回目: {}\n", first.render()));
+    s.push_str(&format!("- 2 回目: {}\n\n", second.render()));
+    s.push_str("決まり:\n");
+    s.push_str(RERUN_RULE);
+    s
+}
+
+/// The runs before placing and the limit in one line, when a run took longer
+/// than the limit (for the watch output and the stuck notice).
+pub fn slow_one_line(runs: &[DraftRun], limit: Duration) -> String {
+    let each: Vec<String> =
+        runs.iter().enumerate().map(|(i, r)| format!("{} 回目 {}", i + 1, secs_ja(r.elapsed))).collect();
+    format!("かかった時間 {}（置く前の時間の上限 {} 秒を超えた）", each.join("・"), limit.as_secs())
+}
+
+/// The section added to the prompt when a run before placing took longer
+/// than the limit (r12).
+pub fn slow_request(runs: &[DraftRun], limit: Duration, private_path: bool) -> String {
+    let mut s = format!(
+        "前に書いたスクリプトは、置く前にモデルなしで走らせたところ、かかった時間が置く前の時間の上限（{} 秒）を超えたため、使っていません（置いていません）。\
+         上限の中で終わるように直したスクリプトを、もう一度同じ場所に書き直してください。手順を踏み直す必要はありません。\n\n\
+         かかった時間（走らせ始めてからスクリプト本体が終わるまで）:\n",
+        limit.as_secs()
+    );
+    for (i, r) in runs.iter().enumerate() {
+        s.push_str(&format!("- {} 回目: {}（{}）\n", i + 1, secs_ja(r.elapsed), r.render()));
+    }
+    s.push_str(&format!("- 上限: {} 秒\n\n", limit.as_secs()));
+    s.push_str("決まり:\n");
+    s.push_str(BACKGROUND_RULE);
     if private_path {
         s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
     }
@@ -268,5 +336,17 @@ mod tests {
         for w in ["bash", "Perl", "${名前}", "awk", "jq", "区切"] {
             assert!(r.contains(w), "{w}: {r}");
         }
+    }
+
+    #[test]
+    fn slow_request_has_the_times_the_limit_and_the_rules() {
+        let run = |ms| DraftRun { exit_code: Some(0), last_line: "ok".into(), elapsed: Duration::from_millis(ms) };
+        let runs = [run(4010), run(4020)];
+        let r = slow_request(&runs, Duration::from_secs(2), false);
+        for w in ["4.0 秒", "上限: 2 秒", "出力の口", "見張り番", "裏で動かし"] {
+            assert!(r.contains(w), "{w}: {r}");
+        }
+        assert_eq!(slow_one_line(&runs, Duration::from_secs(2)), "かかった時間 1 回目 4.0 秒・2 回目 4.0 秒（置く前の時間の上限 2 秒を超えた）");
+        assert!(real_model_rule().contains(REAL_MODEL_MARK));
     }
 }

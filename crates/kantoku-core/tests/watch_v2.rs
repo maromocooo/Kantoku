@@ -688,3 +688,175 @@ fn a_diagnosis_rewrite_is_linted_too_and_a_new_reason_is_diagnosed() {
     let body = std::fs::read_to_string(&script).unwrap();
     assert!(body.contains(kagi_body(true).lines().nth(3).unwrap()), "{body}");
 }
+
+/// The strong model writes, for s1-c1, the body `bodies[n-1]` on its n-th
+/// call (the last one from then on); other checks get no script.
+fn bodies_mock(bodies: Vec<String>) -> Arc<MockStrongModel> {
+    let seen = std::sync::Mutex::new(0usize);
+    Arc::new(MockStrongModel::new(move |req| {
+        let script = (req.check == "s1-c1").then(|| {
+            let mut n = seen.lock().unwrap();
+            *n += 1;
+            format!("#!/usr/bin/env bash\n{}\n", bodies[(*n - 1).min(bodies.len() - 1)])
+        });
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: format!("{} を確かめた", req.check),
+            script,
+            cause: None,
+        })
+    }))
+}
+
+#[test]
+fn a_script_slower_than_the_limit_before_placing_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    write(&root, ".kantoku/scripts.json", "{\"pre_place_timeout_secs\": 1}\n");
+    let mock = bodies_mock(vec!["set -euo pipefail\nsleep 2\necho ok".into(), "set -euo pipefail\necho ok".into()]);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("時間が上限を超えた") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 2);
+    let prompt = kantoku_core::watch::strong::agent_prompt(&s1[0]);
+    for w in ["出力の口", "見張り番", kantoku_core::watch::limits::REAL_MODEL_MARK] {
+        assert!(prompt.contains(w), "{w}");
+    }
+    let fb = s1[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("上限: 1 秒") && fb.contains("2.0 秒") && fb.contains("出力の口"), "{fb}");
+    let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(!body.contains("sleep"), "{body}");
+}
+
+#[test]
+fn a_script_over_the_per_script_limit_is_stopped_and_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    tick(&root, CoreWatchRunner::new().with_strong(first_verify_mock()));
+    put_script(&root, "s1-c1", "sleep 30\necho ok");
+    write(&root, ".kantoku/scripts.json", "{\"script_timeout_secs\": 1}\n");
+    let started = std::time::Instant::now();
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed, "{c:?}");
+    assert!(c.summary.as_deref().unwrap().contains("時間切れ（上限 1 秒）"), "{c:?}");
+    assert_eq!(record(&root, "s1-c1")["state"], "failed");
+}
+
+#[test]
+fn a_background_child_left_running_does_not_hold_the_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = bodies_mock(vec!["set -euo pipefail\nsleep 60 &\necho ok".into()]);
+    let started = std::time::Instant::now();
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+}
+
+#[test]
+fn a_script_marked_as_calling_a_real_model_runs_once_before_placing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mark = kantoku_core::watch::limits::REAL_MODEL_MARK;
+    // A second run in a row would fail (`File exists`).
+    let mock = bodies_mock(vec![format!("{mark}\nset -euo pipefail\nmkdir -p .kantoku/marks\nmkdir .kantoku/marks/once\necho ok")]);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1);
+    assert_eq!(std::fs::read_dir(root.join(".kantoku/marks")).unwrap().count(), 1);
+    let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(body.lines().any(|l| l == mark), "{body}");
+}
+
+/// s1-c1's script fails with `まだ作っていない` until `ready` exists, then
+/// runs `body`. One watch without a model records it failed.
+fn failing_until_ready(root: &Path, ready: &Path, body: &str) {
+    put_script(root, "s1-c1", &format!("[ -f {} ] || {{ echo 'まだ作っていない' >&2; exit 1; }}\n{body}", ready.display()));
+    let s = tick(root, CoreWatchRunner::new().no_model(true));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Failed);
+    assert_eq!(record(root, "s1-c1")["state"], "failed");
+}
+
+#[test]
+fn a_first_pass_is_run_once_more_and_a_later_pass_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let (ready, count) = (tmp.path().join("ready"), tmp.path().join("count"));
+    failing_until_ready(&root, &ready, &format!("echo run >> {}\necho ok", count.display()));
+    std::fs::write(&ready, "").unwrap();
+    let lines = || std::fs::read_to_string(&count).unwrap().lines().count();
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    assert!(c.summary.as_deref().unwrap().contains("初めて通ったので、続けてもう 1 回"), "{c:?}");
+    assert_eq!(lines(), 2);
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert_eq!(lines(), 3);
+}
+
+#[test]
+fn a_failed_run_right_after_a_first_pass_fails_the_check_without_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let ready = tmp.path().join("ready");
+    failing_until_ready(&root, &ready, &format!("mkdir {}/residue\necho ok", tmp.path().display()));
+    std::fs::write(&ready, "").unwrap();
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Failed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    for w in ["初めて通ったあと", "2 回目が落ちた", "書き方の落ち", "File exists"] {
+        assert!(summary.contains(w), "{w}: {summary}");
+    }
+    let rec = record(&root, "s1-c1");
+    assert_eq!(rec["state"], "failed");
+    assert!(rec["evidence"][kantoku_core::watch::verify::EVIDENCE_FIRST_PASS_KEY].is_object(), "{rec}");
+}
+
+#[test]
+fn a_failed_run_right_after_a_first_pass_is_rewritten_without_a_diagnosis() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let ready = tmp.path().join("ready");
+    failing_until_ready(&root, &ready, &format!("mkdir {}/residue\necho ok", tmp.path().display()));
+    std::fs::write(&ready, "").unwrap();
+    let mock = bodies_mock(vec!["set -euo pipefail\nd=\"$(mktemp -d)\"\ntrap 'rm -rf \"${d}\"' EXIT\necho ok".into()]);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("初めて通ったあと") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 1, "{s1:?}");
+    assert_eq!(s1[0].purpose, StrongPurpose::Regenerate);
+    let prompt = kantoku_core::watch::strong::agent_prompt(&s1[0]);
+    for w in ["初めて通った", "2 回目", "終了コード 0", "終了コード 1", "File exists", "続けて何度走らせても同じ結果"] {
+        assert!(prompt.contains(w), "{w}");
+    }
+    let body = s1c1(&root);
+    assert!(body.contains("mktemp -d") && !body.contains("residue"), "{body}");
+}
+
+#[test]
+fn a_first_pass_of_a_script_marked_as_calling_a_real_model_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let ready = tmp.path().join("ready");
+    let mark = kantoku_core::watch::limits::REAL_MODEL_MARK;
+    failing_until_ready(&root, &ready, &format!("{mark}\nmkdir {}/once\necho ok", tmp.path().display()));
+    std::fs::write(&ready, "").unwrap();
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert!(tmp.path().join("once").is_dir());
+}
