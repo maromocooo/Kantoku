@@ -77,6 +77,11 @@ pub struct StrongRequest {
     /// For [`StrongPurpose::Diagnose`]: the failing script's exit code.
     #[serde(default)]
     pub previous_exit_code: Option<i32>,
+    /// Set when the previous draft failed the model-free check
+    /// ([`super::lint`]): the offending lines and how to fix them. The model
+    /// is asked to write the script again.
+    #[serde(default)]
+    pub lint_feedback: Option<String>,
 }
 
 /// For [`StrongPurpose::Diagnose`]: who is at fault for the failing script.
@@ -249,6 +254,10 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
             req.draft_path.display()
         ),
     };
+    let task = match req.lint_feedback.as_deref() {
+        Some(feedback) => format!("{task}\n\n{}", feedback.trim_end()),
+        None => task,
+    };
     format!(
         "あなたは Kantoku の見張り役です。台本のチェックを 1 つ、手順を実際に踏んで確かめます。\n\n\
          リポジトリ: {root}\n\
@@ -262,6 +271,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          - 先頭 10 行以内に次の 2 行を入れる:\n{header}\n\
          - カレントディレクトリはリポジトリのルート。終了コードは 0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた。\n\
          {scope}\
+         {style}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
@@ -278,6 +288,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         header = req.header,
         draft = req.draft_path.strip_prefix(&req.root).unwrap_or(&req.draft_path).display(),
         scope = SCRIPT_SCOPE_RULES,
+        style = super::lint::STYLE_RULE,
         answer = if diagnose {
             format!(
                 "結果は最後に次の 3 行で答える:\n\
@@ -419,7 +430,24 @@ mod tests {
             previous_log: None,
             previous_script: None,
             previous_exit_code: None,
+            lint_feedback: None,
         }
+    }
+
+    #[test]
+    fn every_prompt_carries_the_brace_rule_and_a_rewrite_carries_the_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path());
+        for purpose in [StrongPurpose::FirstVerify, StrongPurpose::Regenerate, StrongPurpose::Diagnose] {
+            req.purpose = purpose;
+            let p = agent_prompt(&req);
+            assert!(p.contains("${code}") && p.contains("波かっこ") && p.contains("必ず囲む"), "{p}");
+        }
+        req.purpose = StrongPurpose::FirstVerify;
+        req.lint_feedback = Some("検査に引っかかった行:\n- 4 行目: echo bad\n".into());
+        let p = agent_prompt(&req);
+        assert!(p.contains("- 4 行目: echo bad"), "{p}");
+        assert!(p.contains("チェック s1-c1:"), "{p}");
     }
 
     #[test]

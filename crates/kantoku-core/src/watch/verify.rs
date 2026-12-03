@@ -49,6 +49,7 @@ use kantoku_judge::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::lint;
 use super::repair::{self, RepairLog, RepairMemory, DEFAULT_REPAIR_LIMIT, DEFAULT_REPAIR_WINDOW};
 use super::runner::{
     CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RunnerOutput, ScenarioNote, ScriptRepair, VerifySummary,
@@ -69,6 +70,9 @@ const LOG_LIMIT: usize = 2000;
 /// Evidence key (unknown keys are kept by daihon-core) marking a check whose
 /// re-run script Kantoku rebuilt: `{ "why": …, "previous": … }`.
 pub const EVIDENCE_REPAIR_KEY: &str = "x-kantoku-script-repair";
+/// How many times the strong model is asked to rewrite a script that failed
+/// the model-free check ([`lint`]) before Kantoku gives up on it.
+pub const LINT_REWRITE_LIMIT: usize = 2;
 
 /// The daihon-core watch runner.
 pub struct CoreWatchRunner {
@@ -749,9 +753,14 @@ impl Run<'_> {
                     reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                 );
                 o.result = CheckResult::Failed;
-                // Diagnose only a new failure (not the same one as last time).
+                // Diagnose only a new failure: the same one as last time is a
+                // failure by the script with the same exit code and the same
+                // reason (the last output line).
                 let same_as_before = previous.is_some_and(|r| {
-                    r.state == RecordState::Failed && r.by == By::Script && r.evidence.exit_code == code.map(i64::from)
+                    r.state == RecordState::Failed
+                        && r.by == By::Script
+                        && r.evidence.exit_code == code.map(i64::from)
+                        && r.evidence.log.as_deref().and_then(reason_line) == reason_line(&run.log)
                 });
                 let mut summary = reason.clone();
                 if !same_as_before {
@@ -804,13 +813,16 @@ impl Run<'_> {
         self.summary.strong_calls += 1;
         self.summary.model_calls += 1;
         self.note(&format!("{sid}/{}: 強いモデル（{}）に落ちた理由を切り分けさせています", check.id, model.name()));
-        let reply = match model.verify(&req) {
+        let linted = match self.ask_linted(model, req, sid, check) {
             Ok(r) => r,
             Err(e) => {
                 let d = format!("診断できませんでした: {e}");
                 return Diagnosed::Failed { note: d.clone(), diagnosis: d, repair: None };
             }
         };
+        let lint_note = linted.note();
+        let lint_rejected = linted.rejected.clone();
+        let reply = linted.reply;
         let why = one_line(&reply.summary);
         let product = || Diagnosed::Failed { note: format!("診断: {why}"), diagnosis: why.clone(), repair: None };
         let script_wrong = reply.cause == Some(FailureCause::Script);
@@ -850,6 +862,15 @@ impl Run<'_> {
         let Some(body) = rewrite else {
             return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、書き直しがなかった（{why}）"));
         };
+        if let Some(lines) = lint_rejected {
+            return fail(
+                self,
+                RepairOutcome::RewriteFailed,
+                format!(
+                    "スクリプトの作り直しを試したが、{LINT_REWRITE_LIMIT} 回書き直させても検査に通らなかったため置き換えなかった（{lines}）。強いモデルの見立て: {why}"
+                ),
+            );
+        }
         if !self.repairs.allowed(&key, &check.def_hash, limit) {
             let recent = self.repairs.recent(&key, &check.def_hash);
             return fail(
@@ -917,7 +938,7 @@ impl Run<'_> {
             },
         );
         let recent = self.repairs.recent(&key, &check.def_hash);
-        let summary = format!("スクリプトを作り直した（古いスクリプトの誤り: {why}）");
+        let summary = format!("スクリプトを作り直した（古いスクリプトの誤り: {why}）{}", lint_note.unwrap_or_default());
         let mut extra = serde_json::Map::new();
         extra.insert(EVIDENCE_REPAIR_KEY.into(), serde_json::json!({ "why": why, "previous": previous }));
         let rec = CheckRecord::new(RecordState::Passed, By::Script).actor(reply.actor.clone()).evidence(Evidence {
@@ -966,8 +987,57 @@ impl Run<'_> {
             previous_log: previous_log.map(|l| excerpt(&l).unwrap_or_default()),
             previous_script: None,
             previous_exit_code: None,
+            lint_feedback: None,
         }
         .with_project_dir(project)
+    }
+
+    /// Ask the strong model, then check the script it leaves without a model
+    /// ([`lint`]: `bash -n` and `$name` followed by a non-ASCII character).
+    /// A script that fails the check is never used: the model is asked to
+    /// write it again with the offending lines and how to fix them, at most
+    /// [`LINT_REWRITE_LIMIT`] times; after that the reply comes back with
+    /// [`Linted::rejected`] set. The first call is counted by the caller.
+    fn ask_linted(
+        &mut self,
+        model: &Arc<dyn StrongModel>,
+        mut req: StrongRequest,
+        sid: &str,
+        check: &Check,
+    ) -> Result<Linted, String> {
+        let mut reply = model.verify(&req)?;
+        let mut rewrites: Vec<String> = Vec::new();
+        loop {
+            // A diagnosis carries a script only as the rewrite of a wrong one.
+            let uses_script = req.purpose != StrongPurpose::Diagnose
+                || (reply.cause == Some(FailureCause::Script) && reply.verdict == StrongVerdict::Passed);
+            let Some(body) = reply.script.as_deref().filter(|b| uses_script && !b.trim().is_empty()) else {
+                return Ok(Linted { reply, rewrites, rejected: None });
+            };
+            let text = with_header(body, sid, &check.id, &check.def_hash);
+            let issues = lint::lint_script(&text, &self.state_dir.join("verify").join("lint"));
+            if issues.is_empty() {
+                return Ok(Linted { reply, rewrites, rejected: None });
+            }
+            let shown = lint::one_line(&issues);
+            if rewrites.len() >= LINT_REWRITE_LIMIT {
+                self.note(&format!(
+                    "{sid}/{}: 強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても検査に通らないため、書き直しを打ち切りました（置かない）: {shown}",
+                    check.id
+                ));
+                return Ok(Linted { reply, rewrites, rejected: Some(shown) });
+            }
+            rewrites.push(shown.clone());
+            self.note(&format!(
+                "{sid}/{}: 強いモデルが書いたスクリプトが検査に引っかかったため、置かずに書き直させています（{} 回目）: {shown}",
+                check.id,
+                rewrites.len()
+            ));
+            req.lint_feedback = Some(lint::rewrite_request(&issues));
+            self.summary.strong_calls += 1;
+            self.summary.model_calls += 1;
+            reply = model.verify(&req)?;
+        }
     }
 
     /// Tier 3: the strong model follows the steps; Kantoku runs the script it
@@ -988,13 +1058,22 @@ impl Run<'_> {
         self.summary.model_calls += 1;
         self.note(&format!("{sid}/{}: 強いモデル（{}）に確かめさせています", check.id, model.name()));
         let mut o = self.outcome(sid, check, CheckResult::Error, "model");
-        let reply: StrongReply = match model.verify(&req) {
+        let linted = match self.ask_linted(model, req, sid, check) {
             Ok(r) => r,
             Err(e) => {
                 o.summary = Some(format!("強いモデルで確かめられませんでした: {e}"));
                 return o;
             }
         };
+        if let Some(lines) = &linted.rejected {
+            // Never placed, never recorded: the check is not "passed".
+            o.summary = Some(format!(
+                "強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても検査に通らなかったため置かなかった（通ったにしない）: {lines}"
+            ));
+            return o;
+        }
+        let lint_note = linted.note().unwrap_or_default();
+        let reply: StrongReply = linted.reply;
         if let Some(body) = reply.script.as_deref().filter(|b| !b.trim().is_empty()) {
             // The script goes into the (public) script directory as it is:
             // Kantoku never rewrites it, so one carrying a home / temp /
@@ -1036,6 +1115,7 @@ impl Run<'_> {
                     ),
                 ),
             };
+            let summary = format!("{summary}{lint_note}");
             o.result = result;
             o.summary = Some(summary.clone());
             if let Some(state) = state {
@@ -1053,6 +1133,7 @@ impl Run<'_> {
             return o;
         }
         // No script: record the model's own observation.
+        let reply = StrongReply { summary: format!("{}{lint_note}", reply.summary), ..reply };
         let state = match reply.verdict {
             StrongVerdict::Passed => Some((RecordState::Passed, CheckResult::Passed)),
             StrongVerdict::Failed => Some((RecordState::Failed, CheckResult::Failed)),
@@ -1073,6 +1154,27 @@ impl Run<'_> {
                 o
             }
         }
+    }
+}
+
+/// The strong model's reply after the model-free check of its script.
+struct Linted {
+    reply: StrongReply,
+    /// The findings of each draft that was sent back for a rewrite.
+    rewrites: Vec<String>,
+    /// The findings of the last draft when the rewrites were given up.
+    rejected: Option<String>,
+}
+
+impl Linted {
+    /// The note added to the check's reason when a draft was sent back.
+    fn note(&self) -> Option<String> {
+        if self.rewrites.is_empty() {
+            return None;
+        }
+        let each: Vec<String> =
+            self.rewrites.iter().enumerate().map(|(i, r)| format!("{} 回目: {r}", i + 1)).collect();
+        Some(format!("（スクリプトが検査に引っかかったため書き直させた。{}）", each.join(" / ")))
     }
 }
 
