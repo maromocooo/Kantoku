@@ -124,6 +124,44 @@ pub struct CheckOutcome {
     /// and Kantoku tried to rebuild it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<ScriptRepair>,
+    /// The strong model was asked to rewrite its script within this watch
+    /// until the limit and the script still did not pass the checks before
+    /// placing (lint or run-twice): not placed, not passed, raised as stuck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrites_exhausted: Option<RewritesExhausted>,
+}
+
+/// Which pre-placement check a script kept failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewriteReason {
+    /// The model-free check (`bash -n`, `$name` followed by non-ASCII).
+    Lint,
+    /// Two runs in a row gave different results.
+    Rerun,
+}
+
+impl RewriteReason {
+    /// What the script failed, as a phrase (`…検査に通らなかった`).
+    pub fn failed_ja(self) -> &'static str {
+        match self {
+            RewriteReason::Lint => "検査に通らなかった",
+            RewriteReason::Rerun => "続けて 2 回走らせた結果が同じにならなかった",
+        }
+    }
+}
+
+/// [`CheckOutcome::rewrites_exhausted`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewritesExhausted {
+    /// What the last draft failed.
+    pub reason: RewriteReason,
+    /// How many times the model was asked to rewrite.
+    pub rewrites: u32,
+    /// What each draft failed on, in order (the last one included).
+    pub drafts: Vec<String>,
+    /// What the last draft failed on (the offending lines, or the two runs).
+    pub last: String,
 }
 
 /// What became of rebuilding a wrong re-run script.

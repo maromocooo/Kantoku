@@ -562,6 +562,91 @@ fn a_script_that_keeps_failing_the_lint_is_given_up_and_never_passed() {
     assert!(!root.join("daihon/state/scripts/hello/s1-c1.sh").exists());
     let state = root.join("daihon/state/scenarios/hello.json");
     assert!(!state.exists() || state_json(&root)["checks"]["s1-c1"]["result"].is_null(), "nothing recorded");
+    // Given up: raised as stuck (notice and finding), once per check.
+    let ex = c.rewrites_exhausted.as_ref().expect("exhausted");
+    assert_eq!(ex.reason, kantoku_core::watch::RewriteReason::Lint);
+    assert_eq!(ex.drafts.len(), 1 + kantoku_core::watch::verify::LINT_REWRITE_LIMIT);
+    assert_stuck_for(&root, "s1-c1", &["書き直", "検査に通らなかった", kagi_body(false).lines().nth(3).unwrap()]);
+}
+
+/// A stuck notice (`.kantoku/notifications.jsonl`) whose body has `words`,
+/// and a stuck finding for `check`.
+fn assert_stuck_for(root: &Path, check: &str, words: &[&str]) {
+    let notices = std::fs::read_to_string(root.join(".kantoku/notifications.jsonl")).expect("notifications.jsonl");
+    let found = notices.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|n| {
+        let body = n["body"].as_str().unwrap_or_default();
+        n["kind"] == "stuck" && body.contains(check) && words.iter().all(|w| body.contains(w))
+    });
+    assert!(found, "{notices}");
+    let findings = root.join("daihon/state/findings");
+    let ok = std::fs::read_dir(&findings).unwrap().flatten().any(|e| {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap();
+        v["kind"] == "stuck" && v["check"] == check
+    });
+    assert!(ok, "no stuck finding for {check}");
+}
+
+/// A script that relies on what the previous run left (`mkdir` of a fixed
+/// folder) for the first `once` calls per check, then one with a new
+/// temporary folder each run.
+fn residue_mock(once: usize, residue: PathBuf) -> Arc<MockStrongModel> {
+    let seen = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
+    Arc::new(MockStrongModel::new(move |req| {
+        let n = {
+            let mut m = seen.lock().unwrap();
+            let e = m.entry(req.check.clone()).or_default();
+            *e += 1;
+            *e
+        };
+        let body = if n <= once {
+            format!("set -euo pipefail\nmkdir {}/{}-{n}\necho ok\n", residue.display(), req.check)
+        } else {
+            "set -euo pipefail\nd=\"$(mktemp -d)\"\ntrap 'rm -rf \"${d}\"' EXIT\nmkdir \"${d}/work\"\necho ok\n".into()
+        };
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: format!("{} の {n} 回目", req.check),
+            script: Some(format!("#!/usr/bin/env bash\n{body}")),
+            cause: None,
+        })
+    }))
+}
+
+#[test]
+fn a_script_whose_two_runs_differ_is_rewritten_before_it_is_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let residue = tempfile::tempdir().unwrap();
+    let mock = residue_mock(1, residue.path().to_path_buf());
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("2 回走らせた結果が違った") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 2);
+    assert!(kantoku_core::watch::strong::agent_prompt(&s1[0]).contains("残りに頼らない"));
+    let fb = s1[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("終了コード 0") && fb.contains("終了コード 1") && fb.contains("File exists"), "{fb}");
+    let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(body.contains("mktemp -d") && !body.contains("mkdir /"), "{body}");
+}
+
+#[test]
+fn a_script_whose_two_runs_keep_differing_is_given_up_and_raised_as_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let residue = tempfile::tempdir().unwrap();
+    let mock = residue_mock(usize::MAX, residue.path().to_path_buf());
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_ne!(c.result, CheckResult::Passed, "{c:?}");
+    assert!(c.summary.as_deref().unwrap().contains("同じにならなかった"), "{c:?}");
+    assert_eq!(c.rewrites_exhausted.as_ref().unwrap().reason, kantoku_core::watch::RewriteReason::Rerun);
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1 + kantoku_core::watch::verify::LINT_REWRITE_LIMIT);
+    assert!(!root.join("daihon/state/scripts/hello/s1-c1.sh").exists());
+    assert_stuck_for(&root, "s1-c1", &["書き直", "続けて 2 回走らせた結果が同じにならなかった"]);
 }
 
 #[test]

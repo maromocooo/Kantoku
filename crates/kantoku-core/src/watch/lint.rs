@@ -60,6 +60,61 @@ pub const STYLE_RULE: &str = "- 変数は `${code}` のように波かっこで�
 （macOS の bash 3.2 は囲んでいない変数名を読み違えて落ちる）。awk や jq の中では、変数と日本語のあいだを区切る書き方にする。\n\
 - 書いたスクリプトは、置く前にモデルなしの検査（`bash -n` の文法の検査と、`$名前` のすぐ後ろに ASCII でない文字が続く書き方の検査）を通す。引っかかったスクリプトは使われず、書き直しを頼まれる。\n";
 
+/// The rule that a script gives the same result however many times it is run
+/// in a row (given to the strong model whenever it writes a script).
+pub const RERUN_RULE: &str = "- 再実行用スクリプトは、続けて何度走らせても同じ結果になるように書く。毎回新しい一時フォルダを作って使い（`d=\"$(mktemp -d)\"; trap 'rm -rf \"${d}\"' EXIT` など）、\
+前の回（自分の前の回やほかのチェック）の残りに頼らない。決まった場所のフォルダやファイルを作りっぱなしにしない。\n\
+- 書いたスクリプトは、置く前にモデルなしで続けて 2 回走らせ、2 回の結果（終了コードが 0・77・それ以外のどれか）が同じときだけ置く。違ったスクリプトは使われず、書き直しを頼まれる。\n";
+
+/// One run of a draft for the run-twice check (r9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRun {
+    /// `None`: no exit code (timed out, killed, could not start).
+    pub exit_code: Option<i32>,
+    /// The last output line (or why it did not run).
+    pub last_line: String,
+}
+
+impl DraftRun {
+    /// 0, 77 or anything else (no exit code counts as anything else).
+    pub fn class(&self) -> i32 {
+        match self.exit_code {
+            Some(0) => 0,
+            Some(77) => 77,
+            _ => 1,
+        }
+    }
+
+    fn render(&self) -> String {
+        let code = self.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into());
+        format!("終了コード {code}（出力の最後の行: {}）", self.last_line)
+    }
+}
+
+/// The two runs in one line (for the watch output and the stuck notice).
+pub fn rerun_one_line(first: &DraftRun, second: &DraftRun) -> String {
+    format!("1 回目は{} / 2 回目は{}", first.render(), second.render())
+}
+
+/// The section added to the prompt when the two runs of a draft differed.
+/// `private_path`: the draft also carries an absolute path that keeps it from
+/// being placed.
+pub fn rerun_request(first: &DraftRun, second: &DraftRun, private_path: bool) -> String {
+    let mut s = String::from(
+        "前に書いたスクリプトは、置く前にモデルなしで続けて 2 回走らせたところ、2 回の結果が違ったため、使っていません（置いていません）。\
+         続けて何度走らせても同じ結果になるように直したスクリプトを、もう一度同じ場所に書き直してください。手順を踏み直す必要はありません。\n\n\
+         続けて 2 回走らせた結果:\n",
+    );
+    s.push_str(&format!("- 1 回目: {}\n", first.render()));
+    s.push_str(&format!("- 2 回目: {}\n\n", second.render()));
+    s.push_str("決まり:\n");
+    s.push_str(RERUN_RULE);
+    if private_path {
+        s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
+    }
+    s
+}
+
 /// Run both checks on `text`. `scratch` is a directory under `.kantoku/`
 /// where the text is written for `bash -n` (and removed afterwards).
 pub fn lint_script(text: &str, scratch: &Path) -> Vec<LintIssue> {
