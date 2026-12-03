@@ -27,6 +27,7 @@ pub mod host;
 pub mod inproc;
 pub mod lock;
 pub mod repair;
+pub mod rerun_only;
 pub mod runner;
 pub mod strong;
 pub mod verify;

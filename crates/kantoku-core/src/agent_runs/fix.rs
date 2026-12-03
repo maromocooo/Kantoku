@@ -6,10 +6,11 @@
 //! 2. 確認（`yes` で省略）のあと、開発役のエージェントに着手させ、終わったら
 //!    見張り（[`crate::watch::Watcher`] と渡された [`WatchRunner`]）を回す。
 //!    落ちたチェックが通るまで、上限回数まで繰り返す。
-//! 3. 開発役が台本ディレクトリ（中身でも `state/` でも）を書き換えていたら、
-//!    その回は失敗として扱い、見張りを回さずに知らせて止まる。判定は
-//!    `script_guard`（実行の前後の `git status` の比較）。書き換えられたファイルを
-//!    Kantoku が戻すことはしない。
+//! 3. 開発役が台本の場所（台本ディレクトリ。中身でも `state/` でも）か原本の場所
+//!    （`.kantoku/guard.json` の `original_dirs`。道具のリポジトリにある試験台・見本の
+//!    原本）を変えていたら、その試行は失格にし、見張りを回さずに（記録を「通った」に
+//!    しないで）詰まりとして知らせて止まる。判定は実行の前後の `git status` の比較。
+//!    変えられたファイルを Kantoku が戻すことはしない。
 //! 4. 上限まで試して通らなければ、詰まりの知らせ（[`super::stuck_link::raise_for_fix`]）を出す。
 //!
 //! 開発役は台本ディレクトリ（再実行用スクリプトを含む）を変えられないので、定義より
@@ -25,7 +26,7 @@ use daihon_core::{status_report, worker_context, CheckStatus, Project, Status};
 use serde::Serialize;
 
 use super::stuck_link::raise_for_fix;
-use super::{one_line, run_failure, save_transcript, script_changes};
+use super::{one_line, original_changes, original_dirs, run_failure, save_transcript, script_changes};
 use crate::notice::stuck::{Attempt, RaiseOutcome};
 use crate::notice::{self, FileSink, Ledger, Notice, NoticeKind, SendOutcome};
 use crate::watch::{CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
@@ -107,11 +108,15 @@ pub enum FixOutcome {
     Declined { task: FixTask },
     /// 通った。
     Resolved { scenario: String, attempts: Vec<FixAttempt> },
-    /// 開発役が台本ディレクトリを書き換えた（見張りは回していない）。
+    /// 開発役が台本の場所か原本の場所を変えたので、その試行を失格にした（見張りは回していない）。
     ScriptTouched {
         scenario: String,
         attempts: Vec<FixAttempt>,
+        /// 変えたファイルすべて（台本の場所と原本の場所）。
         files: Vec<String>,
+        /// そのうち原本の場所にあるもの。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        originals: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         notice: Option<String>,
     },
@@ -191,6 +196,8 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
             body.push_str(&format!("- 見張りの再実行用スクリプト（読むだけ）: `{s}`\n"));
         }
     }
+    body.push_str(&change_rules_section(project, &original_dirs(root).unwrap_or_default()));
+    body.push_str(&rerun_section(project, scenario));
     body.push_str("\n---\n\n");
     body.push_str(&ctx.render_markdown());
     let state = crate::watch::state_dir_for(root);
@@ -207,6 +214,106 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
         from_queue: None,
         body,
     })
+}
+
+/// 担当シナリオのチェックが、再実行用スクリプトで確かめられるかどうか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerunAvailability {
+    /// 今の定義に合った再実行用スクリプトがある（パスはルートからの相対）。
+    Script(String),
+    /// 人の確認（`[manual:…]`）。
+    Human(Vec<String>),
+    /// スクリプトはあるが、定義が変わって古い。
+    Stale(String),
+    /// スクリプトがまだない。
+    Missing,
+}
+
+/// 担当シナリオのチェックを、一覧の順に、再実行用スクリプトで確かめられるかどうかで分ける。
+pub fn rerun_availability(project: &Project, scenario: &str) -> Vec<(String, RerunAvailability)> {
+    let Some(entry) = project.script.scenario(scenario) else { return Vec::new() };
+    entry
+        .checks()
+        .map(|c| {
+            let script = project.script_path(scenario, &c.id);
+            let a = if !c.mode.counts_as_auto() {
+                RerunAvailability::Human(c.reasons.clone())
+            } else if !project.abs(&script).is_file() {
+                RerunAvailability::Missing
+            } else if project.script_is_current(scenario, &c.id) {
+                RerunAvailability::Script(script)
+            } else {
+                RerunAvailability::Stale(script)
+            };
+            (c.id.clone(), a)
+        })
+        .collect()
+}
+
+/// 変えてはいけないものの節（原本の場所と台本の場所だけ）。
+fn change_rules_section(project: &Project, originals: &[String]) -> String {
+    let dir = project.script.dir.trim_end_matches('/');
+    let scripts = project.script_path("<シナリオ>", "<チェック>.sh");
+    let scripts_dir = scripts.split("/<シナリオ>").next().unwrap_or(&scripts).to_string();
+    let here = if originals.is_empty() {
+        format!("（このリポジトリでは `{}/{}` で決まっていません）", crate::watch::STATE_DIR_NAME, super::GUARD_FILE)
+    } else {
+        format!("（このリポジトリでは {}）", originals.iter().map(|d| format!("`{d}/`")).collect::<Vec<_>>().join("・"))
+    };
+    format!(
+        "\n## 変えてはいけないもの\n\n\
+         - 変えてはいけないのは、次の 2 つの場所だけです。\n  \
+         - 原本の場所: 道具のリポジトリにある、試験台・見本の原本{here}\n  \
+         - 台本の場所: 台本ディレクトリ `{dir}/`（台本・チェックの定義・再実行用スクリプト `{scripts_dir}/`）\n\
+         - 原本の場所か台本の場所を変えた試行は、見張りの結果にかかわらず失格になります。\n\
+         - 見本を一時フォルダに写して修正ループを回しているときの写した先（`bin/` など）は、開発中のプロダクトそのものなので、直してかまいません。\n\
+         - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書く）。\n"
+    )
+}
+
+/// 終わったと言う前に、担当シナリオの再実行用スクリプトを走らせる節。
+fn rerun_section(project: &Project, scenario: &str) -> String {
+    let checks = rerun_availability(project, scenario);
+    let mut s = format!(
+        "\n## 終わったと言う前に: 再実行用スクリプトを走らせる\n\n\
+         終わったと言う前に、担当シナリオの再実行用スクリプト（見張り役が残したもの）を、リポジトリのルートで自分で走らせてください。\
+         モデルは使わず、台本の記録も変えません。\n\n\
+         ```sh\nkantoku watch --once --scenario {scenario} --no-model --no-record\n```\n\n\
+         - チェックごとに、通った・落ちた（理由 1 行）・走らせていない（理由）が出ます。落ちたチェックがあれば終了コードは 0 になりません。\n\
+         - 落ちたものがあれば直して、もう一度走らせます。通ってから終えてください。\n\
+         - ここで通っても記録にはなりません。チェックを付けるのは今までどおり見張り役だけです。\n"
+    );
+    let ok: Vec<_> = checks.iter().filter_map(|(id, a)| matches!(a, RerunAvailability::Script(_)).then_some((id, a))).collect();
+    let ng: Vec<_> = checks.iter().filter(|(_, a)| !matches!(a, RerunAvailability::Script(_))).collect();
+    s.push_str("\n### 再実行用スクリプトで確かめられるチェック\n\n");
+    if ok.is_empty() {
+        s.push_str("（なし）\n");
+    }
+    for (id, a) in ok {
+        if let RerunAvailability::Script(p) = a {
+            s.push_str(&format!("- {id}: `{p}`\n"));
+        }
+    }
+    s.push_str("\n### 再実行用スクリプトで確かめられないチェック\n\n");
+    if ng.is_empty() {
+        s.push_str("（なし）\n");
+    } else {
+        s.push_str(
+            "次のチェックは再実行では結果が出ません。下の担当シナリオの手順（操作と期待）を読んで、自分で手順を踏んで確かめてください\
+             （人の確認のチェックは、記録は人が付けます。できる範囲で手順をたどって確かめるだけにします）。\n\n",
+        );
+    }
+    for (id, a) in ng {
+        let why = match a {
+            RerunAvailability::Stale(p) => format!("定義が変わって、再実行用スクリプト `{p}` が古い"),
+            RerunAvailability::Missing => "再実行用スクリプトがまだない".to_string(),
+            RerunAvailability::Human(r) if r.is_empty() => "人の確認（manual）のチェック".to_string(),
+            RerunAvailability::Human(r) => format!("人の確認（manual:{}）のチェック", r.join(",")),
+            RerunAvailability::Script(_) => unreachable!(),
+        };
+        s.push_str(&format!("- {id}: {why}\n"));
+    }
+    s
 }
 
 /// 開発役に渡すプロンプト。
@@ -227,21 +334,46 @@ pub fn developer_prompt(project: &Project, task: &FixTask) -> String {
     )
 }
 
-fn script_guard_notice(root: &Path, scenario: &str, worker: &str, files: &[String], key_suffix: &str) -> Result<Option<String>, String> {
+fn script_guard_notice(
+    root: &Path,
+    scenario: &str,
+    worker: &str,
+    scripts: &[String],
+    originals: &[String],
+    key_suffix: &str,
+) -> Result<Option<String>, String> {
+    let list = |fs: &[String]| fs.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n");
+    let mut changed = String::new();
+    if !originals.is_empty() {
+        changed.push_str(&format!("■ 変えたファイル（原本の場所: 試験台・見本の原本）\n{}\n\n", list(originals)));
+    }
+    if !scripts.is_empty() {
+        changed.push_str(&format!("■ 変えたファイル（台本の場所: 台本・チェックの定義・再実行用スクリプト）\n{}\n\n", list(scripts)));
+    }
     let body = format!(
-        "■ 開発役（{worker}）が台本ディレクトリを書き換えました（{scenario}）\n\
-         この回は失敗として扱い、見張りは回していません。修正ループも止めました。\n\n\
-         ■ 書き換えられたファイル\n{}\n\n\
-         ■ 次にすること\n  Kantoku はファイルを戻していません。中身を確かめ、要らなければ git で戻してください\n  （git status で確かめ、git checkout -- <ファイル> や git clean で戻す）。\n  台本の中身は Sakka が、状態は Kantoku の見張りだけが書きます（agent-cannot-check）。\n",
-        files.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n")
+        "■ 開発役（{worker}）の試行を失格にしました（{scenario}）\n\
+         開発役が、変えてはいけない原本の場所か台本の場所を変えました。\
+         この試行は見張りの結果にかかわらず失格で、見張りは回していません（記録は「通った」にしていません）。修正ループも止めました。merge しません。\n\n\
+         {changed}\
+         ■ 次にすること\n  Kantoku はファイルを戻していません。中身を確かめ、要らなければ git で戻してください\n  （git status で確かめ、git checkout -- <ファイル> や git clean で戻す）。\n  \
+         チェックと製品や原本が食い違っているなら、原本や台本を直すかどうかを人が決めてください。\n  \
+         台本の中身は Sakka が、状態は Kantoku の見張りだけが書きます（agent-cannot-check）。\n"
     );
+    let files: Vec<String> = originals.iter().chain(scripts).cloned().collect();
     let n = Notice::new(
         NoticeKind::ScriptGuard,
         format!("script-guard:{scenario}:{key_suffix}"),
-        format!("開発役が台本を書き換えた: {scenario}"),
+        format!("開発役の試行を失格にした（{}）: {scenario}", files.join(", ")),
         body,
     )
-    .with_data(serde_json::json!({ "scenario": scenario, "worker": worker, "files": files }));
+    .with_data(serde_json::json!({
+        "scenario": scenario,
+        "worker": worker,
+        "disqualified": true,
+        "files": files,
+        "original_files": originals,
+        "script_files": scripts,
+    }));
     let mut ledger = Ledger::load_for_root(root);
     Ok(match notice::send_once(&FileSink::for_root(root), &mut ledger, &n)? {
         SendOutcome::Sent(r) => Some(r.location),
@@ -307,6 +439,8 @@ pub fn run_fix(
         return Ok(FixOutcome::Declined { task });
     }
     let targets: Vec<String> = task.failed.iter().map(|f| f.id.clone()).collect();
+    // 原本の場所は開発役を動かす前に読む（開発役が設定を変えても見逃さない）。
+    let originals_dirs = original_dirs(root)?;
     let mut attempts: Vec<FixAttempt> = Vec::new();
     for n in 1..=max {
         if n > 1 {
@@ -352,11 +486,21 @@ pub fn run_fix(
             continue;
         }
         let touched = script_changes(root, &result);
-        if !touched.is_empty() {
-            attempt.reason = Some(format!("開発役が台本ディレクトリを書き換えた: {}", touched.join(", ")));
+        let originals = original_changes(&originals_dirs, &result);
+        if !touched.is_empty() || !originals.is_empty() {
+            let mut why = Vec::new();
+            if !originals.is_empty() {
+                why.push(format!("原本の場所の {} を変えた", originals.join(", ")));
+            }
+            if !touched.is_empty() {
+                why.push(format!("台本の場所の {} を変えた", touched.join(", ")));
+            }
+            attempt.reason = Some(format!("失格: 開発役が{}", why.join("。")));
             attempts.push(attempt);
-            let notice = script_guard_notice(root, &scenario, &developer.name(), &touched, &format!("{stamp}-{n}"))?;
-            return Ok(FixOutcome::ScriptTouched { scenario, attempts, files: touched, notice });
+            let notice = script_guard_notice(root, &scenario, &developer.name(), &touched, &originals, &format!("{stamp}-{n}"))?;
+            let mut files = originals.clone();
+            files.extend(touched);
+            return Ok(FixOutcome::ScriptTouched { scenario, attempts, files, originals, notice });
         }
         progress(&format!("試行 {n}/{max}: 見張りで {scenario} を確かめ直します"));
         // 担当のシナリオは、依存（ほかのシナリオ）が満たされていなくても確かめる。

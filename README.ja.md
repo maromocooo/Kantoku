@@ -81,6 +81,7 @@ kantoku daemon install | uninstall              # macOS の launchd に登録／
 # 見張り（リポジトリだけで動く。DB もアプリも不要）
 kantoku watch  --root ~/projects/xxx --once [--json]        # 1 回だけ
 kantoku watch  --root ~/projects/xxx --once --no-model      # スクリプトだけ。モデルを呼ばない
+kantoku watch  --once --scenario <id> --no-model --no-record # 再実行だけ。記録は変えない（開発役向け）
 kantoku watch  --root ~/projects/xxx --interval 15m         # 定期的に（1m 以上）
 kantoku watch  --root ~/projects/xxx --stop
 kantoku status --root ~/projects/xxx [--json]
@@ -92,6 +93,7 @@ kantoku status --root ~/projects/xxx [--json]
 - 今の定義の再実行用スクリプトが（新しく）落ちたときは、強いモデルが手順を踏み直し、`KANTOKU_VERIFY_CAUSE: product|script|unknown` で答えます。`script`（プロダクトは定義を満たしていて、スクリプトが定義より厳しい・古い出力の形や環境に頼っている）のときだけ書き直しを出させ、Kantoku がそれを走らせて通ったときだけスクリプトを置き換えて `passed`（`by: script`）を記録します。根拠には `x-kantoku-script-repair`、`--json` には `repair` が出ます。古いスクリプトは `.kantoku/watch/replaced-scripts/` に退避し、書き直しが落ちたら置き換えずに `failed` です。`product`・`unknown` は今までどおり診断を添えて `failed`、`--no-model` では作り直しません。
 - 甘くしすぎないよう、プロンプトで「期待に書かれたことは全部確かめ、書かれていないことは確かめない」と指示し、作り直しは 1 回の見張りで 1 度まで、同じ定義のままなら続く 2 回の見張りでは作り直しません（作り直さずに `failed` とし、詰まりの知らせを出す。回数と記録は `.kantoku/watch/repairs.json`）。`kantoku fix` の中の見張りでも同じで、試行ごとに `repaired_scripts` が出ます。
 - `--no-model` はモデルを一切呼ばず、モデルが要るチェックは状態を変えずに `needs_model` と報告します。`--json` は、チェックごとの結果（`passed`・`failed`・`skipped`・`needs_model`・`stale_script`・`kept`）、`model_calls`、コードが変わっておらず飛ばしたときの `skipped_run: true` を出します（v2 の `state/` と `.kantoku/` の変化は数えず、台本の中身の書き換えは数えます）。
+- `--no-record` は、今の定義の再実行用スクリプトだけを（`--scenario` のシナリオ、なければ全部のシナリオについて）走らせ、記録を一切変えません。モデルを呼ばず、台本ディレクトリ（中身も `state/` も）にも `.kantoku/` にも書かず、見張りのロックも取らないので、`kantoku fix` の開発役が「終わった」と言う前に走らせても修正ループは止まりません。チェックごとに、通った・落ちた（終了コードと出力の最後の行）・走らせていない（人の確認・スクリプトがない・古い・終了コード 77）が出て、最後に「記録は変えていません」と出ます。落ちたチェックがあれば終了コードは 0 になりません。`--root` を省くといまのフォルダです。
 - `kantoku daemon start` は、すでに動いていれば 2 本目を立ち上げません。`kantoku status --root R --json` の `periodic` に、定期の見張りの間隔・次に走る時刻・最後に走った時刻と、走らせたのがデーモンかが出ます。
 - 作業エージェントはチェックを付けられません。台本（中身でも `state/` でも）を変えたパーツのブランチは統合しません。
 - `launchd` 関係のパスは、試験用に差し替えられます：`KANTOKU_LAUNCH_AGENTS_DIR`、`KANTOKU_LAUNCHD_LABEL`、`KANTOKU_LAUNCHCTL`（`none` で `launchctl` を呼ばない）。
@@ -141,7 +143,14 @@ kantoku watch --root . --once --rehearse                                    # au
 
 - `rehearse` が Yakusha に渡すのは、ペルソナのファイルとシナリオの 1 行・概要だけ（`daihon_core::yakusha_context`）。手順・要件・チェック・状態・`spec.md` は渡しません。auto が全部通り、ペルソナが承認済み（`daihon approve persona <id>`）になるまでは断ります。結果はシナリオの状態（`rehearsals`）に、発見は `state/findings/`（`from: yakusha`）に置き、`sakka consult --finding <id>` を案内します。見張りのあとの自動の通し稽古は既定で切ってあり、`.kantoku/rehearse.json` の `{"auto": true}` か `kantoku watch --rehearse` で入れます（`--no-model` では走りません）。
 - `spike run` は問い・合格条件・期限を渡し、できるだけ本物の条件で試して試作を `prototypes/<先行調査>/` に残すよう頼み、結果を `record_spike` で記録します。不可・条件つき可なら発見（`spike-result`）と、試験用の出力先への知らせを 1 件出し、`sakka consult --spike <id>` を案内します。期限を過ぎて未決なら、先に「続ける・方式を変える・範囲を縮める」を決めるよう促します（`--force` で続行）。
-- `fix`（`daihon fix` の後継）は `.kantoku/tasks/` にタスクを起票し（作業エージェント向けの文脈と、落ちたチェックの操作・期待・理由。`--dry-run` はここまで）、確認のあと開発役に着手させ、そのシナリオの見張りを回します。`--max-retries` 回まで繰り返します。開発役が台本ディレクトリ（中身でも `state/` でも）を書き換えたら、その回は失敗として見張りを回さず、`script_guard` の知らせを書いて止まります（Kantoku はファイルを戻しません）。全部の試行が通らなければ詰まりの知らせを出します。見張りでも、チェックが `unresolved_minutes` 分落ち続けたら詰まりの知らせを出します。知らせは止まっているシナリオ（できること）ごとに 1 件で、落ちているチェックは本文に並べます。重複を防ぐ鍵もシナリオ単位です。
+- `fix`（`daihon fix` の後継）は `.kantoku/tasks/` にタスクを起票し（作業エージェント向けの文脈と、落ちたチェックの操作・期待・理由。`--dry-run` はここまで）、確認のあと開発役に着手させ、そのシナリオの見張りを回します。`--max-retries` 回まで繰り返します。開発役が台本の場所（台本ディレクトリ。台本・チェックの定義・`state/` と再実行用スクリプト）か原本の場所（下記）を変えたら、見張りの結果にかかわらずその試行を失格にします。見張りは回さず（記録を「通った」にしない）、理由として変えたファイルを出し、それを書いた `script_guard` の詰まりの知らせを `.kantoku/notifications.jsonl` に書いて止まり、「merge しない」で終えます（終了コードは 0 でない。Kantoku はファイルを戻しません）。それ以外の場所（見本を写した先など）の変更は開発中のプロダクトなので、いつもどおり見張ります。タスクには、この決まりと、終える前に `kantoku watch --once --scenario <id> --no-model --no-record` を走らせることと、再実行用スクリプトで確かめられるチェック・確かめられないチェック（スクリプトがない・古い・人の確認）が理由つきで書かれます。
+- 原本の場所は、道具のリポジトリにある試験台・見本の原本の場所です。プロダクトごとに違うので、リポジトリごとに `.kantoku/guard.json` の 1 か所で決めます（リポジトリのルートからの相対パス。フォルダでもファイルでもよい）。
+
+  ```json
+  { "original_dirs": ["testbed"] }
+  ```
+
+  このファイルがなければ原本の場所はありません（台本の場所はいつも守ります）。開発役を動かす前に読むので、試行の途中で書き換えても効きません。リポジトリの外（別のリポジトリの見本）は書けないので、そのリポジトリの側で決めます。全部の試行が通らなければ詰まりの知らせを出します。見張りでも、チェックが `unresolved_minutes` 分落ち続けたら詰まりの知らせを出します。知らせは止まっているシナリオ（できること）ごとに 1 件で、落ちているチェックは本文に並べます。重複を防ぐ鍵もシナリオ単位です。
 - `fix` で担当のシナリオが通ったら、続けて台本全体をモデルなしで見張り直し（依存が満たされていないシナリオも確かめ、結果は見張り役の記録として残す）、最後に「merge してよい」か「merge しない」を言い切ります。落ちたチェックは「修正ループのあいだに落ちるようになったもの」と「前から落ちていたもの」（修正ループの前の状態で落ちていたもの。manual も含む）に分けて理由の 1 行つきで出し、前者が 1 つでもあれば「merge しない」です。再実行用スクリプトがない・古いチェックは落ちたに数えず、「モデルが要るチェック」として件数と id を別に出します。担当のシナリオが通らずに終わったときは見張り直さずに「merge しない」と理由を出します。終了コードは merge してよいときだけ 0、`--json` では `merge`（`ok`/`blocked`）・`merge_reason`・`rechecked`・`newly_failed`・`already_failed`・`needs_model`・`failures`（理由）が並びます。merge そのものはしません。
 - `fix` の見張り直しで前から落ちていた自動のチェックは、merge してよいかに関わらず、そのシナリオを修正ループの順番待ち（台本の `state/fix-queue.json`。形式は daihon-core）に入れ、入れたことを出します。同じシナリオは 2 度入りません。`kantoku fix --root . --queue` で、シナリオごとに 1 行の説明・落ちているチェックと理由・入った日時を入った順に見られます（空なら空と出ます）。`--scenario` を付けない `fix` は順番待ちの一番古いシナリオを先に選び、そう出します。落ちていたチェックがどれも落ちていなくなる（見張りで通る、定義が変わる、見送る）と順番待ちから消えます。タスクを作っただけでは消えません。1 件以上あるときは、`kantoku manual` と `daihon view` の進み具合の欄に件数が出ます（人の確認には数えません）。
 - `spike list` は、結果が不可の先行調査を「結果待ち」と出しません。待っているシナリオに「先行調査が不可。代替案か見送りを決める」と `sakka consult --spike <id>` の案内を出します。条件つき可は、条件と同じ案内を出します。

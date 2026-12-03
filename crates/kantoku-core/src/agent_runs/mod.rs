@@ -61,6 +61,70 @@ pub fn script_changes(root: &Path, result: &WorkerRunResult) -> Vec<String> {
     crate::orchestrator::script_guard::script_paths_in(root, &changed)
 }
 
+/// 原本の場所を決めるファイル（`<リポジトリ>/.kantoku/guard.json`）。
+///
+/// ```json
+/// { "original_dirs": ["testbed"] }
+/// ```
+///
+/// `original_dirs` はリポジトリのルートからの相対パス（フォルダでもファイルでもよい）。
+/// 道具のリポジトリにある試験台・見本の原本の場所で、修正ループの開発役がここを変えた
+/// 試行は失格になる。どこが原本の場所にあたるかはプロダクトごとに違うので、
+/// プロダクトごとにこのファイルで 1 か所に決める。ないときは原本の場所はない。
+pub const GUARD_FILE: &str = "guard.json";
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct GuardConfig {
+    #[serde(default)]
+    original_dirs: Vec<String>,
+}
+
+/// 原本の場所（ルートからの相対パス。`./` と末尾の `/` は外す）。
+/// 設定ファイルが読めないときは `Err`（黙って見逃さない）。
+pub fn original_dirs(root: &Path) -> Result<Vec<String>, String> {
+    let path = crate::watch::state_dir_for(root).join(GUARD_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("原本の場所の設定を読めません（{}/{GUARD_FILE}）: {e}", crate::watch::STATE_DIR_NAME)),
+    };
+    let cfg: GuardConfig = serde_json::from_str(&text)
+        .map_err(|e| format!("原本の場所の設定が読めません（{}/{GUARD_FILE}）: {e}", crate::watch::STATE_DIR_NAME))?;
+    Ok(cfg
+        .original_dirs
+        .iter()
+        .map(|d| normalize_rel(d))
+        .filter(|d| !d.is_empty() && d != ".")
+        .collect())
+}
+
+fn normalize_rel(p: &str) -> String {
+    let mut s = p.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// エージェントの 1 回の実行が変えたファイルのうち、原本の場所 `dirs`（[`original_dirs`]。
+/// 開発役を動かす前に読んだもの）にあるもの。
+pub fn original_changes(dirs: &[String], result: &WorkerRunResult) -> Vec<String> {
+    let changed: Vec<String> = result.changed_files.iter().map(|f| f.path.clone()).collect();
+    original_paths_in(dirs, &changed)
+}
+
+/// `changed`（ルートからの相対パス）のうち、原本の場所 `dirs` にあるもの。
+pub fn original_paths_in(dirs: &[String], changed: &[String]) -> Vec<String> {
+    changed
+        .iter()
+        .filter(|f| {
+            let p = Path::new(f.trim().trim_start_matches("./"));
+            dirs.iter().any(|d| p.starts_with(d))
+        })
+        .cloned()
+        .collect()
+}
+
 /// 起動できなかった・時間切れのときの 1 行（`None` なら走り切った）。
 pub fn run_failure(who: &str, result: &WorkerRunResult) -> Option<String> {
     if let Some(e) = &result.spawn_error {
@@ -131,6 +195,21 @@ mod tests {
         assert_eq!(marker_values(out, "KANTOKU_A:"), vec!["one", "two"]);
         assert_eq!(marker_value(out, "KANTOKU_A:").as_deref(), Some("two"));
         assert_eq!(marker_value(out, "KANTOKU_B:"), None);
+    }
+
+    #[test]
+    fn original_dirs_come_from_guard_json() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(original_dirs(dir.path()).unwrap().is_empty(), "設定がなければ原本の場所はない");
+        std::fs::create_dir_all(dir.path().join(".kantoku")).unwrap();
+        std::fs::write(dir.path().join(".kantoku/guard.json"), r#"{"original_dirs": ["./testbed/", "examples/a.sh", ""]}"#).unwrap();
+        let dirs = original_dirs(dir.path()).unwrap();
+        assert_eq!(dirs, vec!["testbed", "examples/a.sh"]);
+        let changed: Vec<String> =
+            ["testbed/sample-cli", "testbedx/a", "bin/sample-cli", "examples/a.sh", "examples/b.sh"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(original_paths_in(&dirs, &changed), vec!["testbed/sample-cli", "examples/a.sh"]);
+        std::fs::write(dir.path().join(".kantoku/guard.json"), "{").unwrap();
+        assert!(original_dirs(dir.path()).is_err(), "読めない設定は黙って見逃さない");
     }
 
     #[test]
