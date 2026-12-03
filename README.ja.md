@@ -12,6 +12,8 @@
 
 # Kantoku
 
+[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
+
 **Kantoku（監督）** は、1 体の**俯瞰エージェント**を唯一の対話窓口として自律開発を進める macOS デスクトップアプリ（Tauri v2 + React）です。
 
 「こういうものが欲しい」と自然言語で伝えるだけで、曖昧な仕様や重要な設計分岐があれば先に選択肢付きでヒアリングし、方針・前提・ステップを含むプランを提案します。承認後はシナリオを独立した**パーツ**に自動分解し、`git worktree` で隔離しながら複数の作業エージェント（`claude` / `codex` / `agy`）へ並列で振り分け、単体テスト・（任意の）パーツ確認・自動統合・[Daihon](https://github.com/maromocooo/Daihon) によるシナリオ検証を経て、動作確認済みの手順付き完了報告まで届けます。

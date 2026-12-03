@@ -12,6 +12,8 @@
 
 # Kantoku
 
+[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
+
 **Kantoku** (*"director"*) is a macOS desktop app (Tauri v2 + React) where a single **overseer agent** acts as your sole conversation partner for autonomous multi-agent software development.
 
 Describe what you want in natural language. When key design forks are undecided, the overseer interviews you up front with selectable options; otherwise it drafts a structured plan with explicit assumptions. Once approved, Kantoku decomposes the scenario into isolated **parallel parts** (git worktrees), dispatches worker agents (`claude` / `codex` / `agy`), runs per-part unit verification, optionally pauses individual parts for your review, merges completed parts, verifies the whole deliverable against real commands and [Daihon](https://github.com/maromocooo/Daihon) scenarios, and delivers a final report with verified usage instructions.
