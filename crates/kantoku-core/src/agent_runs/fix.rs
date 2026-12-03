@@ -323,9 +323,13 @@ fn change_rules_section(project: &Project, originals: &[String]) -> String {
          - 台本の場所: 台本ディレクトリ `{dir}/`（台本・チェックの定義・再実行用スクリプト `{scripts_dir}/`）\n\
          - 原本の場所か台本の場所を変えた試行は、見張りの結果にかかわらず失格になります。\n\
          - 見本を一時フォルダに写して修正ループを回しているときの写した先（`bin/` など）は、開発中のプロダクトそのものなので、直してかまいません。\n\
-         - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書き、原因の欄を `KANTOKU_CAUSE: 台本` にする）。\n"
+         - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書き、原因の欄を `KANTOKU_CAUSE: 台本` にする）。\n\
+         - {HUMAN_CHECK_RULE}人の確認のチェック（`daihon check`・`daihon approve`・ページのボタン）は開発役からは記録できず、断られます。目印の環境変数を外すなどして記録しようとせず、人の確認が要るところは詰まりとして報告してください。\n"
     )
 }
+
+/// 人の確認についての決まり（Daihon の `daihon_core::human_log::HUMAN_CHECK_RULE` と同じ文）。
+pub(crate) const HUMAN_CHECK_RULE: &str = "人の確認は人が行う決まり。回避せず、詰まりとして報告する。";
 
 /// 終わったと言う前に、担当シナリオの再実行用スクリプトを走らせる節。
 fn rerun_section(project: &Project, scenario: &str) -> String {

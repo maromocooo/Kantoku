@@ -44,7 +44,7 @@ fn the_task_tells_how_to_rerun_and_which_checks_the_scripts_cannot_cover() {
     assert!(ng.contains("手順（操作と期待）を読んで、自分で手順を踏んで確かめて"), "{ng}");
 
     let rules = section(body, "## 変えてはいけないもの");
-    for want in ["原本の場所", "台本の場所", "失格", "写した先", "詰まりとして報告"] {
+    for want in ["原本の場所", "台本の場所", "失格", "写した先", "詰まりとして報告", "人の確認は人が行う決まり。回避せず、詰まりとして報告する"] {
         assert!(rules.contains(want), "{want}: {rules}");
     }
 
