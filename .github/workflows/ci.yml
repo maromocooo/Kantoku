@@ -11,7 +11,7 @@ name: CI
 
 on:
   push:
-    branches: [dev, "ci/**"]
+    branches: [dev]
   pull_request:
 
 permissions:
