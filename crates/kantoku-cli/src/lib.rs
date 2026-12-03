@@ -561,6 +561,9 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
     match outcome {
         TickOutcome::Ran { report } => {
             let _ = writeln!(out, "[{now}] {}（{}）: {}", report.verdict.label_ja(), report.runner, report.summary);
+            if let Some(line) = &report.changed_during {
+                let _ = writeln!(out, "    {line}");
+            }
             if let Some(v) = &report.verify {
                 for c in &v.checks {
                     let _ = writeln!(

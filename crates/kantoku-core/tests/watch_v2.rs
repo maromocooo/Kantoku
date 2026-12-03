@@ -796,12 +796,18 @@ fn a_script_marked_as_calling_a_real_model_runs_once_before_placing() {
     let dir = tempfile::tempdir().unwrap();
     let root = v2_repo(dir.path());
     let mark = kantoku_core::watch::limits::REAL_MODEL_MARK;
-    // A second run in a row would fail (`File exists`).
-    let mock = bodies_mock(vec![format!("{mark}\nset -euo pipefail\nmkdir -p .kantoku/marks\nmkdir .kantoku/marks/once\necho ok")]);
+    // A second run in a row would fail (`File exists`). The scripts run in a copy of the
+    // working folder (removed after the watch), so the marks go to a folder outside it,
+    // named by an environment variable (a script with an absolute path is not placed).
+    let marks = dir.path().join("marks");
+    std::env::set_var("KANTOKU_TEST_REAL_MODEL_MARKS", &marks);
+    let mock = bodies_mock(vec![format!(
+        "{mark}\nset -euo pipefail\nmkdir -p \"$KANTOKU_TEST_REAL_MODEL_MARKS\"\nmkdir \"$KANTOKU_TEST_REAL_MODEL_MARKS/once\"\necho ok"
+    )]);
     let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
     assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
     assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1);
-    assert_eq!(std::fs::read_dir(root.join(".kantoku/marks")).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&marks).unwrap().count(), 1);
     let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
     assert!(body.lines().any(|l| l == mark), "{body}");
 }

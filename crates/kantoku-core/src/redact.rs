@@ -42,7 +42,22 @@ impl Redactor {
     pub fn for_repo(root: &Path) -> Self {
         let home = std::env::var("HOME").ok();
         let tmp = std::env::var("TMPDIR").ok();
-        Self::with(Some(root), home.as_deref(), tmp.as_deref())
+        let mut r = Self::with(Some(root), home.as_deref(), tmp.as_deref());
+        // 見張り・先行調査・通し稽古が確かめている写し（作業中のフォルダの写し）も `.` にする。
+        r.add_repo_copies(&crate::watch::snapshot::active());
+        r
+    }
+
+    /// `copies`（作業中のフォルダの写し）の絶対パスも、リポジトリのルートと同じく `.` に置き換える。
+    pub fn add_repo_copies(&mut self, copies: &[PathBuf]) {
+        for c in copies {
+            for v in variants(&c.to_string_lossy()) {
+                if !self.literals.iter().any(|(l, _)| *l == v) {
+                    self.literals.push((v, REPO));
+                }
+            }
+        }
+        self.literals.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     }
 
     /// リポジトリを知らないとき（ホームと一時フォルダだけ）。

@@ -31,6 +31,7 @@ pub mod lock;
 pub mod repair;
 pub mod rerun_only;
 pub mod runner;
+pub mod snapshot;
 pub mod strong;
 pub mod verify;
 
@@ -226,7 +227,17 @@ pub struct WatchReport {
     /// Per-check results (daihon-core runner).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifySummary>,
+    /// Set when the working folder changed while the watch ran: one line
+    /// saying so, that the result is about the contents at the start (the
+    /// copy, [`snapshot`]) and that the next watch checks again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_during: Option<String>,
 }
+
+/// The line of [`WatchReport::changed_during`] when the watch checked a copy.
+pub const CHANGED_DURING_LINE: &str = "見張りの最中に作業中のフォルダが変わりました。結果は始めた時点の中身（写し）を確かめたものです。最中に変わった分は次の見張りで確かめ直します";
+/// The same, when the watch worked in the working folder (no copy).
+pub const CHANGED_DURING_IN_PLACE_LINE: &str = "見張りの最中に作業中のフォルダが変わりました（写しを使わなかったため、結果は最中の中身を確かめたものかもしれません）。次の見張りで確かめ直します";
 
 /// Result of one [`Watcher::tick`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,7 +552,21 @@ impl Watcher {
             progress,
             ignore_dependencies: self.ignore_dependencies,
         });
+        // Changed while the watch ran (code, script content, notes…; not the
+        // state Kantoku writes)? The start fingerprint is kept below, so the
+        // next watch does not skip what changed.
+        let fp_end = fingerprint::compute(&self.target.root, Some(&self.state_dir));
+        let changed_during = (fp_end.value != fp.value).then(|| {
+            let line = if out.verify.as_ref().is_some_and(|v| v.snapshot) {
+                CHANGED_DURING_LINE
+            } else {
+                CHANGED_DURING_IN_PLACE_LINE
+            };
+            progress(line);
+            line.to_string()
+        });
         let report = WatchReport {
+            changed_during,
             runner: self.runner.name().to_string(),
             scenario: self.target.scenario.clone(),
             verdict: out.verdict,

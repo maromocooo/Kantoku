@@ -275,7 +275,28 @@ fn next_rehearsal_id(project: &Project, scenario: &str, today: &str) -> String {
 }
 
 /// 通し稽古を 1 回走らせ、結果を記録する。
+///
+/// Yakusha は、始めた時点の作業中のフォルダの写し（[`crate::watch::snapshot`]）で試す。
+/// 最中に作業中のフォルダが変わってもよく、記録とやりとりは作業中のフォルダ（`root`）に書く。
 pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) -> Result<RehearseResult, String> {
+    if Project::open(root).is_ok_and(|p| p.script.version == Version::V2) {
+        let mut notes = Vec::new();
+        let snapshot = crate::watch::snapshot::for_run(root, "rehearse", &mut |line| notes.push(line));
+        let work = snapshot.as_ref().map(|s| s.path().to_path_buf()).unwrap_or_else(|| root.to_path_buf());
+        let mut r = rehearse_in(root, &work, runner, opts)?;
+        if let RehearseResult::Recorded(report) = &mut r {
+            report.notes.extend(notes);
+        }
+        return Ok(r);
+    }
+    rehearse_in(root, root, runner, opts)
+}
+
+/// [`rehearse`] で、Yakusha が試す場所を `work`（作業中のフォルダ `root` の写し。
+/// 写しを使わないときは `root`）に決めたもの。見張りは自分の写しを渡す。
+/// 台本と記録は `root` から読み書きする。Yakusha が `work` で台本ディレクトリを変えたら、
+/// 結果を使わない（その変更は `root` に持ち込まれない）。
+pub fn rehearse_in(root: &Path, work: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) -> Result<RehearseResult, String> {
     let mut project = Project::open(root).map_err(|e| format!("台本を開けません（{}）: {e}", root.display()))?;
     if project.script.version != Version::V2 {
         return Err("通し稽古は v2 の台本だけで使えます（daihon migrate）".into());
@@ -293,13 +314,13 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
             }
         }
     };
-    let prompt = build_prompt(&project, root, &opts.scenario, &persona)?;
+    let prompt = build_prompt(&project, work, &opts.scenario, &persona)?;
     let result = run_worker(
         runner,
         &WorkerTask {
             worker: runner.kind(),
             prompt: prompt.clone(),
-            workdir: root.to_path_buf(),
+            workdir: work.to_path_buf(),
             timeout: opts.timeout,
             env: Vec::new(),
         },
@@ -313,7 +334,8 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
     let touched = script_changes(root, &result);
     if !touched.is_empty() {
         return Err(format!(
-            "Yakusha が台本ディレクトリを変えたため、結果を使いません（Kantoku は戻していません）: {}",
+            "Yakusha が台本ディレクトリを変えたため、結果を使いません{}: {}",
+            where_changed(root, work),
             touched.join(", ")
         ));
     }
@@ -430,6 +452,15 @@ impl RehearsalReport {
             o.push_str(&format!("  次: {n}\n"));
         }
         o
+    }
+}
+
+/// 結果を使わなかった変更がどこにあるか（写しの中なら作業中のフォルダには持ち込んでいない）。
+fn where_changed(root: &Path, work: &Path) -> &'static str {
+    if root == work {
+        "（作業中のフォルダの変更です。Kantoku は戻していません）"
+    } else {
+        "（写しの中の変更で、作業中のフォルダには持ち込んでいません）"
     }
 }
 
