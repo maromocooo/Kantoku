@@ -12,6 +12,12 @@
 //!    しないで）詰まりとして知らせて止まる。判定は実行の前後の `git status` の比較
 //!    （サブモジュールの中のファイルまで見る）。
 //!    変えられたファイルを Kantoku が戻すことはしない。
+//!    開発役が動いているあいだに人が `daihon check`・`daihon approve`・ページのボタンで付けた
+//!    記録（Daihon の人の記録の控えにあり、そのあと書き換えられていないもの）は、台本の場所の
+//!    変更として失格に数えない（[`super::human_recorded`]）。状態のファイルを直接書き換えたものは、
+//!    書いた記録が `by: human` でも今までどおり失格。
+//!    開発役のプロセスには目印 [`crate::workers::DEVELOPER_MARK_ENV`] を付ける。目印のある環境からは、
+//!    Daihon が人の記録（`daihon check`・`daihon approve`・ページの記録）を断る。
 //! 4. 上限まで試して通らなければ、詰まりの知らせ（[`super::stuck_link::raise_for_fix`]）を出す。
 //!
 //! 開発役は台本ディレクトリ（再実行用スクリプトを含む）を変えられないので、定義より
@@ -27,11 +33,13 @@ use daihon_core::{status_report, worker_context, CheckStatus, Project, Status};
 use serde::Serialize;
 
 use super::stuck_link::raise_for_fix;
-use super::{one_line, original_changes, original_dirs, run_failure, save_transcript, script_changes};
+use super::{
+    human_log_mark, human_recorded, one_line, original_changes, original_dirs, run_failure, save_transcript, script_changes,
+};
 use crate::notice::stuck::{Attempt, RaiseOutcome};
 use crate::notice::{self, FileSink, Ledger, Notice, NoticeKind, SendOutcome};
 use crate::watch::{CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
-use crate::workers::{run_worker, WorkerRunner, WorkerTask};
+use crate::workers::{run_worker, WorkerRunner, WorkerTask, DEVELOPER_MARK_ENV, DEVELOPER_MARK_VALUE};
 
 /// 試行の上限の既定値。
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -96,6 +104,9 @@ pub struct FixAttempt {
     /// この試行の見張りで再実行用スクリプトを作り直したチェック（`<チェック>: <古いスクリプトの誤り>`）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repaired_scripts: Vec<String>,
+    /// 開発役が動いているあいだに人が付けた記録で変わった状態のファイル（失格に数えない）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_records: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -470,9 +481,18 @@ pub fn run_fix(
         }
         progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.name(), task.path));
         let prompt = developer_prompt(&project, &task);
+        // 開発役が動いているあいだに人が付けた記録を見分けるため、人の記録の控えの長さを控える。
+        let human_mark = human_log_mark(root);
         let result = run_worker(
             developer,
-            &WorkerTask { worker: developer.kind(), prompt: prompt.clone(), workdir: root.to_path_buf(), timeout: opts.timeout },
+            &WorkerTask {
+                worker: developer.kind(),
+                prompt: prompt.clone(),
+                workdir: root.to_path_buf(),
+                timeout: opts.timeout,
+                // 開発役の目印。この環境からは人の記録（daihon check・daihon approve・ページの記録）ができない。
+                env: vec![(DEVELOPER_MARK_ENV.to_string(), DEVELOPER_MARK_VALUE.to_string())],
+            },
         );
         let transcript = save_transcript(root, &format!("tasks/{stamp}-{scenario}-attempt{n}.log"), &prompt, &result);
         let changed: Vec<String> = result.changed_files.iter().map(|f| f.path.clone()).collect();
@@ -488,6 +508,7 @@ pub fn run_fix(
             diagnosis: None,
             transcript,
             repaired_scripts: Vec::new(),
+            human_records: Vec::new(),
         };
         if let Some(e) = run_failure("開発役", &result) {
             attempt.reason = Some(e.clone());
@@ -497,7 +518,16 @@ pub fn run_fix(
             }
             continue;
         }
-        let touched = script_changes(root, &result);
+        let mut touched = script_changes(root, &result);
+        let humans = human_recorded(root, &human_mark, &touched);
+        if !humans.is_empty() {
+            touched.retain(|f| !humans.contains(f));
+            progress(&format!(
+                "試行 {n}/{max}: 開発役が動いているあいだに人が付けた記録（{}）は、台本の場所の変更として数えません",
+                humans.join(", ")
+            ));
+            attempt.human_records = humans;
+        }
         let originals = original_changes(&originals_dirs, &result);
         if !touched.is_empty() || !originals.is_empty() {
             let mut why = Vec::new();

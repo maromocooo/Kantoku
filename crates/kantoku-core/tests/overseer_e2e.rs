@@ -191,6 +191,7 @@ fn s2_c2_cli_runners_return_structured_results_and_persist_them() {
         prompt: prompt.into(),
         workdir: e.root.clone(),
         timeout: Duration::from_secs(20),
+        env: Vec::new(),
     };
 
     let claude = workers.get(WorkerKind::Claude).unwrap();

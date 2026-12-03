@@ -22,6 +22,20 @@ pub struct WorkerTask {
     pub prompt: String,
     pub workdir: PathBuf,
     pub timeout: Duration,
+    /// Extra environment variables for the agent process (e.g. the developer's mark
+    /// [`super::DEVELOPER_MARK_ENV`] that the fix loop puts on its developer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+}
+
+impl WorkerTask {
+    /// `spec` with this task's extra environment variables.
+    pub fn apply_env(&self, mut spec: CommandSpec) -> CommandSpec {
+        for (k, v) in &self.env {
+            spec = spec.env(k, v);
+        }
+        spec
+    }
 }
 
 /// Structured lines a worker may print so the overseer can pick up results
@@ -315,6 +329,7 @@ impl ClaudeWorkerRunner {
             .args(["-p", "--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        spec = task.apply_env(spec);
         if !self.extra_args.iter().any(|a| a == "--output-format" || a.starts_with("--output-format=")) {
             spec = spec.args(["--output-format", "stream-json", "--verbose"]);
         }
@@ -377,6 +392,7 @@ impl CodexWorkerRunner {
             .args(["-s", "workspace-write", "--skip-git-repo-check"])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        spec = task.apply_env(spec);
         if !self.extra_args.iter().any(|a| a == "--json") {
             spec = spec.arg("--json");
         }
@@ -450,6 +466,7 @@ impl AgyWorkerRunner {
             ])
             .env("DAIHON_INTERNAL_RUN", "1")
             .cwd(&task.workdir);
+        spec = task.apply_env(spec);
         if !self.extra_args.iter().any(|a| a == "--output-format" || a.starts_with("--output-format=")) {
             spec = spec.args(["--output-format", "stream-json"]);
         }
@@ -623,12 +640,26 @@ impl WorkerRunner for MockWorkerRunner {
 mod tests {
     use super::*;
 
+    #[test]
+    fn task_env_reaches_every_agent_command() {
+        let mut t = task(Path::new("/tmp/x"));
+        t.env = vec![(super::super::DEVELOPER_MARK_ENV.into(), super::super::DEVELOPER_MARK_VALUE.into())];
+        let mark = |c: &CommandSpec| c.env.get(super::super::DEVELOPER_MARK_ENV).cloned();
+        assert_eq!(mark(&ClaudeWorkerRunner::new("claude").command(&t)).as_deref(), Some("kantoku-developer"));
+        assert_eq!(mark(&CodexWorkerRunner::new("codex").command(&t)).as_deref(), Some("kantoku-developer"));
+        assert_eq!(mark(&AgyWorkerRunner::new("agy").command(&t)).as_deref(), Some("kantoku-developer"));
+        let cmd = super::super::CommandWorkerRunner::new("sh", vec![]);
+        assert_eq!(mark(&cmd.command(&t, Path::new("/tmp/p.md"))).as_deref(), Some("kantoku-developer"));
+        assert_eq!(mark(&ClaudeWorkerRunner::new("claude").command(&task(Path::new("/tmp/x")))), None, "目印は頼んだときだけ");
+    }
+
     fn task(dir: &Path) -> WorkerTask {
         WorkerTask {
             worker: WorkerKind::Claude,
             prompt: "do it".into(),
             workdir: dir.to_path_buf(),
             timeout: Duration::from_secs(5),
+            env: Vec::new(),
         }
     }
 

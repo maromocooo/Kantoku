@@ -371,6 +371,7 @@ impl StrongModel for AgentCliStrongModel {
                 prompt: agent_prompt(req),
                 workdir: req.root.clone(),
                 timeout: self.timeout,
+                env: Vec::new(),
             },
         );
         if let Some(e) = &result.spawn_error {

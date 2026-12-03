@@ -133,6 +133,66 @@ pub fn original_paths_in(dirs: &[String], changed: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// 人の記録の控え（git の管理フォルダからの相対パス）。Daihon（`daihon_core::human_log::HUMAN_LOG_NAME`）が、
+/// `daihon check`・`daihon approve`・ページのボタンで人の記録を書いたあとに、
+/// `sha256:<16 進><TAB><ファイルの絶対パス>` の行を足す。
+pub const HUMAN_LOG_NAME: &str = "daihon/human-records.log";
+
+/// 開発役を動かす前に控える、人の記録の控えの場所と長さ。
+#[derive(Debug, Clone, Default)]
+pub struct HumanLogMark {
+    log: Option<std::path::PathBuf>,
+    len: u64,
+}
+
+fn git_dir_for(dir: &Path) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then(|| std::path::PathBuf::from(s))
+}
+
+/// いまの人の記録の控えの長さを控える（git の管理下になければ控えはない）。
+pub fn human_log_mark(root: &Path) -> HumanLogMark {
+    let log = git_dir_for(root).map(|g| g.join(HUMAN_LOG_NAME));
+    let len = log.as_ref().and_then(|l| std::fs::metadata(l).ok()).map(|m| m.len()).unwrap_or(0);
+    HumanLogMark { log, len }
+}
+
+/// `changed`（ルートからの相対パス）のうち、開発役が動いているあいだに人が `daihon check`・
+/// `daihon approve`・ページのボタンで付けた記録で、そのあと誰も書き換えていないもの
+/// （いまの中身が、`mark` より後に控えに足された、そのファイルの最後の行と同じもの）。
+/// 状態のファイルを直接書き換えたものは、書いた記録が `by: human` でも控えがないので入らない。
+pub fn human_recorded(root: &Path, mark: &HumanLogMark, changed: &[String]) -> Vec<String> {
+    let Some(log) = &mark.log else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(log) else { return Vec::new() };
+    let start = usize::try_from(mark.len).unwrap_or(usize::MAX).min(bytes.len());
+    let tail = String::from_utf8_lossy(&bytes[start..]);
+    let mut last: std::collections::HashMap<std::path::PathBuf, String> = std::collections::HashMap::new();
+    for line in tail.lines() {
+        if let Some((hash, path)) = line.split_once('\t') {
+            last.insert(std::path::PathBuf::from(path), hash.to_string());
+        }
+    }
+    changed
+        .iter()
+        .filter(|rel| {
+            let abs = root.join(rel.trim().trim_start_matches("./"));
+            let key = std::fs::canonicalize(&abs).unwrap_or(abs.clone());
+            let Some(hash) = last.get(&key) else { return false };
+            std::fs::read_to_string(&abs).is_ok_and(|t| &daihon_core::common::sha256_tagged(&t) == hash)
+        })
+        .cloned()
+        .collect()
+}
+
 /// 起動できなかった・時間切れのときの 1 行（`None` なら走り切った）。
 pub fn run_failure(who: &str, result: &WorkerRunResult) -> Option<String> {
     if let Some(e) = &result.spawn_error {
@@ -230,6 +290,37 @@ mod tests {
         assert_eq!(original_dirs(dir.path()).unwrap(), vec!["tool/examples", "testbed"], "両方あれば合わせる");
         std::fs::write(dir.path().join(".kantoku-guard.json"), "[").unwrap();
         assert!(original_dirs(dir.path()).is_err());
+    }
+
+    #[test]
+    fn human_recorded_trusts_only_noted_unchanged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(std::process::Command::new("git").arg("-C").arg(root).args(["init", "-q"]).status().unwrap().success());
+        std::fs::create_dir_all(root.join("daihon/state/scenarios")).unwrap();
+        let rel_a = "daihon/state/scenarios/a.json";
+        let rel_b = "daihon/state/scenarios/b.json";
+        std::fs::write(root.join(rel_a), "{}\n").unwrap();
+        std::fs::write(root.join(rel_b), "{}\n").unwrap();
+        let note = |rel: &str| {
+            let abs = std::fs::canonicalize(root.join(rel)).unwrap();
+            let text = std::fs::read_to_string(&abs).unwrap();
+            let log = git_dir_for(root).unwrap().join(HUMAN_LOG_NAME);
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let mut prev = std::fs::read_to_string(&log).unwrap_or_default();
+            prev.push_str(&format!("{}\t{}\n", daihon_core::common::sha256_tagged(&text), abs.display()));
+            std::fs::write(&log, prev).unwrap();
+        };
+        note(rel_a); // 開発役を動かす前の行は数えない
+        let mark = human_log_mark(root);
+        let changed = vec![rel_a.to_string(), rel_b.to_string()];
+        assert!(human_recorded(root, &mark, &changed).is_empty());
+        std::fs::write(root.join(rel_a), "{\"human\":1}\n").unwrap();
+        note(rel_a);
+        std::fs::write(root.join(rel_b), "{\"forged\":1}\n").unwrap(); // 控えのない直接の書き換え
+        assert_eq!(human_recorded(root, &mark, &changed), vec![rel_a.to_string()]);
+        std::fs::write(root.join(rel_a), "{\"human\":1,\"agent\":2}\n").unwrap(); // 人のあとに書き換え
+        assert!(human_recorded(root, &mark, &changed).is_empty());
     }
 
     #[test]
