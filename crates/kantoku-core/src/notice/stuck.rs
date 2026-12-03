@@ -71,6 +71,10 @@ pub enum Trigger {
     Unresolved { minutes: u64 },
     /// 同じ定義のまま、再実行用スクリプトの作り直しが続いた（見張り）。
     ScriptRepairRepeated { repairs: u32 },
+    /// 強いモデルが書いた再実行用スクリプトが、同じ見張りの中で上限まで
+    /// 書き直させても置く前の確かめに通らなかった（見張り）。`failed` は
+    /// 通らなかった確かめ（`検査に通らなかった` など）。
+    ScriptRewritesExhausted { rewrites: u32, failed: String },
 }
 
 impl Trigger {
@@ -83,6 +87,9 @@ impl Trigger {
             Trigger::ScriptRepairRepeated { repairs } => {
                 format!("同じ定義のまま、再実行用スクリプトの作り直しが続いた（最近の作り直し {repairs} 回のあと、また作り直しが要ると診断された）")
             }
+            Trigger::ScriptRewritesExhausted { rewrites, failed } => format!(
+                "強いモデルが書いた再実行用スクリプトが、同じ見張りの中で {rewrites} 回書き直させても{failed}（スクリプトは置かず、通ったにしていない。書き直しはこの見張りで打ち切った）"
+            ),
         }
     }
 }
@@ -168,6 +175,9 @@ pub struct StuckReport {
     /// 止まっているシナリオ（台本にあれば）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario: Option<String>,
+    /// 止まっているチェック（1 つに決まるとき。発見の `check` になる）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     /// 止まっている「できること」（シナリオの 1 行）。
     pub capability: String,
     pub trigger: Trigger,
@@ -310,7 +320,7 @@ impl StuckReport {
             ),
             suggestion: (!suggestion.is_empty()).then_some(suggestion),
             scenario: self.scenario.clone(),
-            check: None,
+            check: self.check.clone(),
             spike: None,
             persona: None,
             rehearsal: None,
@@ -460,6 +470,7 @@ pub fn sample_report() -> StuckReport {
     StuckReport {
         id: "sample".into(),
         scenario: Some("hotkey-resume".into()),
+        check: None,
         capability: "キーボードショートカット 1 つで、直前のセッションの状態を呼び出す".into(),
         trigger: Trigger::AllAttemptsFailed { attempts: 3 },
         attempts: vec![
@@ -598,6 +609,7 @@ pub fn notify_failed_part(
     let report = StuckReport {
         id: format!("{plan_id}/{}", part.part_key),
         scenario: scenario.clone(),
+        check: None,
         capability: line.unwrap_or_else(|| part.title.clone()),
         trigger,
         attempts,

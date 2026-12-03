@@ -201,11 +201,63 @@ pub fn raise_for_watch(
     let report = StuckReport {
         id: format!("watch/{scenario}/{}", since.format("%Y%m%dT%H%M%S")),
         scenario: Some(scenario.to_string()),
+        check: None,
         capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
         trigger,
         attempts,
         failing_checks,
         diagnosis: diagnosis(model, first.outcome.summary.as_deref().unwrap_or(&last)),
+        choices: default_choices(&dependents(project, scenario)),
+        still_moving: still_moving(project, scenario),
+        finding: None,
+    };
+    let mut ledger = Ledger::load_for_root(root);
+    Some(stuck::raise(root, report, &FileSink::for_root(root), &mut ledger))
+}
+
+/// 強いモデルに書き直させるのを同じ見張りの中で打ち切ったチェック（`outcome` の
+/// `rewrites_exhausted`）を、落ちた回数や時間を待たずに詰まりとして知らせる。
+/// チェックごとに 1 件で、同じチェックは 1 日に 1 回まで（同じ詰まりを見分ける鍵は
+/// `watch/<scenario>/<check>/rewrites-exhausted/<日付>`）。出さなければ `None`。
+pub fn raise_for_rewrites(
+    root: &Path,
+    project: &Project,
+    outcome: &CheckOutcome,
+    cfg: &NoticeConfig,
+    now: DateTime<FixedOffset>,
+) -> Option<Result<RaiseOutcome, String>> {
+    let ex = outcome.rewrites_exhausted.as_ref()?;
+    if !cfg.stuck.enabled {
+        return None;
+    }
+    let scenario = outcome.scenario.as_str();
+    let failed = ex.reason.failed_ja();
+    let attempts: Vec<Attempt> = ex
+        .drafts
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Attempt {
+            what: if i == 0 {
+                format!("強いモデルに {} の再実行用スクリプトを書かせた", outcome.check)
+            } else {
+                format!("強いモデルに {} の再実行用スクリプトを書き直させた（{i} 回目）", outcome.check)
+            },
+            why_failed: one_line(d, 200),
+        })
+        .collect();
+    let label = match ex.reason {
+        crate::watch::RewriteReason::Lint => "最後に引っかかった行",
+        crate::watch::RewriteReason::Rerun => "最後の 2 回の結果",
+    };
+    let report = StuckReport {
+        id: format!("watch/{scenario}/{}/rewrites-exhausted/{}", outcome.check, now.format("%Y%m%d")),
+        scenario: Some(scenario.to_string()),
+        check: Some(outcome.check.clone()),
+        capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
+        trigger: Trigger::ScriptRewritesExhausted { rewrites: ex.rewrites, failed: failed.to_string() },
+        attempts,
+        failing_checks: vec![format!("{}: {} 回書き直しても{}。{label}: {}", outcome.check, ex.rewrites, failed, ex.last)],
+        diagnosis: diagnosis(outcome.diagnosis.as_deref(), &format!("{failed}: {}", ex.last)),
         choices: default_choices(&dependents(project, scenario)),
         still_moving: still_moving(project, scenario),
         finding: None,
@@ -240,6 +292,7 @@ pub fn raise_for_fix(
     let report = StuckReport {
         id: id.to_string(),
         scenario: Some(scenario.to_string()),
+        check: None,
         capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
         trigger,
         attempts,
