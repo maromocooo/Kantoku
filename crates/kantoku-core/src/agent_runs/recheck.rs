@@ -268,7 +268,7 @@ pub fn judge_merge(
         FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => return Ok(None),
         FixOutcome::ScriptTouched { scenario, .. } => {
             return Ok(Some(MergeReport::not_resolved(format!(
-                "担当の {scenario} が通っていない。開発役が台本ディレクトリを書き換えたため、台本全体は見張り直していない"
+                "担当の {scenario} が通っていない。開発役が原本の場所か台本の場所を変えたので試行を失格にした。台本全体は見張り直していない"
             ))))
         }
         FixOutcome::GaveUp { scenario, attempts, .. } => {

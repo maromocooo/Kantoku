@@ -1151,10 +1151,10 @@ fn write_script(path: &Path, body: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-struct ScriptRun {
-    exit_code: Option<i32>,
-    log: String,
-    error: Option<String>,
+pub(crate) struct ScriptRun {
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) log: String,
+    pub(crate) error: Option<String>,
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1173,7 +1173,7 @@ fn is_executable(path: &Path) -> bool {
 /// Run a re-run script with the repository root as the working directory
 /// and the watcher's own environment (its `PATH` as it is: what the script
 /// can find is what this environment has).
-fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
+pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
     let mut spec = if is_executable(path) {
         CommandSpec::new(path.to_string_lossy().into_owned())
     } else {
@@ -1209,7 +1209,7 @@ fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
 }
 
 /// The last non-empty output line (the reason of a failure).
-fn reason_line(log: &str) -> Option<String> {
+pub(crate) fn reason_line(log: &str) -> Option<String> {
     log.lines()
         .rev()
         .map(str::trim)

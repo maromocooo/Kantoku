@@ -48,7 +48,7 @@ pub enum NoticeKind {
     SpikeOverdue,
     /// 先行調査が不可・条件つき可だった（6.1）。
     SpikeResult,
-    /// 開発役が台本ディレクトリを書き換えた（修正ループ）。
+    /// 開発役が台本の場所か原本の場所を変えたので、試行を失格にした（修正ループ）。
     ScriptGuard,
 }
 

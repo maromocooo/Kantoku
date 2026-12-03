@@ -224,8 +224,9 @@ impl DaemonRef {
 
 #[derive(Debug, Clone, Args)]
 struct WatchArgs {
-    /// Repository to watch (state goes to <ROOT>/.kantoku/).
-    #[arg(long, value_name = "DIR")]
+    /// Repository to watch (state goes to <ROOT>/.kantoku/). Default: the
+    /// current directory.
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Run one watch and exit (the default).
     #[arg(long, conflicts_with_all = ["interval", "stop"])]
@@ -256,6 +257,13 @@ struct WatchArgs {
     /// `<ROOT>/.kantoku/rehearse.json` says (off).
     #[arg(long, conflicts_with = "no_model")]
     rehearse: bool,
+    /// Re-run the current re-run scripts only and record nothing: no model,
+    /// no writes to the script directory or `.kantoku/`, no watch lock (for
+    /// a developer to check before saying it is done). Prints passed /
+    /// failed (one-line reason) / not run (why) per check; exits non-zero
+    /// when a check failed.
+    #[arg(long, conflicts_with_all = ["interval", "stop", "rehearse"])]
+    no_record: bool,
     /// Print results as JSON.
     #[arg(long)]
     json: bool,
@@ -599,6 +607,9 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
     if args.stop {
         return stop_watch(&target, &daemon_state, out, err);
     }
+    if args.no_record {
+        return run_watch_no_record(&root, args, out, err);
+    }
 
     let runner = deps.runner(&RunnerConfig {
         no_model: args.no_model,
@@ -698,6 +709,30 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
         let _ = writeln!(out, "定期見張りを停止しました");
     }
     EXIT_OK
+}
+
+/// `kantoku watch --no-record`: re-run scripts without touching any record.
+fn run_watch_no_record(root: &Path, args: &WatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use kantoku_core::watch::rerun_only;
+    let progress = |line: &str| eprintln!("  │ {line}");
+    match rerun_only::rerun_without_record(root, args.scenario.as_deref(), rerun_only::DEFAULT_SCRIPT_TIMEOUT, &progress) {
+        Ok(report) => {
+            if args.json {
+                let _ = writeln!(out, "{}", serde_json::to_string(&report).unwrap_or_default());
+            } else {
+                let _ = write!(out, "{}", report.render_text());
+            }
+            if report.failed() > 0 {
+                EXIT_FAILED
+            } else {
+                EXIT_OK
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(err, "kantoku watch: {e}");
+            EXIT_FAILED
+        }
+    }
 }
 
 fn stop_watch(target: &WatchTarget, daemon_state: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {

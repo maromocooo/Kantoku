@@ -319,11 +319,22 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
             let _ = writeln!(out, "{scenario}: 落ちていたチェックが通りました（試行 {} 回）", attempts.len());
             attempts_text(attempts, out);
         }
-        FixOutcome::ScriptTouched { scenario, attempts, files, notice } => {
+        FixOutcome::ScriptTouched { scenario, attempts, files, originals, notice } => {
+            let scripts: Vec<&String> = files.iter().filter(|f| !originals.contains(f)).collect();
+            let mut why = Vec::new();
+            if !originals.is_empty() {
+                why.push(format!("原本の場所の {} を変えた", originals.join(", ")));
+            }
+            if !scripts.is_empty() {
+                why.push(format!(
+                    "台本の場所の {} を変えた（書き換えた）",
+                    scripts.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                ));
+            }
             let _ = writeln!(
                 out,
-                "{scenario}: 開発役が台本ディレクトリを書き換えたため、この回は失敗です。見張りは回していません。Kantoku はファイルを戻していません: {}",
-                files.join(", ")
+                "{scenario}: 開発役の試行を失格にしました（理由: {}）。見張りは回していません（記録は「通った」にしていません）。Kantoku はファイルを戻していません",
+                why.join("。")
             );
             attempts_text(attempts, out);
             if let Some(n) = notice {
