@@ -15,6 +15,7 @@ id: hotkey-resume
 ### Step 1: ショートカットを登録する
 - [manual:os-dialog] s1-c1: `sample-cli hotkey enable` を実行し、OS の確認で入力の監視を許可する → `hotkey: ctrl+alt+r` と出て、OS の設定画面の一覧に sample-cli が入っている
   - covers: r1
+  - title: 入力の監視を OS の確認で許可すると、ショートカットが登録されるか
 - [auto] s1-c2: 別のプロセスが ctrl+alt+r を先に登録した状態で `sample-cli hotkey enable` を実行する → 終了コード 1 で `already used: ctrl+alt+r` と出る
   - covers: r2
 
@@ -23,3 +24,4 @@ id: hotkey-resume
   - covers: r1
 - [manual:physical-input] [foundation] s2-c2: ブラウザを前に出した状態で、実キーボードで ctrl+alt+r を押す → 新しい端末が開き、直前のセッション名が出る
   - covers: r1
+  - title: ブラウザを前に出したまま、実キーボードのショートカットで直前のセッションを呼び出せるか

@@ -27,3 +27,4 @@ hosts:
   - covers: r2, r3
 - [manual:feel] s2-c2: ノート PC で pull してから `sample-cli resume demo` を実行する → 待たされたと感じずに、引き継ぎ元での作業ディレクトリと状態が出る
   - covers: r3
+  - title: ノート PC で再開したとき、待たされずに元の状態が戻るか
