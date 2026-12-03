@@ -18,8 +18,9 @@ use serde::Serialize;
 use super::verify::{reason_line, run_script, EXIT_UNRUNNABLE};
 use crate::agent_runs::fix::{rerun_availability, RerunAvailability};
 
-/// 再実行用スクリプトの時間の上限の既定値（見張りと同じ）。
-pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
+/// 再実行用スクリプトの時間の上限の既定値（見張りと同じ）。リポジトリの設定は
+/// [`super::limits::ScriptLimits::load_for_root`] で読む。
+pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(super::limits::DEFAULT_SCRIPT_TIMEOUT_SECS);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +143,10 @@ pub fn rerun_without_record(
                         (Some(e), _) => {
                             c.result = RerunResult::Failed;
                             c.reason = Some(e);
+                        }
+                        (None, _) if run.timed_out => {
+                            c.result = RerunResult::Failed;
+                            c.reason = Some(format!("時間切れ（上限 {} 秒）で止めた", timeout.as_secs()));
                         }
                         (None, Some(0)) => c.result = RerunResult::Passed,
                         (None, Some(EXIT_UNRUNNABLE)) => {

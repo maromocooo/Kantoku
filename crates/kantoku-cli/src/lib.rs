@@ -715,7 +715,8 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
 fn run_watch_no_record(root: &Path, args: &WatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use kantoku_core::watch::rerun_only;
     let progress = |line: &str| eprintln!("  │ {line}");
-    match rerun_only::rerun_without_record(root, args.scenario.as_deref(), rerun_only::DEFAULT_SCRIPT_TIMEOUT, &progress) {
+    let timeout = kantoku_core::watch::limits::ScriptLimits::load_for_root(root).per_script;
+    match rerun_only::rerun_without_record(root, args.scenario.as_deref(), timeout, &progress) {
         Ok(report) => {
             if args.json {
                 let _ = writeln!(out, "{}", serde_json::to_string(&report).unwrap_or_default());

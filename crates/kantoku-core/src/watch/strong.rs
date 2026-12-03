@@ -273,6 +273,8 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          {scope}\
          {style}\
          {rerun}\
+         {background}\
+         {real_model}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
@@ -291,6 +293,8 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         scope = SCRIPT_SCOPE_RULES,
         style = super::lint::STYLE_RULE,
         rerun = super::lint::RERUN_RULE,
+        background = super::lint::BACKGROUND_RULE,
+        real_model = super::lint::real_model_rule(),
         answer = if diagnose {
             format!(
                 "結果は最後に次の 3 行で答える:\n\

@@ -331,6 +331,10 @@ pub struct CommandSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_remove: Vec<String>,
     pub stdin: Option<String>,
+    /// When the program itself exits, kill what is left of its process group
+    /// (background children that would otherwise hold the output pipes open).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kill_leftovers: bool,
 }
 
 impl CommandSpec {
@@ -342,6 +346,7 @@ impl CommandSpec {
             env: BTreeMap::new(),
             env_remove: Vec::new(),
             stdin: None,
+            kill_leftovers: false,
         }
     }
 
@@ -380,6 +385,14 @@ impl CommandSpec {
 
     pub fn stdin(mut self, input: impl Into<String>) -> Self {
         self.stdin = Some(input.into());
+        self
+    }
+
+    /// Once the program exits, kill the rest of its process group: the run is
+    /// over when the program is, even if a background child still holds the
+    /// output pipes (re-run scripts).
+    pub fn kill_leftovers(mut self, on: bool) -> Self {
+        self.kill_leftovers = on;
         self
     }
 
@@ -614,7 +627,8 @@ fn run_with_policy(
             Err(_) => break None,
         }
     };
-    if timed_out {
+    let body_elapsed = started.elapsed();
+    if timed_out || spec.kill_leftovers {
         // Grandchildren may still hold the pipes; make sure they are gone.
         kill_group(child.id());
     }
@@ -626,7 +640,7 @@ fn run_with_policy(
         stdout,
         stderr,
         timed_out,
-        duration_ms: started.elapsed().as_millis() as u64,
+        duration_ms: if spec.kill_leftovers { body_elapsed } else { started.elapsed() }.as_millis() as u64,
     })
 }
 
@@ -673,6 +687,23 @@ mod tests {
         assert_eq!(out.stdout.trim(), "got:hello");
         assert_eq!(out.stderr.trim(), "err");
         assert!(!out.success());
+    }
+
+    #[test]
+    fn kill_leftovers_ends_the_run_when_the_program_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; echo done", pid_file.display());
+        let spec = CommandSpec::new("sh").arg("-c").arg(script).kill_leftovers(true);
+        let started = Instant::now();
+        let out = run(&spec, Duration::from_secs(20)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "did not wait for the background child");
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout.trim(), "done");
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = Command::new("kill").arg("-0").arg(&pid).stderr(Stdio::null()).status().unwrap().success();
+        assert!(!alive, "background child {pid} was stopped");
     }
 
     #[test]
