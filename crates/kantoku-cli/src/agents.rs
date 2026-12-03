@@ -285,7 +285,7 @@ fn fix_exit_code(r: &FixOutcome, merge: Option<&MergeReport>) -> i32 {
     match r {
         FixOutcome::Planned { .. } => EXIT_OK,
         FixOutcome::Declined { .. } => EXIT_REFUSED,
-        FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } => EXIT_FAILED,
+        FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } | FixOutcome::ScriptReported { .. } => EXIT_FAILED,
         FixOutcome::NothingFailing { .. } | FixOutcome::Resolved { .. } => match merge {
             Some(m) if !m.ok() => EXIT_FAILED,
             _ => EXIT_OK,
@@ -310,8 +310,15 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
         }
     };
     match r {
-        FixOutcome::NothingFailing { message, .. } => {
-            let _ = writeln!(out, "{message}");
+        FixOutcome::NothingFailing { message, held, .. } => {
+            if held.is_empty() {
+                let _ = writeln!(out, "{message}");
+            } else {
+                let _ = writeln!(out, "落ちている auto のチェックがあるシナリオは、どれも待っているので選びませんでした（--scenario で名指しすれば回します）:");
+                for h in held {
+                    let _ = writeln!(out, "  - {}: {}", h.scenario(), h.reason_ja());
+                }
+            }
         }
         FixOutcome::Planned { task } => {
             let _ = write!(out, "{}", task.render_text());
@@ -344,6 +351,40 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
             attempts_text(attempts, out);
             if let Some(n) = notice {
                 let _ = writeln!(out, "  知らせ: {n}");
+            }
+        }
+        FixOutcome::ScriptReported { scenario, attempts, report, repeat_of, sakka_reason, stuck, stuck_error } => {
+            match repeat_of {
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "{scenario}: 開発役が台本の側の食い違い（原因: 台本）と報告したので、残りの試行を回さずに修正ループを止めました（見張り直していません）。詰まりとして Sakka に渡します"
+                    );
+                }
+                Some(prev) => {
+                    let _ = writeln!(
+                        out,
+                        "{scenario}: Sakka が台本の側ではないと仕分けた（発見 {prev}、理由: {}）のに、開発役がまた台本の側と報告したので、残りの試行を回さずに修正ループを止めました（見張り直していません）。オーナーの判断待ちです",
+                        sakka_reason.as_deref().unwrap_or("記録なし")
+                    );
+                }
+            }
+            let _ = writeln!(out, "  開発役の報告（どこがどう食い違うか）: {report}");
+            attempts_text(attempts, out);
+            match stuck {
+                Some(RaiseOutcome::Sent { receipt, finding }) => {
+                    let _ = writeln!(out, "  詰まりの知らせ: {}", receipt.location);
+                    if let Some(f) = finding {
+                        let _ = writeln!(out, "  相談: sakka consult --finding {f}");
+                    }
+                }
+                Some(RaiseOutcome::AlreadySent { at }) => {
+                    let _ = writeln!(out, "  同じ詰まりは {at} に知らせ済みです");
+                }
+                None => {}
+            }
+            if let Some(e) = stuck_error {
+                let _ = writeln!(out, "  詰まりの知らせを出せませんでした: {e}");
             }
         }
         FixOutcome::GaveUp { scenario, attempts, stuck, stuck_error } => {

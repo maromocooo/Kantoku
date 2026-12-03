@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use kantoku_cli::{AgentFactory, AgentRole, CliDeps, RunnerFactory, EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
 use kantoku_core::notice::daihon_core::{By, CheckRecord, Evidence, Project, RecordState};
+use kantoku_core::agent_runs::script_stop;
 use kantoku_core::watch::verify::script_header;
 use kantoku_core::watch::{CoreWatchRunner, TickOutcome, WatchRunner, WatchTarget, Watcher};
 use kantoku_core::workers::{MockResponse, MockWorkerRunner, WorkerKind, WorkerRunner, WorkerTask};
@@ -588,4 +589,152 @@ fn the_watch_raises_one_stuck_notice_per_scenario_for_checks_that_keep_failing()
     // Once per incident.
     let _ = w.tick(&|_| {}).unwrap();
     assert_eq!(notices(&root).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// fix: the developer reports the cause is on the script side (fix-stop-on-script)
+// ---------------------------------------------------------------------------
+
+fn script_cause_agents() -> Agents {
+    Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SUMMARY: s1-c3 の期待が試験台と食い違う\nKANTOKU_CAUSE: 台本\n".into(),
+        ..Default::default()
+    })
+}
+
+fn stuck_findings(root: &Path) -> Vec<serde_json::Value> {
+    let mut v: Vec<serde_json::Value> = std::fs::read_dir(root.join("daihon/state/findings"))
+        .map(|d| d.map(|e| read_json(&e.unwrap().path())).filter(|f| f["kind"] == "stuck").collect())
+        .unwrap_or_default();
+    v.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+    v
+}
+
+fn triage(root: &Path, line: &str) {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(root.join("daihon/triage.md")).unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+#[test]
+fn fix_task_asks_for_the_cause_line() {
+    let (_d, root) = failing_repo();
+    let deps = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (code, out, err) = run_cli(&deps, &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let task = std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().next().unwrap().unwrap().path();
+    let body = std::fs::read_to_string(task).unwrap();
+    for want in ["原因の欄（必ず書く）", "`KANTOKU_CAUSE: 台本`", "`製品`", "`分からない`", "製品を直しても通らない"] {
+        assert!(body.contains(want), "missing {want}:\n{body}");
+    }
+}
+
+#[test]
+fn fix_stops_when_the_developer_reports_the_script_side_and_waits_for_sakka() {
+    let (_d, root) = failing_repo();
+    let before = s1c3(&root);
+    let agents = script_cause_agents();
+    let (code, out, err) =
+        run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--max-retries", "3"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert_eq!(agents.mock.calls().len(), 1, "the remaining attempts are not run");
+    assert!(out.contains("台本の側の食い違い") && out.contains("残りの試行を回さずに"), "{out}");
+    assert!(out.trim_end().lines().last().unwrap().contains("merge しない"), "{out}");
+    assert_eq!(s1c3(&root), before, "no re-watch");
+    let n = notices(&root);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0]["kind"], "stuck");
+    assert_eq!(n[0]["data"]["trigger"]["type"], "developer_reported_script");
+    let f = stuck_findings(&root);
+    assert_eq!(f.len(), 1);
+    let fid = f[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(f[0]["kantoku_fix_stop"]["cause"], "script");
+    assert!(f[0]["summary"].as_str().unwrap().contains("s1-c3 の期待が試験台と食い違う"));
+    let body = n[0]["body"].as_str().unwrap();
+    assert!(body.contains("session-start") && body.contains(&format!("sakka consult --finding {fid}")), "{body}");
+
+    // Not picked without --scenario, with the reason; not in the queue.
+    let none = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (code, out, err) = run_cli(&none, &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    // (The sample also has session-handoff failing; that one is picked instead.)
+    assert!(!out.contains("シナリオ: session-start"), "{out}");
+    let hold = script_stop::hold(&Project::open(&root).unwrap(), "session-start").unwrap();
+    assert!(hold.reason_ja().contains("Sakka の仕分け待ち") && hold.finding() == fid, "{hold:?}");
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(!q.contains("session-start"), "{q}");
+    // Named with --scenario, it runs.
+    let (code, out, err) = run_cli(&none, &["fix", "--root", s(&root), "--scenario", "session-start", "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert!(out.contains("タスクを起票しました") && out.contains("シナリオ: session-start"), "{out}");
+}
+
+#[test]
+fn a_declined_stop_returns_to_the_queue_and_a_second_script_report_waits_for_the_owner() {
+    let (_d, root) = failing_repo();
+    let agents = script_cause_agents();
+    run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    let first = stuck_findings(&root)[0]["id"].as_str().unwrap().to_string();
+    triage(&root, &format!("- `{first}` [declined]: 台本の側ではない。期待どおりに作れば通る"));
+    let none = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(q.contains("session-start") && q.contains("台本の側ではないと仕分けた") && q.contains(&first), "{q}");
+    let (code, out, err) = run_cli(&none, &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert!(out.contains("順番待ちから session-start を選びました"), "{out}");
+    let mut tasks: Vec<PathBuf> = std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    tasks.sort();
+    let body = std::fs::read_to_string(tasks.last().unwrap()).unwrap();
+    for want in ["台本の側と報告した", "s1-c3 の期待が試験台と食い違う", "期待どおりに作れば通る", "オーナーの判断待ち"] {
+        assert!(body.contains(want), "missing {want}:\n{body}");
+    }
+
+    // The developer reports the script side again → stop, owner's decision.
+    let again = script_cause_agents();
+    let (code, out, err) = run_cli(&fix_deps(&again), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert_eq!(again.mock.calls().len(), 1);
+    assert!(out.contains("オーナーの判断待ち"), "{out}");
+    let n = notices(&root);
+    assert_eq!(n.len(), 2, "{n:?}");
+    let body = n[1]["body"].as_str().unwrap();
+    assert!(body.contains(&first) && body.contains("期待どおりに作れば通る") && body.contains("オーナーの判断"), "{body}");
+    let f = stuck_findings(&root);
+    assert_eq!(f.len(), 2);
+    let second = f[1]["id"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert_eq!(f[1]["kantoku_fix_stop"]["repeat_of"], first.as_str());
+
+    // Declining the new finding does not return it.
+    triage(&root, &format!("- `{second}` [declined]: 台本の側ではない"));
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(!q.contains("session-start"), "{q}");
+    let (_, out, _) = run_cli(&none, &["fix", "--root", s(&root), "--dry-run"]);
+    assert!(!out.contains("シナリオ: session-start"), "{out}");
+    let hold = script_stop::hold(&Project::open(&root).unwrap(), "session-start").unwrap();
+    assert!(hold.reason_ja().contains("オーナーの判断待ち") && hold.finding() == second, "{hold:?}");
+}
+
+#[test]
+fn an_applied_stop_returns_to_the_queue() {
+    let (_d, root) = failing_repo();
+    run_cli(&fix_deps(&script_cause_agents()), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    let fid = stuck_findings(&root)[0]["id"].as_str().unwrap().to_string();
+    triage(&root, &format!("- `{fid}` [applied] session-start: s1-c3 の期待を直した"));
+    let none = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(q.contains("session-start") && q.contains("Sakka が台本を直した") && q.contains(&fid), "{q}");
+}
+
+#[test]
+fn product_or_missing_causes_keep_retrying() {
+    for stdout in ["KANTOKU_SUMMARY: x\nKANTOKU_CAUSE: 製品\n", "KANTOKU_SUMMARY: x\n"] {
+        let (_d, root) = failing_repo();
+        let agents = Agents::new(move |_, _| MockResponse { stdout: stdout.into(), ..Default::default() });
+        let (code, out, _) =
+            run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--worker", "claude", "--yes", "--max-retries", "2"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert_eq!(agents.mock.calls().len(), 2, "{out}");
+        assert!(!out.contains("台本の側の食い違い"), "{out}");
+    }
 }

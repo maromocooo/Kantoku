@@ -18,6 +18,7 @@
 pub mod fix;
 pub mod recheck;
 pub mod rehearse;
+pub mod script_stop;
 pub mod spike;
 pub mod stuck_link;
 

@@ -75,6 +75,17 @@ pub enum Trigger {
     /// 書き直させても置く前の確かめに通らなかった（見張り）。`failed` は
     /// 通らなかった確かめ（`検査に通らなかった` など）。
     ScriptRewritesExhausted { rewrites: u32, failed: String },
+    /// 修正ループの開発役が、原因は台本の側（チェックの定義・再実行用スクリプト・試験台の
+    /// 原本と製品の食い違い）と報告したので、残りの試行を回さずに止めた。`repeat_of` は、
+    /// Sakka が前に台本の側ではないと仕分けた発見（また「台本」と報告されたとき。オーナーの判断が要る）。
+    DeveloperReportedScript {
+        attempt: u32,
+        max: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sakka_reason: Option<String>,
+    },
 }
 
 impl Trigger {
@@ -89,6 +100,15 @@ impl Trigger {
             }
             Trigger::ScriptRewritesExhausted { rewrites, failed } => format!(
                 "強いモデルが書いた再実行用スクリプトが、同じ見張りの中で {rewrites} 回書き直させても{failed}（スクリプトは置かず、通ったにしていない。書き直しはこの見張りで打ち切った）"
+            ),
+            Trigger::DeveloperReportedScript { attempt, max, repeat_of: None, .. } => format!(
+                "修正ループの開発役が、原因を台本の側（チェックの定義・再実行用スクリプト・試験台の原本と製品の食い違い）と報告したので、\
+                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない）。台本の側かどうかを Sakka が仕分ける"
+            ),
+            Trigger::DeveloperReportedScript { attempt, max, repeat_of: Some(prev), sakka_reason } => format!(
+                "Sakka が前に台本の側ではないと仕分けた（発見 {prev}、理由: {}）のに、修正ループの開発役がまた原因を台本の側と報告したので、\
+                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない）。オーナーの判断が要る",
+                sakka_reason.as_deref().filter(|s| !s.is_empty()).unwrap_or("記録なし")
             ),
         }
     }
