@@ -102,7 +102,12 @@ pub struct FixAttempt {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum FixOutcome {
     /// 落ちているチェックがない。
-    NothingFailing { message: String },
+    NothingFailing {
+        message: String,
+        /// 指定された担当のシナリオ（指定がなければ無し）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scenario: Option<String>,
+    },
     /// `dry_run`: 起票まで。
     Planned { task: FixTask },
     /// 確認で断られた。
@@ -426,6 +431,7 @@ pub fn run_fix(
                 Some(id) => format!("`{id}` に落ちている auto のチェックはありません"),
                 None => "落ちている auto のチェックはありません".into(),
             },
+            scenario: opts.scenario.clone(),
         });
     };
     let started = chrono::Local::now().fixed_offset();

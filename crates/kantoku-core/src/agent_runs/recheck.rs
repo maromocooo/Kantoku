@@ -8,6 +8,8 @@
 //! 3. 落ちたチェックを「修正ループのあいだに落ちるようになったもの」と「前から
 //!    落ちていたもの」に分ける。前者が 1 つでもあれば「merge しない」。モデルが
 //!    要るチェック（再実行用スクリプトがない・古い）は落ちたに数えず、別に出す。
+//!    修正ループのあいだに人が付けた記録（`by: human`）で落ちたチェックは、判定のときの
+//!    記録を読み直して「修正ループのあいだに人が記録したもの」として別に出し、merge を止めない。
 //! 4. 担当のシナリオが通らずに終わったときは、見張り直さずに「merge しない」。
 //! 5. 前から落ちていた自動のチェックは、merge してよいかに関わらず、そのシナリオを
 //!    修正ループの順番待ち（daihon-core の `state/fix-queue.json`）に入れる。順番待ちは
@@ -32,23 +34,51 @@ use crate::watch::{CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Baseline {
     pub failed: BTreeMap<String, String>,
+    /// 落ちていたチェックの記録の日時（`<シナリオ>/<チェック>` → `at`）。修正ループのあいだに
+    /// 付け直された記録を見分けるのに使う。
+    pub recorded_at: BTreeMap<String, Option<String>>,
 }
 
 impl Baseline {
     /// いまの状態から、落ちているチェック（見送りのシナリオは除く）を控える。
     pub fn capture(project: &Project) -> Self {
-        Self { failed: failing_now(project) }
+        let now = failing_now(project);
+        Self {
+            recorded_at: now.iter().map(|(id, f)| (id.clone(), f.at.clone())).collect(),
+            failed: now.into_iter().map(|(id, f)| (id, f.reason)).collect(),
+        }
+    }
+
+    /// `id` の落ちた記録が、修正ループの前に控えたものと同じか（前から落ちていて、付け直されていない）。
+    fn same_record(&self, id: &str, at: &Option<String>) -> bool {
+        self.failed.contains_key(id) && self.recorded_at.get(id).is_none_or(|a| a == at)
     }
 }
 
+/// いま落ちているチェック 1 つの記録。
+#[derive(Debug, Clone)]
+struct Failing {
+    reason: String,
+    /// 人の記録（`by: human`）で落ちているか。
+    by_human: bool,
+    at: Option<String>,
+}
+
 /// いま落ちているチェック（auto も manual も。見送りのシナリオは除く）。
-fn failing_now(project: &Project) -> BTreeMap<String, String> {
+fn failing_now(project: &Project) -> BTreeMap<String, Failing> {
     let report = status_report(&project.script);
     let mut out = BTreeMap::new();
     for v in report.scenarios.iter().filter(|v| v.status != Status::Declined) {
         for c in v.steps.iter().flat_map(|s| &s.checks) {
             if c.status == CheckStatus::Failed {
-                out.insert(format!("{}/{}", v.id, c.id), one_line(&super::fix::record_reason(c.record.as_ref()), FAILED_REASON_MAX));
+                out.insert(
+                    format!("{}/{}", v.id, c.id),
+                    Failing {
+                        reason: one_line(&super::fix::record_reason(c.record.as_ref()), FAILED_REASON_MAX),
+                        by_human: c.record.as_ref().is_some_and(|r| r.by == daihon_core::By::Human),
+                        at: c.record.as_ref().and_then(|r| r.at.clone()),
+                    },
+                );
             }
         }
     }
@@ -153,7 +183,10 @@ pub struct MergeReport {
     pub already_failed: Vec<String>,
     /// モデルが要るチェック（再実行用スクリプトがない・古い。落ちたに数えない）。
     pub needs_model: Vec<String>,
-    /// 落ちたチェックの理由（`newly_failed` と `already_failed` の順）。
+    /// 修正ループのあいだに人が付けた記録（`by: human`）で落ちたチェック（`<シナリオ>/<チェック>`）。
+    /// 人の確認なので merge を止めない。
+    pub human_recorded: Vec<String>,
+    /// 落ちたチェックの理由（`newly_failed`・`already_failed`・`human_recorded` の順）。
     pub failures: Vec<RecheckFailure>,
     /// 前から落ちていた自動のチェックで、修正ループの順番待ちに入れた（入っていた）シナリオ。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +207,7 @@ impl MergeReport {
             newly_failed: Vec::new(),
             already_failed: Vec::new(),
             needs_model: Vec::new(),
+            human_recorded: Vec::new(),
             failures: Vec::new(),
             queued: Vec::new(),
             queue_errors: Vec::new(),
@@ -215,16 +249,25 @@ impl MergeReport {
                     o.push_str(&format!("    - {id}: {}\n", self.reason_of(id)));
                 }
             }
+            if self.human_recorded.is_empty() {
+                o.push_str("  修正ループのあいだに人が記録したもの: 無し\n");
+            } else {
+                o.push_str(&format!(
+                    "  修正ループのあいだに人が記録したもの（{} 件。人の確認の記録なので merge を止めない）:\n",
+                    self.human_recorded.len()
+                ));
+                for id in &self.human_recorded {
+                    o.push_str(&format!("    - {id}: {}\n", self.reason_of(id)));
+                }
+            }
             if self.needs_model.is_empty() {
                 o.push_str("  確かめるのにモデルが要るチェック: 無し\n");
             } else {
+                // 件数にかかわらず、端末には件数だけを 1 行で出す（id の一覧は --json の needs_model だけ）。
                 o.push_str(&format!(
-                    "  確かめるのにモデルが要るチェック（{} 件。再実行用スクリプトがない・古いので落ちたに数えない）:\n",
+                    "  確かめるのにモデルが要るチェック: {} 件（再実行用スクリプトがない・古いので落ちたに数えない。id の一覧は --json の needs_model）\n",
                     self.needs_model.len()
                 ));
-                for id in &self.needs_model {
-                    o.push_str(&format!("    - {id}\n"));
-                }
             }
             for q in &self.queued {
                 if q.added {
@@ -254,9 +297,9 @@ impl MergeReport {
     }
 }
 
-/// 修正ループの結果から merge の判定を出す。担当のシナリオが通ったときだけ、
-/// 台本全体を `recheck`（モデルなしの見張り）で見張り直す。修正ループが
-/// 開発役を動かさずに終わったとき（落ちたチェックがない・起票だけ・断られた）は `None`。
+/// 修正ループの結果から merge の判定を出す。担当のシナリオが通ったとき（もともと落ちて
+/// いなかったときも含む）だけ、台本全体を `recheck`（モデルなしの見張り）で見張り直す。
+/// 起票だけ・断られたときは `None`（`--dry-run` で落ちたチェックがないときは、呼ぶ側が呼ばない）。
 pub fn judge_merge(
     root: &Path,
     outcome: &FixOutcome,
@@ -265,7 +308,9 @@ pub fn judge_merge(
     progress: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<MergeReport>, String> {
     let scenario = match outcome {
-        FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => return Ok(None),
+        FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => return Ok(None),
+        // 担当のシナリオに落ちが無い（前の修正ループで通ったなど）ときも、判定は必ず出す。
+        FixOutcome::NothingFailing { scenario, .. } => scenario.clone().unwrap_or_default(),
         FixOutcome::ScriptTouched { scenario, .. } => {
             return Ok(Some(MergeReport::not_resolved(format!(
                 "担当の {scenario} が通っていない。開発役が原本の場所か台本の場所を変えたので試行を失格にした。台本全体は見張り直していない"
@@ -291,20 +336,25 @@ pub fn judge_merge(
         }
     };
     let verify = report.verify.clone().unwrap_or_default();
+    // 判定のときの記録を読み直す（修正ループのあいだに人が付けた記録も入る）。
     let mut project = crate::notice::open_project(root)?;
     let now = failing_now(&project);
 
     let mut newly: Vec<String> = Vec::new();
     let mut already: Vec<String> = Vec::new();
+    let mut human: Vec<String> = Vec::new();
     let mut failures: Vec<RecheckFailure> = Vec::new();
     // 記録の上で落ちているもの。
-    for (id, reason) in &now {
-        if baseline.failed.contains_key(id) {
+    for (id, f) in &now {
+        if f.by_human && !baseline.same_record(id, &f.at) {
+            // 修正ループのあいだに人が記録した（前は落ちていなかった・付け直された）。
+            human.push(id.clone());
+        } else if baseline.failed.contains_key(id) {
             already.push(id.clone());
         } else {
             newly.push(id.clone());
         }
-        failures.push(RecheckFailure { check: id.clone(), reason: reason.clone() });
+        failures.push(RecheckFailure { check: id.clone(), reason: f.reason.clone() });
     }
     // 記録に残せなかった誤り（スクリプトを走らせられない・記録できない）も、前は落ちていなかったなら新しく落ちたに数える。
     for c in verify.checks.iter().filter(|c| c.result == CheckResult::Error) {
@@ -327,24 +377,43 @@ pub fn judge_merge(
             needs_model.push(id);
         }
     }
-    // 理由は「新しく落ちた」→「前から」の順に並べる。
-    failures.sort_by_key(|f| (!newly.contains(&f.check), f.check.clone()));
+    // 理由は「新しく落ちた」→「前から」→「人が記録した」の順に並べる。
+    failures.sort_by_key(|f| {
+        let rank = if newly.contains(&f.check) {
+            0
+        } else if human.contains(&f.check) {
+            2
+        } else {
+            1
+        };
+        (rank, f.check.clone())
+    });
     let passed = verify.checks.iter().filter(|c| c.result == CheckResult::Passed).count();
     let summary = format!(
-        "通った {passed}・落ちた {}・モデルが要る {}{}",
+        "通った {passed}・落ちた {}{}・モデルが要る {}{}",
         newly.len() + already.len(),
+        if human.is_empty() { String::new() } else { format!("・人が記録した落ち {}", human.len()) },
         needs_model.len(),
         if verify.model_calls == 0 { "・モデル呼び出し 0 回".to_string() } else { format!("・モデル呼び出し {} 回", verify.model_calls) }
     );
+    let head = match outcome {
+        FixOutcome::NothingFailing { .. } if scenario.is_empty() => "落ちている auto のチェックはなく".to_string(),
+        FixOutcome::NothingFailing { .. } => format!("担当の {scenario} に落ちている auto のチェックはなく"),
+        _ => format!("担当の {scenario} が通り"),
+    };
     let (merge, merge_reason) = if newly.is_empty() {
-        (
-            Merge::Ok,
-            if already.is_empty() {
-                format!("担当の {scenario} が通り、ほかに落ちているチェックはない")
-            } else {
-                format!("担当の {scenario} が通り、新しく落ちたチェックはない。前から落ちていた {} 件は merge を止めない", already.len())
-            },
-        )
+        let mut why = if already.is_empty() && human.is_empty() {
+            format!("{head}、ほかに落ちているチェックはない")
+        } else {
+            format!("{head}、新しく落ちたチェックはない")
+        };
+        if !already.is_empty() {
+            why.push_str(&format!("。前から落ちていた {} 件は merge を止めない", already.len()));
+        }
+        if !human.is_empty() {
+            why.push_str(&format!("。修正ループのあいだに人が記録した {} 件は merge を止めない", human.len()));
+        }
+        (Merge::Ok, why)
     } else {
         (Merge::Blocked, format!("修正ループのあいだに落ちるようになったチェックがある: {}", newly.join(", ")))
     };
@@ -359,8 +428,48 @@ pub fn judge_merge(
         newly_failed: newly,
         already_failed: already,
         needs_model,
+        human_recorded: human,
         failures,
         queued,
         queue_errors,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(needs_model: usize, human: &[&str]) -> MergeReport {
+        let mut r = MergeReport::not_resolved(String::new());
+        r.merge = Merge::Ok;
+        r.merge_reason = "担当の x が通った".into();
+        r.rechecked = true;
+        r.needs_model = (1..=needs_model).map(|i| format!("a/s1-c{i}")).collect();
+        r.human_recorded = human.iter().map(|s| s.to_string()).collect();
+        r.failures = human.iter().map(|s| RecheckFailure { check: s.to_string(), reason: "文字が小さい".into() }).collect();
+        r
+    }
+
+    #[test]
+    fn checks_needing_a_model_show_only_the_count_and_the_verdict_is_last() {
+        let few = report(3, &[]).render_text();
+        assert!(few.contains("確かめるのにモデルが要るチェック: 3 件"), "{few}");
+        assert!(!few.contains("a/s1-c"), "{few}");
+        assert!(few.trim_end().lines().last().unwrap().starts_with("判定: merge してよい"), "{few}");
+        let many = report(11, &[]).render_text();
+        assert!(many.contains("確かめるのにモデルが要るチェック: 11 件"), "{many}");
+        assert!(!many.contains("a/s1-c"), "{many}");
+        assert!(many.trim_end().lines().last().unwrap().starts_with("判定: merge してよい"), "{many}");
+    }
+
+    #[test]
+    fn human_records_are_listed_separately_with_their_reason() {
+        let t = report(0, &["b/s2-c2"]).render_text();
+        assert!(t.contains("  修正ループのあいだに人が記録したもの（1 件"), "{t}");
+        assert!(t.contains("    - b/s2-c2: 文字が小さい\n"), "{t}");
+        let none = report(0, &[]).render_text();
+        assert!(none.contains("  修正ループのあいだに人が記録したもの: 無し\n"), "{none}");
+        let v = serde_json::to_value(report(0, &["b/s2-c2"])).unwrap();
+        assert_eq!(v["human_recorded"], serde_json::json!(["b/s2-c2"]));
+    }
 }

@@ -260,6 +260,23 @@ pub trait RedactedWrites {
     ) -> CoreResult<()>;
 }
 
+/// 書き込む前に、シナリオの状態をディスクから読み直して手元の中身を差し替える。台本を読み込んだ
+/// あとに、ほかの書き手（たとえば見張りのあいだに人が打った `daihon check`）が付けた記録を、
+/// 手元の古い中身で上書きして消さないため。読めないときは手元の中身のままにする。
+/// 読み方は daihon-core の `ScenarioState` の型に任せる（自前の解釈はしない）。
+pub fn refresh_scenario_state(project: &mut Project, scenario: &str) {
+    if project.root.as_os_str().is_empty() || project.script.version != daihon_core::Version::V2 {
+        return;
+    }
+    let path = project.abs(&format!("{}/scenarios/{scenario}.json", project.script.state_dir()));
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    if let Ok(st) = serde_json::from_str::<daihon_core::state::ScenarioState>(&text) {
+        if st.scenario == scenario {
+            project.script.state.scenarios.insert(scenario.to_string(), st);
+        }
+    }
+}
+
 impl RedactedWrites for Project {
     fn redactor(&self) -> Redactor {
         if self.root.as_os_str().is_empty() {
@@ -271,6 +288,7 @@ impl RedactedWrites for Project {
 
     fn record_check_redacted(&mut self, scenario: &str, check: &str, input: CheckRecord) -> CoreResult<()> {
         let r = self.redactor();
+        refresh_scenario_state(self, scenario);
         self.record_check(scenario, check, r.check_record(input))
     }
 
@@ -286,11 +304,13 @@ impl RedactedWrites for Project {
 
     fn add_rehearsal_redacted(&mut self, scenario: &str, rehearsal: Rehearsal) -> CoreResult<()> {
         let r = self.redactor();
+        refresh_scenario_state(self, scenario);
         self.add_rehearsal(scenario, r.value(rehearsal))
     }
 
     fn add_virtual_gap_redacted(&mut self, scenario: &str, gap: VirtualGap) -> CoreResult<()> {
         let r = self.redactor();
+        refresh_scenario_state(self, scenario);
         self.add_virtual_gap(scenario, r.value(gap))
     }
 
@@ -304,6 +324,7 @@ impl RedactedWrites for Project {
         evidence: Evidence,
     ) -> CoreResult<()> {
         let r = self.redactor();
+        refresh_scenario_state(self, scenario);
         self.record_foundation(scenario, check, state, r.opt(actor), at, r.evidence(evidence))
     }
 }
