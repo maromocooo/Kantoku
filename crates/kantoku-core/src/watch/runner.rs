@@ -235,6 +235,10 @@ pub struct VerifySummary {
     /// calling a real model (r21; only counted, never judged).
     #[serde(default)]
     pub real_model_scripts: usize,
+    /// The checks ran in a copy of the working folder made at the start
+    /// ([`super::snapshot`]), not in the working folder itself.
+    #[serde(default)]
+    pub snapshot: bool,
 }
 
 impl VerifySummary {

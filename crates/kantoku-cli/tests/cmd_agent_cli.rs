@@ -484,13 +484,17 @@ fn a_human_record_made_during_the_fix_loop_does_not_block_merge_and_is_kept() {
     // `bye/s1-c1.sh` stands in for a person: after the developer has left `dev-done`, the
     // first time it runs (in the whole-script recheck) it puts a human "failed" record on the
     // manual check `third/s1-c2` from outside the watcher, like `daihon check` from the page.
+    // The watcher runs its scripts in a copy of the working folder, so the person writes to
+    // the working folder itself (its absolute path), not to the script's current folder.
     let sb = Sandbox::new();
     let human_json = sb.dir.path().join("human-third.json");
     let marked = sb.dir.path().join("human-marked");
+    let working = sb.dir.path().join("hello");
     let bye_body = format!(
-        "if [ -f dev-done ] && [ ! -f '{m}' ]; then touch '{m}'; cp '{h}' daihon/state/scenarios/third.json; fi\ntest -f bye.txt",
+        "if [ -f dev-done ] && [ ! -f '{m}' ]; then touch '{m}'; cp '{h}' '{w}/daihon/state/scenarios/third.json'; fi\ntest -f bye.txt",
         m = marked.display(),
-        h = human_json.display()
+        h = human_json.display(),
+        w = working.display()
     );
     let root = recheck_repo_with(&sb, "- [manual] s1-c2: 画面を見る → 文字が読める\n  - covers: r1\n", &bye_body);
     let project = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();

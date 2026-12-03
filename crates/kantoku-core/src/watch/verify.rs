@@ -256,7 +256,11 @@ impl WatchRunner for CoreWatchRunner {
 
 struct Run<'a> {
     runner: &'a CoreWatchRunner,
+    /// The working folder: results are recorded here.
     root: &'a Path,
+    /// Where the checks run: the copy of the working folder made at the start
+    /// ([`super::snapshot`]), or `root` itself when there is no copy.
+    work: &'a Path,
     state_dir: &'a Path,
     progress: &'a (dyn Fn(&str) + Sync),
     judge: Arc<dyn Judge>,
@@ -290,6 +294,15 @@ impl CoreWatchRunner {
             ));
         };
         let mut notes = Vec::new();
+        // The definitions were read just now (above); the checks run in a copy
+        // of the working folder made now, so the working folder may change
+        // while the watch runs. Results are still recorded in the working folder.
+        let snapshot = super::snapshot::for_run(req.root, "watch", &mut |line| {
+            (req.progress)(&line);
+            notes.push(line);
+        });
+        let work: &Path = snapshot.as_ref().map(|s| s.path()).unwrap_or(req.root);
+        let start_head = git(req.root, &["rev-parse", "HEAD"]);
         let (judge, judge_is_model, thresholds) = self.judge_for(req.root, &mut notes);
         let memory: VerifyMemory = std::fs::read_to_string(memory_path(req.state_dir))
             .ok()
@@ -304,6 +317,7 @@ impl CoreWatchRunner {
             limits,
             runner: self,
             root: req.root,
+            work,
             state_dir: req.state_dir,
             progress: req.progress,
             judge,
@@ -318,6 +332,7 @@ impl CoreWatchRunner {
                 },
                 no_model: self.no_model,
                 format_errors: project.report.errors(),
+                snapshot: snapshot.is_some(),
                 ..Default::default()
             },
         };
@@ -339,7 +354,8 @@ impl CoreWatchRunner {
         if let Err(e) = run.repairs.save(req.state_dir) {
             notes.push(format!("スクリプトの作り直しの記録を書けませんでした: {e}"));
         }
-        let head = git(req.root, &["rev-parse", "HEAD"]);
+        // `HEAD` at the start: what this run checked (a commit made meanwhile is checked next time).
+        let head = start_head;
         if head.is_some() {
             let _ = std::fs::create_dir_all(req.state_dir.join("watch"));
             let _ = std::fs::write(
@@ -385,6 +401,17 @@ impl CoreWatchRunner {
 impl Run<'_> {
     fn note(&self, line: &str) {
         (self.progress)(line);
+    }
+
+    /// The re-run script to run: the copy's (as it was at the start), or the
+    /// working folder's when the copy has none (placed by this run).
+    fn script_abs(&self, project: &Project, rel: &str) -> PathBuf {
+        let in_copy = self.work.join(rel);
+        if in_copy.is_file() {
+            in_copy
+        } else {
+            project.abs(rel)
+        }
     }
 
     /// Post-processing after the checks: stuck notices for checks that keep
@@ -477,7 +504,7 @@ impl Run<'_> {
                 force: false,
                 timeout,
             };
-            let note = match crate::agent_runs::rehearse::rehearse(self.root, yakusha.as_ref(), &opts) {
+            let note = match crate::agent_runs::rehearse::rehearse_in(self.root, self.work, yakusha.as_ref(), &opts) {
                 Ok(crate::agent_runs::rehearse::RehearseResult::Recorded(r)) => {
                     self.summary.model_calls += 1;
                     RehearsalNote {
@@ -712,7 +739,8 @@ impl Run<'_> {
         if let Some((_, window)) = self.runner.script_repair {
             self.repairs.observe(&repair::key(sid, &check.id), &check.def_hash, window);
         }
-        let mut run = run_script(&project.abs(rel), self.root, self.limits.per_script);
+        let script = self.script_abs(project, rel);
+        let mut run = run_script(&script, self.work, self.limits.per_script);
         let mut o = self.outcome(sid, check, CheckResult::Error, "script");
         o.script = Some(rel.to_string());
         o.exit_code = run.exit_code;
@@ -728,10 +756,10 @@ impl Run<'_> {
                 // second pass counts (r15). A script that calls a real model runs
                 // once (r18).
                 let first_pass = daihon_core::derive::check_status(check, previous) != CheckStatus::Passed
-                    && !std::fs::read_to_string(project.abs(rel)).is_ok_and(|t| limits::calls_real_model(&t));
+                    && !std::fs::read_to_string(&script).is_ok_and(|t| limits::calls_real_model(&t));
                 let mut first_pass_note: Option<&str> = None;
                 if first_pass {
-                    let second = run_script(&project.abs(rel), self.root, self.limits.per_script);
+                    let second = run_script(&script, self.work, self.limits.per_script);
                     if second.error.is_some() || second.timed_out || second.exit_code != Some(0) {
                         return self.first_pass_rerun_failed(project, sid, step_title, check, context, rel, &run, &second);
                     }
@@ -987,7 +1015,7 @@ impl Run<'_> {
                 if let Err(e) = write_script(&candidate, &text) {
                     return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、書き直しを置けなかった: {e}"));
                 }
-                let run = run_script(&candidate, self.root, self.limits.per_script);
+                let run = run_script(&candidate, self.work, self.limits.per_script);
                 let _ = std::fs::remove_file(&candidate);
                 run
             }
@@ -1258,7 +1286,7 @@ impl Run<'_> {
     ) -> StrongRequest {
         StrongRequest {
             purpose,
-            root: self.root.to_path_buf(),
+            root: self.work.to_path_buf(),
             scenario: sid.to_string(),
             check: check.id.clone(),
             step_title: step_title.to_string(),
@@ -1266,7 +1294,14 @@ impl Run<'_> {
             operation: check.operation.clone(),
             expect: check.expect.clone(),
             def_hash: check.def_hash.clone(),
-            draft_path: self.state_dir.join("verify").join("drafts").join(sid).join(format!("{}.sh", check.id)),
+            // In the copy's `.kantoku/` (the strong model works in the copy).
+            draft_path: self
+                .work
+                .join(super::STATE_DIR_NAME)
+                .join("verify")
+                .join("drafts")
+                .join(sid)
+                .join(format!("{}.sh", check.id)),
             header: script_header(sid, &check.id, &check.def_hash),
             context: context.to_string(),
             previous_log: previous_log.map(|l| excerpt(&l).unwrap_or_default()),
@@ -1399,10 +1434,10 @@ impl Run<'_> {
             );
         }
         let mut runs = Vec::new();
-        let mut last = run_script(&path, self.root, self.limits.per_script);
+        let mut last = run_script(&path, self.work, self.limits.per_script);
         runs.push(draft_run(&last));
         for _ in 1..times.max(1) {
-            last = run_script(&path, self.root, self.limits.per_script);
+            last = run_script(&path, self.work, self.limits.per_script);
             runs.push(draft_run(&last));
         }
         let _ = std::fs::remove_file(&path);
@@ -1464,7 +1499,7 @@ impl Run<'_> {
             o.script = Some(rel.clone());
             // Kantoku ran the script itself (twice, before placing it) before
             // recording anything; the second run is the result.
-            let run = checked.unwrap_or_else(|| run_script(&abs, self.root, self.limits.per_script));
+            let run = checked.unwrap_or_else(|| run_script(&abs, self.work, self.limits.per_script));
             o.exit_code = run.exit_code;
             if let Some(e) = run.error {
                 o.summary = Some(e);

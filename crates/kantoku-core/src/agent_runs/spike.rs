@@ -220,19 +220,27 @@ fn precheck_project(project: &Project, root: &Path, opts: &SpikeRunOptions) -> R
 }
 
 /// 先行調査を 1 本走らせ、結果を記録する。
+///
+/// 強いモデルは、始めた時点の作業中のフォルダの写し（[`crate::watch::snapshot`]）で試す。
+/// 最中に作業中のフォルダが変わってもよい。結果と試作の箱（`prototypes/<id>/`）は
+/// 作業中のフォルダ（`root`）に書く。強いモデルが写しで台本ディレクトリを変えたら、
+/// 結果を使わない（その変更も試作の箱も `root` に持ち込まれない）。
 pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions) -> Result<SpikeRunResult, String> {
     let mut project = notice::open_project(root)?;
     let spike = match precheck_project(&project, root, opts)? {
         Ok(id) => id,
         Err(r) => return Ok(r),
     };
+    let mut snapshot_notes = Vec::new();
+    let snapshot = crate::watch::snapshot::for_run(root, "spike", &mut |line| snapshot_notes.push(line));
+    let work: &Path = snapshot.as_ref().map(|s| s.path()).unwrap_or(root);
     let def = project.script.spike(&spike).cloned().ok_or_else(|| format!("先行調査 `{spike}` は台本にありません"))?;
     let report = status_report(&project.script);
     let view = report.spikes.iter().find(|s| s.id == spike).cloned();
-    let prompt = build_prompt(&project, root, &spike)?;
+    let prompt = build_prompt(&project, work, &spike)?;
     let result = run_worker(
         runner,
-        &WorkerTask { worker: runner.kind(), prompt: prompt.clone(), workdir: root.to_path_buf(), timeout: opts.timeout, env: Vec::new() },
+        &WorkerTask { worker: runner.kind(), prompt: prompt.clone(), workdir: work.to_path_buf(), timeout: opts.timeout, env: Vec::new() },
     );
     if let Some(e) = run_failure("先行調査の強いモデル", &result) {
         return Err(e);
@@ -242,7 +250,8 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     let touched = script_changes(root, &result);
     if !touched.is_empty() {
         return Err(format!(
-            "強いモデルが台本ディレクトリを変えたため、結果を使いません（Kantoku は戻していません）: {}",
+            "強いモデルが台本ディレクトリを変えたため、結果を使いません{}: {}",
+            where_changed(root, work),
             touched.join(", ")
         ));
     }
@@ -264,7 +273,13 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     if evidence.trim().is_empty() {
         return Err(format!("強いモデルの答えに根拠（`{EVIDENCE_MARKER}`）がないため、記録しません"));
     }
-    let mut notes = Vec::new();
+    let mut notes = snapshot_notes;
+    let box_rel = box_dir(&spike);
+    if work != root && work.join(&box_rel).is_dir() {
+        // 試作の箱は、写しから作業中のフォルダへ書き戻す。
+        crate::watch::snapshot::copy_back(&work.join(&box_rel), &root.join(&box_rel))
+            .map_err(|e| format!("試作の箱を作業中のフォルダに書き戻せません: {e}"))?;
+    }
     let mut criteria = reply.criteria.clone();
     let unknown: Vec<String> = criteria.keys().filter(|k| !def.criteria.iter().any(|c| &c.0 == *k)).cloned().collect();
     for k in &unknown {
@@ -282,7 +297,6 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     if !outside.is_empty() {
         notes.push(format!("試作の箱の外のファイルが変わりました（戻していません）: {}", outside.join(", ")));
     }
-    let box_rel = box_dir(&spike);
     let has_box = root.join(&box_rel).is_dir();
     let actor = runner.name();
     project
@@ -453,6 +467,15 @@ impl SpikeRunReport {
             o.push_str(&format!("  次: {n}\n"));
         }
         o
+    }
+}
+
+/// 結果を使わなかった変更がどこにあるか（写しの中なら作業中のフォルダには持ち込んでいない）。
+fn where_changed(root: &Path, work: &Path) -> &'static str {
+    if root == work {
+        "（作業中のフォルダの変更です。Kantoku は戻していません）"
+    } else {
+        "（写しの中の変更で、作業中のフォルダには持ち込んでいません）"
     }
 }
 
