@@ -32,7 +32,8 @@ use std::time::Duration;
 use daihon_core::{status_report, worker_context, CheckStatus, Project, Status};
 use serde::Serialize;
 
-use super::stuck_link::raise_for_fix;
+use super::script_stop::{self, Hold, ReportedCause};
+use super::stuck_link::{raise_for_fix, raise_for_script_report};
 use super::{
     human_log_mark, human_recorded, one_line, original_changes, original_dirs, run_failure, save_transcript, script_changes,
 };
@@ -78,6 +79,9 @@ pub struct FixTask {
     /// 修正ループの順番待ちから選んだときの、入った日時（RFC 3339）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_queue: Option<String>,
+    /// 順番待ちに戻った理由（Sakka の仕分けで戻ったとき）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_reason: Option<String>,
     /// タスクの本文（Markdown）。
     #[serde(skip)]
     pub body: String,
@@ -91,6 +95,9 @@ pub struct FixAttempt {
     pub worker: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_summary: Option<String>,
+    /// 開発役の報告の原因の欄（無ければ無し。「分からない」と同じに扱う）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<ReportedCause>,
     pub worker_exit_code: Option<i32>,
     pub changed_files: Vec<String>,
     pub passed: bool,
@@ -118,6 +125,9 @@ pub enum FixOutcome {
         /// 指定された担当のシナリオ（指定がなければ無し）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scenario: Option<String>,
+        /// 落ちているが、`--scenario` を付けない修正ループに選ばなかったシナリオ（Sakka の仕分け待ち・オーナーの判断待ち）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held: Vec<Hold>,
     },
     /// `dry_run`: 起票まで。
     Planned { task: FixTask },
@@ -137,6 +147,22 @@ pub enum FixOutcome {
         #[serde(skip_serializing_if = "Option::is_none")]
         notice: Option<String>,
     },
+    /// 開発役が原因を台本の側と報告したので、残りの試行を回さずに止めた（見張り直していない）。
+    ScriptReported {
+        scenario: String,
+        attempts: Vec<FixAttempt>,
+        /// 開発役が書いた、どこがどう食い違うか。
+        report: String,
+        /// Sakka が前に台本の側ではないと仕分けた発見（また「台本」と報告されたとき。オーナーの判断待ち）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sakka_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stuck: Option<RaiseOutcome>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stuck_error: Option<String>,
+    },
     /// 上限まで試して通らなかった。
     GaveUp {
         scenario: String,
@@ -151,6 +177,11 @@ pub enum FixOutcome {
 /// 落ちている auto のチェックを持つシナリオ（`only` があればそれだけ）。
 /// 依存を満たしているものを先に、一覧の順で選ぶ。
 pub fn select_failing(project: &Project, only: Option<&str>) -> Option<String> {
+    failing_scenarios(project, only).into_iter().next()
+}
+
+/// 落ちている auto のチェックを持つシナリオ（`only` があればそれだけ）。依存を満たしているものを先に、一覧の順。
+pub fn failing_scenarios(project: &Project, only: Option<&str>) -> Vec<String> {
     let report = status_report(&project.script);
     let failing = |v: &&daihon_core::ScenarioView| {
         v.status != Status::Declined
@@ -159,7 +190,7 @@ pub fn select_failing(project: &Project, only: Option<&str>) -> Option<String> {
     let mut cands: Vec<&daihon_core::ScenarioView> =
         report.scenarios.iter().filter(|v| only.is_none_or(|id| id == v.id)).filter(failing).collect();
     cands.sort_by_key(|v| !v.blocked_by.is_empty());
-    cands.first().map(|v| v.id.clone())
+    cands.into_iter().map(|v| v.id.clone()).collect()
 }
 
 /// 落ちている auto のチェック。
@@ -213,7 +244,9 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
             body.push_str(&format!("- 見張りの再実行用スクリプト（読むだけ）: `{s}`\n"));
         }
     }
+    body.push_str(&script_stop::previous_stop_section(project, scenario));
     body.push_str(&change_rules_section(project, &original_dirs(root).unwrap_or_default()));
+    body.push_str(&script_stop::cause_section());
     body.push_str(&rerun_section(project, scenario));
     body.push_str("\n---\n\n");
     body.push_str(&ctx.render_markdown());
@@ -229,6 +262,7 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
         path: format!("{}/tasks/{name}", crate::watch::STATE_DIR_NAME),
         failed,
         from_queue: None,
+        queue_reason: None,
         body,
     })
 }
@@ -289,7 +323,7 @@ fn change_rules_section(project: &Project, originals: &[String]) -> String {
          - 台本の場所: 台本ディレクトリ `{dir}/`（台本・チェックの定義・再実行用スクリプト `{scripts_dir}/`）\n\
          - 原本の場所か台本の場所を変えた試行は、見張りの結果にかかわらず失格になります。\n\
          - 見本を一時フォルダに写して修正ループを回しているときの写した先（`bin/` など）は、開発中のプロダクトそのものなので、直してかまいません。\n\
-         - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書く）。\n"
+         - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書き、原因の欄を `KANTOKU_CAUSE: 台本` にする）。\n"
     )
 }
 
@@ -419,42 +453,72 @@ pub fn run_fix(
             return Err(format!("シナリオ `{id}` は台本にありません"));
         }
     }
+    // 開発役が「台本」と報告して止まり、Sakka の仕分け待ち・オーナーの判断待ちのシナリオは、
+    // シナリオを指定しない修正ループでは選ばない（`--scenario` で名指しすれば回す）。
+    let held: Vec<Hold> = if opts.scenario.is_none() {
+        failing_scenarios(&project, None).iter().filter_map(|s| script_stop::hold(&project, s)).collect()
+    } else {
+        Vec::new()
+    };
+    for h in &held {
+        progress(&format!("{} を選びませんでした: {}", h.scenario(), h.reason_ja()));
+    }
+    if let Some(h) = opts.scenario.as_deref().and_then(|id| script_stop::hold(&project, id)) {
+        progress(&format!("{}: {}。--scenario で名指しされたので回します", h.scenario(), h.reason_ja()));
+    }
     // シナリオを指定しないときは、修正ループの順番待ちの一番古いもの（まだ落ちているもの）を先に選ぶ。
     let from_queue = if opts.scenario.is_none() {
-        daihon_core::fix_queue(&project.script).into_iter().find(|q| select_failing(&project, Some(&q.scenario)).is_some())
+        super::recheck::fix_queue(&project).into_iter().find(|q| select_failing(&project, Some(&q.scenario)).is_some())
     } else {
         None
     };
     if let Some(q) = &from_queue {
         progress(&format!(
-            "修正ループの順番待ちから {} を選びました（入った日時: {}）",
+            "修正ループの順番待ちから {} を選びました（入った日時: {}{}）",
             q.scenario,
-            super::recheck::short_at(&q.at)
+            super::recheck::short_at(&q.at),
+            q.returned.as_ref().map(|r| format!("。戻った理由: {}", r.reason_ja())).unwrap_or_default()
         ));
     }
     let picked = match &from_queue {
         Some(q) => Some(q.scenario.clone()),
-        None => select_failing(&project, opts.scenario.as_deref()),
+        None => match opts.scenario.as_deref() {
+            Some(id) => select_failing(&project, Some(id)),
+            None => failing_scenarios(&project, None).into_iter().find(|s| !held.iter().any(|h| h.scenario() == s)),
+        },
     };
     let Some(scenario) = picked else {
         return Ok(FixOutcome::NothingFailing {
             message: match &opts.scenario {
                 Some(id) => format!("`{id}` に落ちている auto のチェックはありません"),
+                None if !held.is_empty() => format!(
+                    "落ちている auto のチェックがあるシナリオは、どれも待っているので選びませんでした（{}）",
+                    held.iter().map(|h| format!("{}: {}", h.scenario(), h.reason_ja())).collect::<Vec<_>>().join(" / ")
+                ),
                 None => "落ちている auto のチェックはありません".into(),
             },
             scenario: opts.scenario.clone(),
+            held,
         });
     };
     let started = chrono::Local::now().fixed_offset();
     let stamp = started.format("%Y%m%d-%H%M%S").to_string();
     let max = opts.max_retries.max(1);
+    let queue_reason = from_queue.as_ref().and_then(|q| q.returned.as_ref()).map(|r| r.reason_ja());
     let queue_note = from_queue
         .as_ref()
-        .map(|q| format!("。修正ループの順番待ちから選んだ（入った日時: {}）", super::recheck::short_at(&q.at)))
+        .map(|q| {
+            format!(
+                "。修正ループの順番待ちから選んだ（入った日時: {}{}）",
+                super::recheck::short_at(&q.at),
+                queue_reason.as_deref().map(|r| format!("。戻った理由: {r}")).unwrap_or_default()
+            )
+        })
         .unwrap_or_default();
     let queued_at = from_queue.as_ref().map(|q| q.at.clone());
     let mut task = write_task(root, &project, &scenario, &stamp, "", Some(&format!("試行の上限: {max} 回{queue_note}")))?;
     task.from_queue = queued_at.clone();
+    task.queue_reason = queue_reason.clone();
     if opts.dry_run {
         return Ok(FixOutcome::Planned { task });
     }
@@ -478,6 +542,7 @@ pub fn run_fix(
                 Some(&format!("試行 {n} / {max}。前回はまだ通らなかった: {prev}")),
             )?;
             task.from_queue = queued_at.clone();
+            task.queue_reason = queue_reason.clone();
         }
         progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.name(), task.path));
         let prompt = developer_prompt(&project, &task);
@@ -501,6 +566,7 @@ pub fn run_fix(
             task: task.path.clone(),
             worker: developer.name(),
             worker_summary: result.markers.summary.clone(),
+            cause: script_stop::parse_cause(&result.stdout),
             worker_exit_code: result.exit_code,
             changed_files: changed.clone(),
             passed: false,
@@ -543,6 +609,49 @@ pub fn run_fix(
             let mut files = originals.clone();
             files.extend(touched);
             return Ok(FixOutcome::ScriptTouched { scenario, attempts, files, originals, notice });
+        }
+        // 原因が「台本」なら、見張り直しも残りの試行も回さずに止めて、詰まりとして Sakka に渡す。
+        if attempt.cause == Some(ReportedCause::Script) {
+            let report = attempt
+                .worker_summary
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "（開発役は、どこがどう食い違うかを書いていない）".into());
+            let repeat = script_stop::escalate_from(&project, &scenario);
+            attempt.reason = Some(format!("開発役が原因を台本の側と報告した: {}", one_line(&report, 200)));
+            attempts.push(attempt);
+            progress(&match &repeat {
+                None => format!(
+                    "試行 {n}/{max}: 開発役が台本の側の食い違いと報告したので、残りの試行を回さずに修正ループを止めます（見張り直しません）"
+                ),
+                Some((prev, _)) => format!(
+                    "試行 {n}/{max}: Sakka が台本の側ではないと仕分けた（発見 {prev}）のに、開発役がまた台本の側と報告したので、残りの試行を回さずに修正ループを止めます（オーナーの判断待ち）"
+                ),
+            });
+            let (stuck, stuck_error) = match raise_for_script_report(
+                root,
+                &project,
+                // 同じ秒に続けて止まっても別の詰まりとして知らせる（細かい日時と、それまでの止まりの数）。
+                &format!(
+                    "fix/{scenario}/{}/script-cause-{n}/{}",
+                    started.format("%Y%m%dT%H%M%S%.6f"),
+                    script_stop::stops(&project, &scenario).len() + 1
+                ),
+                &scenario,
+                tried_attempts(&attempts),
+                &report,
+                n,
+                max,
+                repeat.clone(),
+            ) {
+                Ok(r) => (Some(r), None),
+                Err(e) => (None, Some(e)),
+            };
+            let (repeat_of, sakka_reason) = match repeat {
+                Some((f, r)) => (Some(f), Some(r)),
+                None => (None, None),
+            };
+            return Ok(FixOutcome::ScriptReported { scenario, attempts, report, repeat_of, sakka_reason, stuck, stuck_error });
         }
         progress(&format!("試行 {n}/{max}: 見張りで {scenario} を確かめ直します"));
         // 担当のシナリオは、依存（ほかのシナリオ）が満たされていなくても確かめる。
@@ -614,18 +723,7 @@ pub fn run_fix(
         attempts.push(attempt);
     }
     // 上限まで試して通らなかった → 詰まりの知らせ。
-    let tried: Vec<Attempt> = attempts
-        .iter()
-        .map(|a| Attempt {
-            what: format!(
-                "試行 {}: 開発役（{}）が {}",
-                a.n,
-                a.worker,
-                a.worker_summary.clone().unwrap_or_else(|| format!("タスク {} に取り組んだ", a.task))
-            ),
-            why_failed: a.reason.clone().unwrap_or_else(|| "通らなかった".into()),
-        })
-        .collect();
+    let tried = tried_attempts(&attempts);
     let model_diag = attempts.iter().rev().find_map(|a| a.diagnosis.clone());
     let last_reason = attempts.last().and_then(|a| a.reason.clone()).unwrap_or_default();
     let (stuck, stuck_error) = match raise_for_fix(
@@ -646,11 +744,30 @@ pub fn run_fix(
     Ok(FixOutcome::GaveUp { scenario, attempts, stuck, stuck_error })
 }
 
+/// 試行を、詰まりの知らせの「試したこと」にする。
+fn tried_attempts(attempts: &[FixAttempt]) -> Vec<Attempt> {
+    attempts
+        .iter()
+        .map(|a| Attempt {
+            what: format!(
+                "試行 {}: 開発役（{}）が {}",
+                a.n,
+                a.worker,
+                a.worker_summary.clone().unwrap_or_else(|| format!("タスク {} に取り組んだ", a.task))
+            ),
+            why_failed: a.reason.clone().unwrap_or_else(|| "通らなかった".into()),
+        })
+        .collect()
+}
+
 impl FixTask {
     pub fn render_text(&self) -> String {
         let mut o = format!("タスクを起票しました: {}\n  シナリオ: {} — {}\n", self.path, self.scenario, self.summary);
         if let Some(at) = &self.from_queue {
             o.push_str(&format!("  修正ループの順番待ちから {} を選びました（入った日時: {}）\n", self.scenario, super::recheck::short_at(at)));
+            if let Some(r) = &self.queue_reason {
+                o.push_str(&format!("    戻った理由: {r}\n"));
+            }
         }
         for f in &self.failed {
             o.push_str(&format!("  落ちたチェック {}: {}\n    理由: {}\n", f.id, f.operation, f.reason));

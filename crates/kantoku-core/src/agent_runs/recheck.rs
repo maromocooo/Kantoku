@@ -85,9 +85,56 @@ fn failing_now(project: &Project) -> BTreeMap<String, Failing> {
     out
 }
 
+/// 修正ループの順番待ちの 1 件（daihon-core の順番待ちと、Sakka の仕分けで戻ったもの）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueItem {
+    pub scenario: String,
+    /// シナリオの 1 行の説明。
+    pub summary: String,
+    /// 入った日時（RFC 3339）。Sakka の仕分けで戻ったものは、開発役の報告で止めた日時。
+    pub at: String,
+    /// まだ落ちているチェック。
+    pub checks: Vec<QueuedCheck>,
+    /// Sakka の仕分けで戻った理由（開発役が「台本」と報告して止まったものを、Sakka が仕分けた）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned: Option<super::script_stop::Returned>,
+}
+
 /// いま有効な修正ループの順番待ち（入った順）。
-pub fn fix_queue(project: &Project) -> Vec<QueuedScenario> {
-    daihon_core::fix_queue(&project.script)
+///
+/// * daihon-core の順番待ち（`state/fix-queue.json`）から、Sakka の仕分け待ち・オーナーの判断待ちのシナリオを除く。
+/// * 開発役が「台本」と報告して止まり、Sakka が `[declined]` か `[applied]` と仕分けたシナリオ（まだ落ちているもの）を足す。
+pub fn fix_queue(project: &Project) -> Vec<QueueItem> {
+    use super::script_stop;
+    let mut items: Vec<QueueItem> = daihon_core::fix_queue(&project.script)
+        .into_iter()
+        .filter(|q| script_stop::hold(project, &q.scenario).is_none())
+        .map(|q| QueueItem {
+            returned: script_stop::returned(project, &q.scenario),
+            scenario: q.scenario,
+            summary: q.summary,
+            at: q.at,
+            checks: q.checks,
+        })
+        .collect();
+    let report = status_report(&project.script);
+    for v in report.scenarios.iter().filter(|v| v.status != Status::Declined) {
+        if items.iter().any(|q| q.scenario == v.id) {
+            continue;
+        }
+        let Some(r) = script_stop::returned(project, &v.id) else { continue };
+        let checks: Vec<QueuedCheck> = daihon_core::fix_queue::failing_auto_checks(&project.script, &v.id)
+            .into_iter()
+            .map(|(id, reason)| QueuedCheck { id, reason })
+            .collect();
+        if checks.is_empty() {
+            continue;
+        }
+        items.push(QueueItem { scenario: v.id.clone(), summary: v.summary.clone(), at: r.at.clone(), checks, returned: Some(r) });
+    }
+    let key = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok();
+    items.sort_by_key(|q| key(&q.at));
+    items
 }
 
 /// 日時（RFC 3339）を `YYYY-MM-DD HH:MM` にする（読めなければそのまま）。
@@ -96,7 +143,7 @@ pub fn short_at(at: &str) -> String {
 }
 
 /// `kantoku fix --queue` の文。
-pub fn render_queue(queue: &[QueuedScenario]) -> String {
+pub fn render_queue(queue: &[QueueItem]) -> String {
     if queue.is_empty() {
         return "修正ループの順番待ちは空です。\n".into();
     }
@@ -104,6 +151,9 @@ pub fn render_queue(queue: &[QueuedScenario]) -> String {
     for (i, q) in queue.iter().enumerate() {
         o.push_str(&format!("  {}. {} — {}\n", i + 1, q.scenario, q.summary));
         o.push_str(&format!("     入った日時: {}\n", short_at(&q.at)));
+        if let Some(r) = &q.returned {
+            o.push_str(&format!("     戻った理由: {}\n", r.reason_ja()));
+        }
         for c in &q.checks {
             o.push_str(&format!("     - {}: {}\n", c.id, c.reason));
         }
@@ -315,6 +365,14 @@ pub fn judge_merge(
             return Ok(Some(MergeReport::not_resolved(format!(
                 "担当の {scenario} が通っていない。開発役が原本の場所か台本の場所を変えたので試行を失格にした。台本全体は見張り直していない"
             ))))
+        }
+        FixOutcome::ScriptReported { scenario, repeat_of, .. } => {
+            let who = if repeat_of.is_some() {
+                "Sakka が台本の側ではないと仕分けたのに、開発役がまた原因を台本の側と報告したので止めた（オーナーの判断待ち）"
+            } else {
+                "開発役が原因を台本の側と報告したので止めた（Sakka の仕分け待ち）"
+            };
+            return Ok(Some(MergeReport::not_resolved(format!("担当の {scenario} が通っていない。{who}。台本全体は見張り直していない"))));
         }
         FixOutcome::GaveUp { scenario, attempts, .. } => {
             let why = attempts.last().and_then(|a| a.reason.clone()).map(|r| format!("（{}）", one_line(&r, 200))).unwrap_or_default();

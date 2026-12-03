@@ -308,6 +308,105 @@ pub fn raise_for_fix(
     Some(stuck::raise(root, report, &FileSink::for_root(root), &mut ledger))
 }
 
+/// 開発役が「台本」と報告して止めたときの選択肢（Sakka の仕分け。最後は見送り）。
+fn script_report_choices(project: &Project, scenario: &str, repeat: bool) -> Vec<crate::notice::stuck::Choice> {
+    use crate::notice::stuck::{Choice, ChoiceKind};
+    let mut choices = vec![
+        Choice {
+            kind: ChoiceKind::Alternative,
+            plan: if repeat {
+                "オーナーが台本の側ではないと決めたら、Sakka が triage.md に [declined] と理由を書き、kantoku fix --scenario で名指しして回す（順番待ちには戻らない）".into()
+            } else {
+                "台本の側ではないなら、Sakka が triage.md に [declined] と理由を書く。修正ループの順番待ちに戻り、開発役が製品を直す".into()
+            },
+            impact: "台本は変わらない。理由は次のタスクに載る".into(),
+        },
+        Choice {
+            kind: ChoiceKind::Narrow,
+            plan: "台本の側なら、Sakka が台本（チェックの定義・手順）を直して triage.md に [applied] と書く。修正ループの順番待ちに戻る".into(),
+            impact: "このシナリオのチェックの定義が変わり、再実行用スクリプトは作り直しになる".into(),
+        },
+    ];
+    if let Some(skip) = default_choices(&dependents(project, scenario)).into_iter().find(|c| c.kind == ChoiceKind::Skip) {
+        choices.push(skip);
+    }
+    choices
+}
+
+/// 修正ループの開発役が原因を「台本」と報告して止めたときの知らせ。知らせの設定にかかわらず出す。
+/// 発見には目印（[`super::script_stop::StopMark`]）を付ける。`repeat` は、Sakka が前に台本の側では
+/// ないと仕分けた発見の id と Sakka の理由（また「台本」と報告されたとき。オーナーの判断が要る）。
+#[allow(clippy::too_many_arguments)]
+pub fn raise_for_script_report(
+    root: &Path,
+    project: &Project,
+    id: &str,
+    scenario: &str,
+    attempts: Vec<Attempt>,
+    report: &str,
+    attempt: u32,
+    max: u32,
+    repeat: Option<(String, String)>,
+) -> Result<RaiseOutcome, String> {
+    use super::script_stop::{ReportedCause, StopMark, FINDING_MARK};
+    use crate::redact::RedactedWrites;
+    let (repeat_of, sakka_reason) = match &repeat {
+        Some((f, r)) => (Some(f.clone()), Some(r.clone())),
+        None => (None, None),
+    };
+    let mut failing_checks = vec![format!("開発役の報告（原因: 台本。どこがどう食い違うか）: {report}")];
+    if let Some((prev, reason)) = &repeat {
+        failing_checks.push(format!("Sakka が前に台本の側ではないと仕分けた発見: {prev}（理由: {reason}）"));
+        failing_checks.push("また台本の側と報告されたので、Sakka ではなくオーナーの判断が要る".into());
+    }
+    let mut report_v = StuckReport {
+        id: id.to_string(),
+        scenario: Some(scenario.to_string()),
+        check: None,
+        capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
+        trigger: Trigger::DeveloperReportedScript { attempt, max, repeat_of: repeat_of.clone(), sakka_reason: sakka_reason.clone() },
+        attempts,
+        failing_checks,
+        diagnosis: Diagnosis {
+            cause: format!("開発役の報告では台本の側の食い違い: {}", one_line(report, 160)),
+            confidence: HEURISTIC_CONFIDENCE,
+            basis: Some("開発役の報告（KANTOKU_CAUSE: 台本）。Kantoku は確かめていない".into()),
+        },
+        choices: script_report_choices(project, scenario, repeat.is_some()),
+        still_moving: still_moving(project, scenario),
+        finding: None,
+    };
+    let mut ledger = Ledger::load_for_root(root);
+    if ledger.get(&format!("stuck:{id}")).is_none() {
+        // 発見はここで置く（目印を付けるため）。stuck::raise は置いてある発見をそのまま使う。
+        let mut project = Project::open(root).map_err(|e| e.to_string())?;
+        if project.script.version == daihon_core::Version::V2 {
+            let today = chrono::Local::now().format("%Y%m%d").to_string();
+            let fid = stuck::next_finding_id(&project, Some(scenario), &today);
+            let mut finding = report_v.to_finding(&fid);
+            // 続けて止まっても、どちらが新しいかを `at` で見分けられるようにミリ秒まで書く。
+            finding.at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+            finding.summary = match &repeat {
+                None => format!(
+                    "止まっている: {}（開発役が原因を台本の側と報告した: {}）",
+                    one_line(&report_v.capability, 80),
+                    one_line(report, 120)
+                ),
+                Some((prev, _)) => format!(
+                    "止まっている: {}（Sakka が台本の側ではないと仕分けた {prev} のあと、開発役がまた台本の側と報告した: {}。オーナーの判断が要る）",
+                    one_line(&report_v.capability, 80),
+                    one_line(report, 120)
+                ),
+            };
+            let mark = StopMark { cause: ReportedCause::Script, report: report.to_string(), repeat_of, sakka_reason };
+            finding.extra.insert(FINDING_MARK.to_string(), mark.to_value());
+            project.add_finding_redacted(finding).map_err(|e| format!("発見を置けません: {e}"))?;
+            report_v.finding = Some(fid);
+        }
+    }
+    stuck::raise(root, report_v, &FileSink::for_root(root), &mut ledger)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
