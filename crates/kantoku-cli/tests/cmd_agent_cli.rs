@@ -228,10 +228,183 @@ fn the_fix_loop_rebuilds_a_too_strict_script_with_a_fake_strong_model() {
     let r1 = &st["checks"]["s1-c1"]["result"];
     assert_eq!(r1["state"], "passed", "{r1}");
     assert_eq!(r1["by"], "script", "{r1}");
-    assert!(r1["evidence"]["x-kantoku-script-repair"]["previous"].as_str().unwrap().starts_with(".kantoku/watch/replaced-scripts/"), "{r1}");
+    // 台本全体の見張り直しで作り直したスクリプトがもう 1 度走るので、作り直しの印は履歴に移っている。
+    let repaired = std::iter::once(r1)
+        .chain(st["checks"]["s1-c1"]["history"].as_array().into_iter().flatten())
+        .find_map(|r| r["evidence"]["x-kantoku-script-repair"]["previous"].as_str())
+        .unwrap_or_else(|| panic!("{}", st["checks"]["s1-c1"]));
+    assert!(repaired.starts_with(".kantoku/watch/replaced-scripts/"), "{repaired}");
     assert_eq!(st["checks"]["s1-c2"]["result"]["state"], "passed");
+    // 担当のシナリオが通ったので、台本全体をモデルなしで見張り直して merge してよいと出る。
+    assert_eq!(v["merge"], "ok", "{v}");
+    assert_eq!(v["rechecked"], true, "{v}");
+    assert_eq!(v["newly_failed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["already_failed"], serde_json::json!([]), "{v}");
     let script = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
     assert!(script.contains("grep -qw 'demo'") && script.contains("# def-hash: "), "{script}");
+}
+
+/// Three scenarios with re-run scripts: `hello/s1-c1` wants greeting.txt to say
+/// `hello` (fails), `bye/s1-c1` wants bye.txt (passes), `third/s1-c1` wants
+/// third.txt (fails before any fix loop).
+fn recheck_repo(sb: &Sandbox) -> PathBuf {
+    let root = hello_repo(sb);
+    std::fs::write(
+        root.join("daihon/scenarios.md"),
+        "# シナリオ一覧\n\n## シナリオ\n- `hello` [P0] @dev: あいさつする\n- `bye` [P1] @dev: 別れる\n- `third` [P2] @dev: 三つめ\n",
+    )
+    .unwrap();
+    for (id, file) in [("bye", "bye.txt"), ("third", "third.txt")] {
+        std::fs::write(
+            root.join(format!("daihon/scenarios/{id}.md")),
+            format!("---\nid: {id}\n---\n\n## 概要\n{id}。\n\n## 要件\n- r1: ある\n\n## ステップ\n\n### Step 1: 見る\n- [auto] s1-c1: `test -f {file}` を実行する → 終了コード 0\n  - covers: r1\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("bye.txt"), "bye\n").unwrap();
+    let project = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();
+    for (id, body) in [("hello", "test \"$(cat greeting.txt)\" = hello"), ("bye", "test -f bye.txt"), ("third", "test -f third.txt")] {
+        let hash = project.script.scenario(id).unwrap().check("s1-c1").unwrap().def_hash.clone();
+        let script = root.join(format!("daihon/state/scripts/{id}/s1-c1.sh"));
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        write_script(&script, &format!("#!/usr/bin/env bash\n# daihon-check: {id}/s1-c1\n# def-hash: {hash}\nset -euo pipefail\n{body}\n"));
+    }
+    commit_all(&root);
+    let watch = sb.cmd().args(["watch", "--root", root.to_str().unwrap(), "--once", "--no-model", "--json"]).output().unwrap();
+    for (id, want) in [("hello", "failed"), ("bye", "passed"), ("third", "failed")] {
+        let st = read_json(&root.join(format!("daihon/state/scenarios/{id}.json")));
+        assert_eq!(st["checks"]["s1-c1"]["result"]["state"], want, "{id}: {}", stdout(&watch));
+    }
+    commit_all(&root);
+    root
+}
+
+#[test]
+fn the_fix_loop_rechecks_the_whole_script_and_says_whether_to_merge() {
+    // 1. The developer fixes hello and breaks bye: merge is blocked by bye only.
+    let sb = Sandbox::new();
+    let root = recheck_repo(&sb);
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\necho hello > greeting.txt\nrm -f bye.txt\necho 'KANTOKU_SUMMARY: あいさつを直した'\n");
+    let fix = |extra: &[&str]| {
+        let mut args = vec!["fix", "--root", root.to_str().unwrap(), "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1"];
+        args.extend_from_slice(extra);
+        sb.cmd().env("KANTOKU_WORKER", format!("cmd:{}", dev.display())).args(args).output().unwrap()
+    };
+    let out = fix(&["--json"]);
+    assert_eq!(out.status.code(), Some(EXIT_FAILED), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["outcome"], "resolved", "{v}");
+    assert_eq!(v["merge"], "blocked", "{v}");
+    assert_eq!(v["rechecked"], true, "{v}");
+    assert_eq!(v["newly_failed"], serde_json::json!(["bye/s1-c1"]), "{v}");
+    assert_eq!(v["already_failed"], serde_json::json!(["third/s1-c1"]), "{v}");
+    assert!(v["failures"].as_array().unwrap().iter().all(|f| !f["reason"].as_str().unwrap().is_empty()), "{v}");
+    let bye = read_json(&root.join("daihon/state/scenarios/bye.json"));
+    assert_eq!(bye["checks"]["s1-c1"]["result"]["state"], "failed", "{bye}");
+    assert_eq!(bye["checks"]["s1-c1"]["result"]["by"], "script", "{bye}");
+
+    // 2. Same, but the developer leaves bye alone: merge is fine, third is listed as failing before.
+    let sb = Sandbox::new();
+    let root = recheck_repo(&sb);
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\necho hello > greeting.txt\n");
+    let out = sb
+        .cmd()
+        .env("KANTOKU_WORKER", format!("cmd:{}", dev.display()))
+        .args(["fix", "--root", root.to_str().unwrap(), "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    let passed = text.find("落ちていたチェックが通りました").expect(&text);
+    let whole = text.find("台本全体をモデルなしで見張り直しました").expect(&text);
+    assert!(passed < whole, "{text}");
+    assert!(text.contains("修正ループのあいだに落ちるようになったチェック: 無し"), "{text}");
+    assert!(text.contains("前から落ちていたチェック（1 件") && text.contains("- third/s1-c1: "), "{text}");
+    assert!(text.trim_end().lines().last().unwrap().contains("merge してよい"), "{text}");
+
+    // 3. The developer does nothing: hello does not pass, nothing else is rechecked.
+    let sb = Sandbox::new();
+    let root = recheck_repo(&sb);
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\n");
+    let before = std::fs::read_to_string(root.join("daihon/state/scenarios/bye.json")).unwrap();
+    let out = sb
+        .cmd()
+        .env("KANTOKU_WORKER", format!("cmd:{}", dev.display()))
+        .args(["fix", "--root", root.to_str().unwrap(), "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_FAILED), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["outcome"], "gave_up", "{v}");
+    assert_eq!(v["merge"], "blocked", "{v}");
+    assert_eq!(v["rechecked"], false, "{v}");
+    assert!(v["merge_reason"].as_str().unwrap().contains("hello"), "{v}");
+    assert_eq!(std::fs::read_to_string(root.join("daihon/state/scenarios/bye.json")).unwrap(), before);
+}
+
+#[test]
+fn checks_failing_before_the_fix_loop_go_to_the_fix_queue_until_they_pass() {
+    let sb = Sandbox::new();
+    let root = recheck_repo(&sb);
+    let r = root.to_str().unwrap();
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\necho hello > greeting.txt\n");
+    let fix = || {
+        sb.cmd()
+            .env("KANTOKU_WORKER", format!("cmd:{}", dev.display()))
+            .args(["fix", "--root", r, "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1"])
+            .output()
+            .unwrap()
+    };
+    let queue = || sb.cmd().args(["fix", "--root", r, "--queue"]).output().unwrap();
+    let manual = || stdout(&sb.cmd().args(["manual", "--root", r]).output().unwrap());
+
+    // Empty to begin with: said so, and nothing about it in the manual list.
+    let out = queue();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("順番待ちは空"), "{}", stdout(&out));
+    assert!(!manual().contains("順番待ち"));
+
+    // 1. The fix loop puts third (failing before) into the queue and says so; merge is still fine.
+    let out = fix();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(text.lines().any(|l| l.contains("順番待ち") && l.contains("third") && l.contains("s1-c1") && l.contains("入れました")), "{text}");
+    assert!(text.trim_end().lines().last().unwrap().contains("merge してよい"), "{text}");
+
+    // 2. A second fix loop does not add it twice.
+    let _ = fix();
+    let out = queue();
+    let q = stdout(&out);
+    assert_eq!(q.matches("third — 三つめ").count(), 1, "{q}");
+    assert!(q.contains("1 件") && q.contains("- s1-c1: "), "{q}");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(q.contains(&format!("入った日時: {today}")), "{q}");
+    let js: serde_json::Value =
+        serde_json::from_slice(&sb.cmd().args(["fix", "--root", r, "--queue", "--json"]).output().unwrap().stdout).unwrap();
+    assert_eq!(js["queue"].as_array().unwrap().len(), 1, "{js}");
+    assert_eq!(js["queue"][0]["scenario"], "third", "{js}");
+
+    // 3. A fix loop without --scenario picks it from the queue; filing the task does not dequeue it.
+    let out = sb.cmd().env("KANTOKU_WORKER", "none").args(["fix", "--root", r, "--dry-run"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).lines().any(|l| l.contains("順番待ちから third を選びました")), "{}", stdout(&out));
+    assert!(stdout(&queue()).contains("third"));
+    let m = manual();
+    assert!(m.lines().any(|l| l.starts_with("修正ループの順番待ち: 1 件")), "{m}");
+    let page = std::fs::read_to_string(root.join("daihon/state/fix-queue.json")).unwrap();
+    assert!(page.contains("\"third\""), "{page}");
+
+    // 4. Once the check passes in a watch, the queue is empty and the manual list says nothing about it.
+    std::fs::write(root.join("third.txt"), "3\n").unwrap();
+    let w = sb.cmd().args(["watch", "--root", r, "--once", "--scenario", "third", "--no-model", "--force"]).output().unwrap();
+    assert!(w.status.success(), "{}{}", stdout(&w), stderr(&w));
+    assert!(stdout(&queue()).contains("順番待ちは空"));
+    assert!(!root.join("daihon/state/fix-queue.json").exists());
+    assert!(!manual().contains("順番待ち"));
 }
 
 #[test]

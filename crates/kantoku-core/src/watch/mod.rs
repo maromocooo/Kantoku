@@ -456,6 +456,7 @@ pub struct Watcher {
     state_dir: PathBuf,
     runner: Arc<dyn WatchRunner>,
     skip_unchanged: bool,
+    ignore_dependencies: bool,
 }
 
 impl Watcher {
@@ -466,7 +467,14 @@ impl Watcher {
             state_dir,
             runner,
             skip_unchanged: true,
+            ignore_dependencies: false,
         }
+    }
+
+    /// Verify scenarios whose dependencies are not met too (default off).
+    pub fn ignore_dependencies(mut self, on: bool) -> Self {
+        self.ignore_dependencies = on;
+        self
     }
 
     /// Run even when the code is unchanged since the last completed run.
@@ -527,6 +535,7 @@ impl Watcher {
             scenario: self.target.scenario.as_deref(),
             state_dir: &self.state_dir,
             progress,
+            ignore_dependencies: self.ignore_dependencies,
         });
         let report = WatchReport {
             runner: self.runner.name().to_string(),
