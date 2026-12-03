@@ -7,9 +7,10 @@
 //!    見張り（[`crate::watch::Watcher`] と渡された [`WatchRunner`]）を回す。
 //!    落ちたチェックが通るまで、上限回数まで繰り返す。
 //! 3. 開発役が台本の場所（台本ディレクトリ。中身でも `state/` でも）か原本の場所
-//!    （`.kantoku/guard.json` の `original_dirs`。道具のリポジトリにある試験台・見本の
-//!    原本）を変えていたら、その試行は失格にし、見張りを回さずに（記録を「通った」に
-//!    しないで）詰まりとして知らせて止まる。判定は実行の前後の `git status` の比較。
+//!    （`.kantoku-guard.json` か `.kantoku/guard.json` の `original_dirs`。道具のリポジトリに
+//!    ある試験台・見本の原本。サブモジュールの中でもよい）を変えていたら、その試行は失格にし、見張りを回さずに（記録を「通った」に
+//!    しないで）詰まりとして知らせて止まる。判定は実行の前後の `git status` の比較
+//!    （サブモジュールの中のファイルまで見る）。
 //!    変えられたファイルを Kantoku が戻すことはしない。
 //! 4. 上限まで試して通らなければ、詰まりの知らせ（[`super::stuck_link::raise_for_fix`]）を出す。
 //!
@@ -256,7 +257,12 @@ fn change_rules_section(project: &Project, originals: &[String]) -> String {
     let scripts = project.script_path("<シナリオ>", "<チェック>.sh");
     let scripts_dir = scripts.split("/<シナリオ>").next().unwrap_or(&scripts).to_string();
     let here = if originals.is_empty() {
-        format!("（このリポジトリでは `{}/{}` で決まっていません）", crate::watch::STATE_DIR_NAME, super::GUARD_FILE)
+        format!(
+            "（このリポジトリでは `{}` でも `{}/{}` でも決まっていません）",
+            super::TRACKED_GUARD_FILE,
+            crate::watch::STATE_DIR_NAME,
+            super::GUARD_FILE
+        )
     } else {
         format!("（このリポジトリでは {}）", originals.iter().map(|d| format!("`{d}/`")).collect::<Vec<_>>().join("・"))
     };
