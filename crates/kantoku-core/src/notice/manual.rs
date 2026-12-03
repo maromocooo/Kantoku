@@ -5,14 +5,21 @@
 //! - `[manual:…]` のチェックのうち、そのシナリオの auto（`Other` を含む）が全部通っていて、
 //!   まだ確かめていない（未検証・検証待ち）もの
 //! - 土台確認が要るもの（`foundation_pending`）。ただし、そのシナリオが待っている先行調査の
-//!   結果がまだ出ていないものは載せない（「先行調査で動いた時点で 1 回だけ」）
+//!   結果がまだ出ていないものは載せない（「先行調査で動いた時点で 1 回だけ」）。
+//!   同じチェックが人の確認として載るときは、土台確認として別に載せず、人の確認の項目に
+//!   「土台の確認も兼ねる」の印を付ける（製品で通したと記録すれば土台確認も済むため）
 //! - 仮想で通って実機で落ちた記録（仮想テストの穴。`daihon check … --fail --gap <id>`）
+//! - 条件つき可の先行調査（人の確認とは別の欄。件数には数えない）。条件の文と、可に上げる打ち方
+//!   （`daihon check spike <id> --go --reason <根拠>`）つき。補助行 `spike:` でつながった人の確認が
+//!   まだなら、この欄には出さず、その人の確認の項目に「この 1 回で済むもの」として添える。
+//!   つながった人の確認がもう人の記録で通っていれば、通った記録を根拠にした打ち方を 1 つだけ出す
 //!
 //! 状態の導出は `daihon-core` の `status_report` を使う。リストの中身が前回の通知から
 //! 変わったときだけ、試験用の出力先に 1 件出す（[`notify_if_changed`]）。
 
 use std::path::Path;
 
+use daihon_core::derive::{linked_go_reason, spike_go_command, ConditionalGuide};
 use daihon_core::{status_report, CheckStatus, Dependency, Mode, Project, Status, StatusReport};
 use serde::Serialize;
 
@@ -52,6 +59,44 @@ pub struct ManualItem {
     /// 仮想で同じ要件を確かめている auto のチェック（食い違えば `--gap` に使う）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub virtual_pairs: Vec<String>,
+    /// 人の確認で、土台の確認も兼ねる（`[foundation]` で土台確認がまだ）。製品で通したと
+    /// 記録すれば土台確認も済むので、土台確認として別に載せない。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub also_foundation: bool,
+    /// この人の確認を通せば残りの条件が満たされる、条件つき可の先行調査（補助行 `spike:`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_spikes: Vec<AlsoSpike>,
+}
+
+/// 人の確認 1 回で済む、先行調査の残りの条件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AlsoSpike {
+    pub spike: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<String>,
+}
+
+/// 条件つき可の先行調査 1 件（人の確認とは別の欄）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpikeItem {
+    pub spike: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<String>,
+    /// 残りの条件をもう確かめた人の確認（`<シナリオ>/<チェック>` と、通した日時）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<ConfirmedBy>,
+    /// 可に上げる打ち方。
+    pub record_go: String,
+}
+
+/// 先行調査の残りの条件を確かめた、人が通した記録。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfirmedBy {
+    pub scenario: String,
+    pub check: String,
+    pub at: String,
 }
 
 /// 仮想テストの穴 1 件。
@@ -87,6 +132,9 @@ pub struct ManualList {
     /// 確認の件数（穴は数えない）。
     pub items: usize,
     pub virtual_gaps: usize,
+    /// 条件つき可の先行調査（人の確認の件数には数えない）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spikes: Vec<SpikeItem>,
     /// 中身の指紋（変わったときだけ通知する）。
     pub fingerprint: String,
 }
@@ -178,7 +226,12 @@ pub fn build_from(project: &Project, report: &StatusReport) -> ManualList {
             let virtual_pairs: Vec<String> = virtual_pairs.into_iter().map(|(_, id)| id).collect();
             let base = format!("daihon check {} {}", view.id, c.id);
             let reason_labels: Vec<String> = c.reasons.iter().map(|r| reason_label(r)).collect();
-            if c.foundation_confirmed == Some(false) && !waiting_on_spike {
+            let manual_ready = c.mode == Mode::Manual
+                && autos_passed
+                && matches!(c.status, CheckStatus::Pending | CheckStatus::Stale);
+            let foundation_due = c.foundation_confirmed == Some(false) && !waiting_on_spike;
+            // 人の確認として載るなら、土台確認はそれで兼ねる（同じ操作を 2 回頼まない）。
+            if foundation_due && !manual_ready {
                 let target = spike_box
                     .as_deref()
                     .map(|b| format!(" --target {}", quote(b)))
@@ -198,12 +251,11 @@ pub fn build_from(project: &Project, report: &StatusReport) -> ManualList {
                     record_pass: format!("{base} --foundation --pass{target} --device '<実機>'"),
                     record_fail: format!("{base} --foundation --fail{target} --reason '<理由>'"),
                     virtual_pairs: Vec::new(),
+                    also_foundation: false,
+                    also_spikes: Vec::new(),
                 });
             }
-            if c.mode == Mode::Manual
-                && autos_passed
-                && matches!(c.status, CheckStatus::Pending | CheckStatus::Stale)
-            {
+            if manual_ready {
                 items.push(ManualItem {
                     check: c.id.clone(),
                     kind: ItemKind::Manual,
@@ -220,6 +272,20 @@ pub fn build_from(project: &Project, report: &StatusReport) -> ManualList {
                     record_pass: format!("{base} --pass --device '<実機>'"),
                     record_fail: format!("{base} --fail --reason '<理由>'"),
                     virtual_pairs,
+                    also_foundation: c.foundation_confirmed == Some(false),
+                    also_spikes: c
+                        .spikes
+                        .iter()
+                        .filter_map(|id| report.spikes.iter().find(|s| &s.id == id))
+                        .filter(|s| {
+                            matches!(s.conditional_guide(), Some(ConditionalGuide::Waiting(_)))
+                        })
+                        .map(|s| AlsoSpike {
+                            spike: s.id.clone(),
+                            question: s.question.clone(),
+                            conditions: s.conditions.clone(),
+                        })
+                        .collect(),
                 });
             }
         }
@@ -255,17 +321,52 @@ pub fn build_from(project: &Project, report: &StatusReport) -> ManualList {
     }
     let items = groups.iter().map(|g| g.items.len()).sum();
     let virtual_gaps = groups.iter().map(|g| g.virtual_gaps.len()).sum();
+    // 条件つき可の先行調査（つながった人の確認がまだのものは、その項目に添えたので出さない）。
+    let spikes: Vec<SpikeItem> = report
+        .spikes
+        .iter()
+        .filter_map(|s| {
+            let confirmed_by = match s.conditional_guide()? {
+                ConditionalGuide::Waiting(_) => return None,
+                ConditionalGuide::Unlinked => None,
+                ConditionalGuide::Confirmed(l) => Some(ConfirmedBy {
+                    scenario: l.scenario.clone(),
+                    check: l.check.clone(),
+                    at: l.passed_at.clone().unwrap_or_default(),
+                }),
+            };
+            let record_go = match &confirmed_by {
+                Some(c) => spike_go_command(&s.id, &linked_go_reason(&c.scenario, &c.check)),
+                None => spike_go_command(&s.id, "<根拠>"),
+            };
+            Some(SpikeItem {
+                spike: s.id.clone(),
+                question: s.question.clone(),
+                conditions: s.conditions.clone(),
+                confirmed_by,
+                record_go,
+            })
+        })
+        .collect();
     let mut parts: Vec<String> = Vec::new();
     for g in &groups {
         for i in &g.items {
             parts.push(format!(
-                "{}/{}/{:?}/{}/{}",
-                g.scenario, i.check, i.kind, i.status, i.expect
+                "{}/{}/{:?}{}/{}/{}",
+                g.scenario,
+                i.check,
+                i.kind,
+                if i.also_foundation { "+foundation" } else { "" },
+                i.status,
+                i.expect
             ));
         }
         for v in &g.virtual_gaps {
             parts.push(format!("gap/{}/{}/{}", g.scenario, v.real_check, v.at));
         }
+    }
+    for sp in &spikes {
+        parts.push(format!("spike/{}/{}", sp.spike, sp.record_go));
     }
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     ManualList {
@@ -273,18 +374,55 @@ pub fn build_from(project: &Project, report: &StatusReport) -> ManualList {
         groups,
         items,
         virtual_gaps,
+        spikes,
         fingerprint: fingerprint(&refs),
     }
 }
 
 impl ManualList {
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.is_empty() && self.spikes.is_empty()
     }
 
     /// 人が読むテキスト。
     pub fn render_text(&self) -> String {
-        if self.is_empty() {
+        let mut o = self.render_manual();
+        if !self.spikes.is_empty() {
+            o.push_str(&format!(
+                "\n条件つき可の先行調査（{} 件。条件が満たされたら可に上げる）\n",
+                self.spikes.len()
+            ));
+            for sp in &self.spikes {
+                o.push_str(&format!("  - {}: {}\n", sp.spike, sp.question));
+                if let Some(c) = &sp.conditions {
+                    o.push_str(&format!("    条件: {c}\n"));
+                }
+                match &sp.confirmed_by {
+                    Some(c) => {
+                        let at = if c.at.is_empty() {
+                            String::new()
+                        } else {
+                            format!("、{}", c.at)
+                        };
+                        o.push_str(&format!(
+                            "    残りの条件は {} の {} でもう確かめた（人が実機で通した記録{at}）\n",
+                            c.scenario, c.check
+                        ));
+                        o.push_str(&format!("    可に上げる: {}\n", sp.record_go));
+                    }
+                    None => {
+                        o.push_str(&format!("    可に上げる: {}\n", sp.record_go));
+                        o.push_str(&format!("    相談: sakka consult --spike {}\n", sp.spike));
+                    }
+                }
+            }
+        }
+        o
+    }
+
+    /// 人の確認の部分。
+    fn render_manual(&self) -> String {
+        if self.groups.is_empty() {
             return "人の確認が要る項目はありません。\n".into();
         }
         let mut o = format!("人の確認リスト（{} 件", self.items);
@@ -296,6 +434,7 @@ impl ManualList {
             o.push_str(&format!("\n■ {}: {}\n", g.scenario, g.summary));
             for i in &g.items {
                 let kind = match i.kind {
+                    ItemKind::Manual if i.also_foundation => "人の確認・土台の確認も兼ねる",
                     ItemKind::Manual => "人の確認",
                     ItemKind::Foundation => "土台確認（1 回だけ実機で）",
                 };
@@ -305,6 +444,24 @@ impl ManualList {
                     format!("・理由: {}", i.reason_labels.join("・"))
                 };
                 o.push_str(&format!("  - {} [{kind}{why}]\n", i.check));
+                if i.also_foundation || !i.also_spikes.is_empty() {
+                    let mut also = Vec::new();
+                    if i.also_foundation {
+                        also.push("土台の確認".to_string());
+                    }
+                    for a in &i.also_spikes {
+                        let cond = a
+                            .conditions
+                            .as_deref()
+                            .map(|c| format!("（{c}）"))
+                            .unwrap_or_default();
+                        also.push(format!(
+                            "先行調査 {}「{}」の残りの条件{cond}",
+                            a.spike, a.question
+                        ));
+                    }
+                    o.push_str(&format!("    この 1 回で済むもの: {}\n", also.join(" / ")));
+                }
                 if !i.operation.is_empty() {
                     o.push_str(&format!("    操作: {}\n", i.operation));
                 }
