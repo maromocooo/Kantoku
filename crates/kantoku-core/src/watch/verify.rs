@@ -326,6 +326,7 @@ impl CoreWatchRunner {
             run.verify_scenario(&mut project, sid);
         }
         run.after_checks(&mut project, &targets);
+        run.summary.real_model_scripts = targets.iter().map(|sid| real_model_scripts(&project, sid)).sum();
         // 修正ループの順番待ちから、落ちていたチェックがどれも落ちていなくなったシナリオを消す。
         match project.prune_fix_queue() {
             Ok(removed) => {
@@ -374,6 +375,7 @@ impl CoreWatchRunner {
         details.extend(s.rehearsals.iter().map(|r| format!("通し稽古 {}: {} — {}", r.scenario, r.outcome, r.summary)));
         details.extend(s.stuck_notices.iter().cloned());
         details.extend(notes);
+        details.push(s.real_model_line());
         let mut out = RunnerOutput::new(verdict, headline).with_details(details.join("\n"));
         out.verify = Some(s);
         Ok(out)
@@ -1314,6 +1316,13 @@ impl Run<'_> {
                 let private = project.redactor().has_private_path(body);
                 if runs.iter().any(|r| r.elapsed > limit) {
                     (RewriteReason::Slow, lint::slow_one_line(&runs, limit), lint::slow_request(&runs, limit, private))
+                } else if runs.iter().any(|r| r.leftovers) {
+                    // Left a background process behind (r20), even within the limit.
+                    (
+                        RewriteReason::Leftover,
+                        lint::leftover_one_line(&runs),
+                        lint::leftover_request(&runs, private),
+                    )
                 } else if runs.len() == 2 && runs[0].class() != runs[1].class() {
                     let (first, second) = (&runs[0], &runs[1]);
                     (RewriteReason::Rerun, lint::rerun_one_line(first, second), lint::rerun_request(first, second, private))
@@ -1327,6 +1336,7 @@ impl Run<'_> {
                 RewriteReason::Lint => format!("検査に引っかかった: {shown}"),
                 RewriteReason::Rerun => format!("続けて 2 回走らせた結果が違った: {shown}"),
                 RewriteReason::Slow => format!("時間が上限を超えた: {shown}"),
+                RewriteReason::Leftover => format!("裏にプロセスが残った: {shown}"),
             };
             if rewrites.len() >= LINT_REWRITE_LIMIT {
                 self.note(&format!(
@@ -1353,6 +1363,7 @@ impl Run<'_> {
                 RewriteReason::Lint => "検査に引っかかった",
                 RewriteReason::Rerun => "続けて 2 回走らせた結果が違った",
                 RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた",
+                RewriteReason::Leftover => "本体が終わったあとに裏にプロセスを残した",
             };
             self.note(&format!(
                 "{sid}/{}: 強いモデルが書いたスクリプトが{why}ため、置かずに書き直させています（{} 回目）: {shown}",
@@ -1374,10 +1385,17 @@ impl Run<'_> {
         let path = self.state_dir.join("verify").join("rerun").join(sid).join(format!("{cid}.sh"));
         if let Err(e) = write_script(&path, text) {
             let why = format!("下書きを置けなかった: {e}");
-            let run = lint::DraftRun { exit_code: None, last_line: why.clone(), elapsed: Duration::ZERO };
+            let run = lint::DraftRun { exit_code: None, last_line: why.clone(), elapsed: Duration::ZERO, leftovers: false };
             return (
                 vec![run; times.max(1)],
-                ScriptRun { exit_code: None, log: String::new(), error: Some(why), timed_out: false, elapsed: Duration::ZERO },
+                ScriptRun {
+                    exit_code: None,
+                    log: String::new(),
+                    error: Some(why),
+                    timed_out: false,
+                    elapsed: Duration::ZERO,
+                    leftovers: false,
+                },
             );
         }
         let mut runs = Vec::new();
@@ -1544,12 +1562,27 @@ enum Diagnosed {
     Failed { diagnosis: String, note: String, repair: Option<ScriptRepair>, exhausted: Option<RewritesExhausted> },
 }
 
+/// How many re-run scripts of the scenario `sid` carry the mark of a script
+/// calling a real model (r21).
+fn real_model_scripts(project: &Project, sid: &str) -> usize {
+    let Some(dir) = project.abs(&project.script_path(sid, "_")).parent().map(Path::to_path_buf) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "sh"))
+        .filter(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| limits::calls_real_model(&t)))
+        .count()
+}
+
 /// One run as the run-twice check sees it.
 fn draft_run(r: &ScriptRun) -> lint::DraftRun {
     lint::DraftRun {
         exit_code: r.exit_code,
         last_line: r.error.clone().or_else(|| reason_line(&r.log)).unwrap_or_else(|| "（出力なし）".into()),
         elapsed: r.elapsed,
+        leftovers: r.leftovers,
     }
 }
 
@@ -1628,6 +1661,9 @@ pub(crate) struct ScriptRun {
     pub(crate) timed_out: bool,
     /// From the start until the script itself ended.
     pub(crate) elapsed: Duration,
+    /// Processes started by the script were still there when the script
+    /// itself ended (they were killed).
+    pub(crate) leftovers: bool,
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1690,6 +1726,7 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
                 error: None,
                 timed_out: true,
                 elapsed: Duration::from_millis(out.duration_ms),
+                leftovers: false,
             }
         }
         Ok(out) => ScriptRun {
@@ -1698,6 +1735,7 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
             error: None,
             timed_out: false,
             elapsed: Duration::from_millis(out.duration_ms),
+            leftovers: out.leftovers,
         },
         Err(e) => ScriptRun {
             exit_code: None,
@@ -1705,6 +1743,7 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
             error: Some(format!("再実行用スクリプトを起動できませんでした: {e}")),
             timed_out: false,
             elapsed: Duration::ZERO,
+            leftovers: false,
         },
     }
 }

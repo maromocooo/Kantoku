@@ -249,6 +249,7 @@ pub fn raise_for_rewrites(
         crate::watch::RewriteReason::Lint => "最後に引っかかった行",
         crate::watch::RewriteReason::Rerun => "最後の 2 回の結果",
         crate::watch::RewriteReason::Slow => "最後にかかった時間",
+        crate::watch::RewriteReason::Leftover => "最後に裏に残ったプロセス",
     };
     let report = StuckReport {
         id: format!("watch/{scenario}/{}/rewrites-exhausted/{}", outcome.check, now.format("%Y%m%d")),

@@ -95,6 +95,8 @@ pub struct DraftRun {
     pub last_line: String,
     /// From the start until the script itself ended.
     pub elapsed: Duration,
+    /// Processes were still there after the script itself ended (r20).
+    pub leftovers: bool,
 }
 
 impl DraftRun {
@@ -176,6 +178,34 @@ pub fn slow_request(runs: &[DraftRun], limit: Duration, private_path: bool) -> S
     }
     s.push_str(&format!("- 上限: {} 秒\n\n", limit.as_secs()));
     s.push_str("決まり:\n");
+    s.push_str(BACKGROUND_RULE);
+    if private_path {
+        s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
+    }
+    s
+}
+
+/// Which runs before placing left processes behind, in one line (for the
+/// watch output and the stuck notice).
+pub fn leftover_one_line(runs: &[DraftRun]) -> String {
+    let which: Vec<String> =
+        runs.iter().enumerate().filter(|(_, r)| r.leftovers).map(|(i, _)| format!("{} 回目", i + 1)).collect();
+    format!("スクリプト本体が終わったあとも裏にプロセスが残っていた（{}。Kantoku が止めた）", which.join("・"))
+}
+
+/// The section added to the prompt when a run before placing left processes
+/// behind after the script itself ended (r20).
+pub fn leftover_request(runs: &[DraftRun], private_path: bool) -> String {
+    let mut s = String::from(
+        "前に書いたスクリプトは、置く前にモデルなしで走らせたところ、時間は上限の中でしたが、スクリプト本体が終わったあとに裏にプロセスが残っていたため、使っていません（置いていません）。\n\
+         残っていたプロセスは Kantoku が止めました。裏で動かしたものを本体の終わりまでに全部止めるように直したスクリプトを、もう一度同じ場所に書き直してください。手順を踏み直す必要はありません。\n\n\
+         置く前に走らせた結果:\n",
+    );
+    for (i, r) in runs.iter().enumerate() {
+        let left = if r.leftovers { "本体が終わったあとに裏にプロセスが残っていた" } else { "裏に残ったプロセスは無かった" };
+        s.push_str(&format!("- {} 回目: {left}（{}、{}）\n", i + 1, secs_ja(r.elapsed), r.render()));
+    }
+    s.push_str("\n決まり:\n");
     s.push_str(BACKGROUND_RULE);
     if private_path {
         s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
@@ -339,8 +369,19 @@ mod tests {
     }
 
     #[test]
+    fn leftover_request_says_processes_were_left_and_has_the_rules() {
+        let run = |left| DraftRun { exit_code: Some(0), last_line: "ok".into(), elapsed: Duration::from_millis(30), leftovers: left };
+        let runs = [run(true), run(false)];
+        let r = leftover_request(&runs, false);
+        assert!(r.lines().any(|l| l.contains("裏にプロセスが残っていた") && !l.contains("スクリプトの終わりまでに全部止める")), "{r}");
+        assert!(r.contains("スクリプトの終わりまでに全部止める"), "{r}");
+        assert!(r.contains("見張り番"), "{r}");
+        assert_eq!(leftover_one_line(&runs), "スクリプト本体が終わったあとも裏にプロセスが残っていた（1 回目。Kantoku が止めた）");
+    }
+
+    #[test]
     fn slow_request_has_the_times_the_limit_and_the_rules() {
-        let run = |ms| DraftRun { exit_code: Some(0), last_line: "ok".into(), elapsed: Duration::from_millis(ms) };
+        let run = |ms| DraftRun { exit_code: Some(0), last_line: "ok".into(), elapsed: Duration::from_millis(ms), leftovers: false };
         let runs = [run(4010), run(4020)];
         let r = slow_request(&runs, Duration::from_secs(2), false);
         for w in ["4.0 秒", "上限: 2 秒", "出力の口", "見張り番", "裏で動かし"] {
