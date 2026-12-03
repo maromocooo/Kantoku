@@ -579,6 +579,7 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
                 for n in &v.not_verified {
                     let _ = writeln!(out, "    {}: 確かめていない — {}", n.scenario, n.reason);
                 }
+                let _ = writeln!(out, "    {}", v.real_model_line());
             } else if report.verdict == WatchVerdict::Failed {
                 if let Some(d) = &report.details {
                     for line in d.lines() {

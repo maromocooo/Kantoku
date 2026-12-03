@@ -141,6 +141,9 @@ pub enum RewriteReason {
     Rerun,
     /// A run before placing took longer than the time limit before placing.
     Slow,
+    /// A run before placing left processes behind after the script itself
+    /// ended.
+    Leftover,
 }
 
 impl RewriteReason {
@@ -150,6 +153,7 @@ impl RewriteReason {
             RewriteReason::Lint => "検査に通らなかった",
             RewriteReason::Rerun => "続けて 2 回走らせた結果が同じにならなかった",
             RewriteReason::Slow => "置く前に走らせたときにかかった時間が上限を超えた",
+            RewriteReason::Leftover => "置く前に走らせたときにスクリプト本体が終わったあとも裏にプロセスが残った",
         }
     }
 }
@@ -227,6 +231,22 @@ pub struct VerifySummary {
     /// Stuck notices raised for checks that keep failing (one line each).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck_notices: Vec<String>,
+    /// Re-run scripts of the watched scenarios that carry the mark of a script
+    /// calling a real model (r21; only counted, never judged).
+    #[serde(default)]
+    pub real_model_scripts: usize,
+}
+
+impl VerifySummary {
+    /// The line about [`VerifySummary::real_model_scripts`] shown at the end
+    /// of the watch output.
+    pub fn real_model_line(&self) -> String {
+        format!(
+            "本物のモデルを呼ぶ印（`{}`）の付いた再実行用スクリプト: {} 個（見張ったシナリオの分。続けて 2 回ではなく 1 回だけ走らせる）",
+            super::limits::REAL_MODEL_MARK,
+            self.real_model_scripts
+        )
+    }
 }
 
 /// A rehearsal the watch ran as its post-processing step.

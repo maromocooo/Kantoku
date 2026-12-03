@@ -425,6 +425,10 @@ pub struct ProcessOutput {
     pub stderr: String,
     pub timed_out: bool,
     pub duration_ms: u64,
+    /// With [`CommandSpec::kill_leftovers`]: processes of the group were still
+    /// there when the program itself ended (they were killed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leftovers: bool,
 }
 
 impl ProcessOutput {
@@ -628,6 +632,7 @@ fn run_with_policy(
         }
     };
     let body_elapsed = started.elapsed();
+    let leftovers = !timed_out && spec.kill_leftovers && group_alive(child.id());
     if timed_out || spec.kill_leftovers {
         // Grandchildren may still hold the pipes; make sure they are gone.
         kill_group(child.id());
@@ -641,7 +646,29 @@ fn run_with_policy(
         stderr,
         timed_out,
         duration_ms: if spec.kill_leftovers { body_elapsed } else { started.elapsed() }.as_millis() as u64,
+        leftovers,
     })
+}
+
+/// Whether any process of the group `pgid` is still there (the leader has
+/// already been reaped).
+fn group_alive(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .arg("-0")
+            .arg(format!("-{pgid}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
 }
 
 fn kill_group(pid: u32) {
@@ -700,10 +727,19 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "did not wait for the background child");
         assert_eq!(out.exit_code, Some(0));
         assert_eq!(out.stdout.trim(), "done");
+        assert!(out.leftovers, "the background child was reported as left over");
         let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
         std::thread::sleep(Duration::from_millis(100));
         let alive = Command::new("kill").arg("-0").arg(&pid).stderr(Stdio::null()).status().unwrap().success();
         assert!(!alive, "background child {pid} was stopped");
+    }
+
+    #[test]
+    fn no_leftovers_when_the_background_child_was_waited_for() {
+        let spec = CommandSpec::new("sh").arg("-c").arg("sleep 0.1 & wait; echo done").kill_leftovers(true);
+        let out = run(&spec, Duration::from_secs(20)).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.leftovers);
     }
 
     #[test]

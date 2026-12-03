@@ -749,14 +749,46 @@ fn a_script_over_the_per_script_limit_is_stopped_and_failed() {
 }
 
 #[test]
-fn a_background_child_left_running_does_not_hold_the_watch() {
+fn a_background_child_left_running_does_not_hold_the_watch_and_the_draft_is_rewritten() {
     let dir = tempfile::tempdir().unwrap();
     let root = v2_repo(dir.path());
-    let mock = bodies_mock(vec!["set -euo pipefail\nsleep 60 &\necho ok".into()]);
+    let mock = bodies_mock(vec!["set -euo pipefail\nsleep 60 &\necho ok".into(), "set -euo pipefail\necho ok".into()]);
     let started = std::time::Instant::now();
-    let s = tick(&root, CoreWatchRunner::new().with_strong(mock));
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
     assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
-    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("裏にプロセスが残った") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 2);
+    let fb = s1[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("裏にプロセスが残っていた") && fb.contains("スクリプトの終わりまでに全部止める"), "{fb}");
+    let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(!body.contains("sleep"), "{body}");
+}
+
+#[test]
+fn a_script_that_keeps_leaving_processes_behind_is_given_up_and_raised_as_stuck() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let pids = tempfile::tempdir().unwrap();
+    let pid_file = pids.path().join("bg.pids");
+    let mock = bodies_mock(vec![format!("set -euo pipefail\nsleep 60 &\necho \"${{!}}\" >> '{}'\necho ok", pid_file.display())]);
+    let started = std::time::Instant::now();
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_ne!(c.result, CheckResult::Passed, "{c:?}");
+    assert_eq!(c.rewrites_exhausted.as_ref().unwrap().reason, kantoku_core::watch::RewriteReason::Leftover);
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1 + kantoku_core::watch::verify::LINT_REWRITE_LIMIT);
+    assert!(!root.join("daihon/state/scripts/hello/s1-c1.sh").exists());
+    assert_stuck_for(&root, "s1-c1", &["書き直", "裏にプロセスが残った"]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for pid in std::fs::read_to_string(&pid_file).unwrap().lines() {
+        let alive = std::process::Command::new("kill").arg("-0").arg(pid).stderr(std::process::Stdio::null()).status().unwrap().success();
+        assert!(!alive, "background child {pid} was stopped");
+    }
 }
 
 #[test]
