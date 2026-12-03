@@ -1,0 +1,222 @@
+# Linux CI for the headless `kantoku` CLI (no desktop app, no admin rights).
+#
+# Each pass criterion of the `headless-linux` spike is its own step:
+#   p1  build `kantoku-cli` in release mode
+#   p2  run one watch on Daihon's sample script and see `by: script` records appear
+#   p3  `daemon start` -> `daemon status` says it runs (exit 0)
+#   p4  `daemon stop`  -> `daemon status` says it is stopped (exit 3)
+# The Tauri desktop app (`src-tauri`) is not built here: it needs GUI system libraries.
+# On failure, each step prints the end of its output as an error annotation.
+name: CI
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  headless-linux:
+    name: headless kantoku on Linux (build, watch, daemon)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out Kantoku
+        uses: actions/checkout@v7
+
+      - name: Set up Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and git deps
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Prepare helpers and a private daemon state dir
+        run: |
+          # fail_tail TITLE FILE [LINES]: print the end of FILE as one error annotation.
+          cat > "$RUNNER_TEMP/ci-lib.sh" <<'EOF'
+          annot_escape() { sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS = "%0A" } { print }'; }
+          fail_tail() { echo "::error title=$1::$(tail -n "${3:-30}" "$2" | annot_escape)"; }
+          warn_tail() { echo "::warning title=$1::$(tail -n "${3:-30}" "$2" | annot_escape)"; }
+          EOF
+          # Keep every daemon file inside the runner's temp dir (never the default data dir).
+          base="$RUNNER_TEMP/kantoku-daemon"
+          mkdir -p "$base/state"
+          {
+            echo "KANTOKU_DB_PATH=$base/kantoku.db"
+            echo "KANTOKU_STATE_DIR=$base/state"
+            echo "KANTOKU_LAUNCHCTL=none"
+          } >> "$GITHUB_ENV"
+
+      - name: "p1: cargo build -p kantoku-cli --release"
+        id: p1
+        run: |
+          source "$RUNNER_TEMP/ci-lib.sh"
+          log="$RUNNER_TEMP/p1-build.log"
+          if ! cargo build -p kantoku-cli --release 2>&1 | tee "$log"; then
+            fail_tail "p1 not met - cargo build failed" "$log"
+            exit 1
+          fi
+          if [ ! -x target/release/kantoku ]; then
+            echo "::error title=p1 not met::cargo build exited 0 but target/release/kantoku is missing"
+            exit 1
+          fi
+          version="$(target/release/kantoku --version)"
+          echo "::notice title=p1 met::cargo build -p kantoku-cli --release exited 0 and produced target/release/kantoku ($version)"
+
+      - name: Check out the sample script (maromocooo/Daihon, dev)
+        if: ${{ !cancelled() && steps.p1.outcome == 'success' }}
+        uses: actions/checkout@v7
+        with:
+          repository: maromocooo/Daihon
+          ref: dev
+          path: _daihon
+
+      - name: "p2: one watch on the sample script records by: script"
+        if: ${{ !cancelled() && steps.p1.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/ci-lib.sh"
+          kantoku="$GITHUB_WORKSPACE/target/release/kantoku"
+          sample="$RUNNER_TEMP/sample"
+          rm -rf "$sample"
+          cp -R _daihon/examples/v2 "$sample"
+          export PATH="$GITHUB_WORKSPACE/_daihon/examples/sample-project:$PATH"
+          if ! command -v sample-cli >/dev/null; then
+            echo "::error title=p2 not met::sample-cli is not on PATH (the rerun scripts would exit 77)"
+            exit 1
+          fi
+          cd "$sample"
+          git init -q
+          git add -A
+          git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false commit -qm "sample script"
+
+          state=daihon/state/scenarios/session-start.json
+          before="$RUNNER_TEMP/session-start.before.json"
+          cp "$state" "$before"
+          # All records written by a rerun script: current results and their history.
+          count_script='[.checks[] | (.result // empty), ((.history // [])[]) | select(.by == "script")] | length'
+          n_before="$(jq "$count_script" "$before")"
+
+          start="$(date +%s)"
+          log="$RUNNER_TEMP/p2-watch.log"
+          set +e
+          "$kantoku" watch --root . --once --scenario session-start --force --no-model >"$log" 2>&1
+          code=$?
+          set -e
+          cat "$log"
+          echo "watch exit code: $code"
+
+          n_after="$(jq "$count_script" "$state")"
+          # Current results by a script dated by this run.
+          fresh=""
+          while IFS=$'\t' read -r check at st; do
+            [ -n "$check" ] || continue
+            if [ "$(date -d "$at" +%s)" -ge "$start" ]; then
+              fresh="$fresh $check=$st@$at"
+            fi
+          done < <(jq -r '.checks | to_entries[] | select(.value.result.by == "script") | [.key, .value.result.at, .value.result.state] | @tsv' "$state")
+
+          echo "by:script records before=$n_before after=$n_after; fresh results:${fresh:- none}"
+          if cmp -s "$before" "$state" || [ "$n_after" -le "$n_before" ] || [ -z "$fresh" ]; then
+            {
+              echo "watch exit code $code; $state changed: $(cmp -s "$before" "$state" && echo no || echo yes)"
+              echo "by:script records before=$n_before after=$n_after; fresh by:script results:${fresh:- none}"
+              echo "--- end of the watch output ---"
+              tail -n 25 "$log"
+            } > "$RUNNER_TEMP/p2-report.txt"
+            fail_tail "p2 not met" "$RUNNER_TEMP/p2-report.txt" 30
+            exit 1
+          fi
+          if [ "$code" -ne 0 ]; then
+            warn_tail "p2 watch exited $code (records were written)" "$log"
+          fi
+          echo "::notice title=p2 met::watch exit code $code; by:script records in $state: $n_before -> $n_after; fresh results by script:$fresh"
+
+      - name: "p3: daemon start, then daemon status says it runs (exit 0)"
+        id: p3
+        if: ${{ !cancelled() && steps.p1.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/ci-lib.sh"
+          kantoku="$GITHUB_WORKSPACE/target/release/kantoku"
+          report="$RUNNER_TEMP/p3-report.txt"
+          set +e
+          "$kantoku" daemon start >"$RUNNER_TEMP/p3-start.log" 2>&1
+          start_code=$?
+          "$kantoku" daemon status >"$RUNNER_TEMP/p3-status.log" 2>&1
+          status_code=$?
+          set -e
+          {
+            echo "daemon start exit code: $start_code"
+            cat "$RUNNER_TEMP/p3-start.log"
+            echo "daemon status exit code: $status_code"
+            cat "$RUNNER_TEMP/p3-status.log"
+          } > "$report"
+          cat "$report"
+          if [ "$start_code" -ne 0 ] || [ "$status_code" -ne 0 ] || ! grep -q 'デーモン: 稼働中' "$RUNNER_TEMP/p3-status.log"; then
+            if [ -f "$KANTOKU_STATE_DIR/kantokud.log" ]; then
+              { echo "--- end of kantokud.log ---"; tail -n 10 "$KANTOKU_STATE_DIR/kantokud.log"; } >> "$report"
+            fi
+            fail_tail "p3 not met" "$report" 30
+            exit 1
+          fi
+          echo "::notice title=p3 met::daemon start exit $start_code; daemon status exit $status_code: $(head -n 1 "$RUNNER_TEMP/p3-status.log")"
+
+      - name: "p4: daemon stop, then daemon status says it is stopped (exit 3)"
+        if: ${{ !cancelled() && steps.p1.outcome == 'success' }}
+        run: |
+          source "$RUNNER_TEMP/ci-lib.sh"
+          kantoku="$GITHUB_WORKSPACE/target/release/kantoku"
+          report="$RUNNER_TEMP/p4-report.txt"
+          set +e
+          "$kantoku" daemon stop >"$RUNNER_TEMP/p4-stop.log" 2>&1
+          stop_code=$?
+          "$kantoku" daemon status >"$RUNNER_TEMP/p4-status.log" 2>&1
+          status_code=$?
+          set -e
+          {
+            echo "daemon stop exit code: $stop_code"
+            cat "$RUNNER_TEMP/p4-stop.log"
+            echo "daemon status exit code: $status_code"
+            cat "$RUNNER_TEMP/p4-status.log"
+          } > "$report"
+          cat "$report"
+          if [ "$status_code" -ne 3 ] || ! grep -q 'デーモン: 停止中' "$RUNNER_TEMP/p4-status.log"; then
+            fail_tail "p4 not met" "$report" 30
+            exit 1
+          fi
+          if [ "$stop_code" -ne 0 ]; then
+            warn_tail "p4 daemon stop exited $stop_code" "$RUNNER_TEMP/p4-stop.log"
+          fi
+          echo "::notice title=p4 met::daemon stop exit $stop_code; daemon status exit $status_code: $(head -n 1 "$RUNNER_TEMP/p4-status.log")"
+
+      - name: Kill a daemon that is still alive
+        if: always()
+        run: |
+          pidfile="${KANTOKU_STATE_DIR:-/nonexistent}/kantokud.pid"
+          [ -f "$pidfile" ] || { echo "no pid file"; exit 0; }
+          pid="$(tr -dc '0-9' < "$pidfile")"
+          if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+            echo "daemon not running (pid file: ${pid:-empty})"
+            exit 0
+          fi
+          echo "::warning title=daemon left running::killing pid $pid"
+          kill "$pid" || true
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$pid" 2>/dev/null || exit 0
+            sleep 0.5
+          done
+          kill -9 "$pid" || true
