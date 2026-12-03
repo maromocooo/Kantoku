@@ -437,6 +437,39 @@ fn script_guard_notice(
     })
 }
 
+/// 修正ループが動いている印のファイル（リポジトリのルートからの相対パス）。Daihon の
+/// `daihon_core::statelock::KANTOKU_FIX_MARK` と同じ場所にする（Daihon はここのロックで見分ける）。
+pub const FIX_RUNNING_MARK: &str = ".kantoku/fix/running.lock";
+
+/// 修正ループが動いている印（[`FIX_RUNNING_MARK`]）。
+/// OS のファイルロック（`flock`）を持ち、手放すと外して消す。落ちたときも OS がロックを外すので、
+/// 残ったファイルは「動いている」に数えられない。ほかの修正ループが持っているときは何もしない。
+pub struct FixRunningMark {
+    lock: Option<crate::watch::FileLock>,
+}
+
+impl FixRunningMark {
+    pub fn path(root: &Path) -> std::path::PathBuf {
+        root.join(FIX_RUNNING_MARK)
+    }
+
+    pub fn hold(root: &Path) -> FixRunningMark {
+        let _ = crate::watch::ensure_state_dir(&crate::watch::state_dir_for(root));
+        let lock = crate::watch::FileLock::try_acquire(&Self::path(root)).ok().flatten();
+        FixRunningMark { lock }
+    }
+}
+
+impl Drop for FixRunningMark {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            let path = lock.path().to_path_buf();
+            drop(lock);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// 修正ループを回す。`confirm` は起票したタスクを見せて着手してよいか聞く
 /// （`yes` なら呼ばない）。
 pub fn run_fix(
@@ -525,6 +558,9 @@ pub fn run_fix(
     if !opts.yes && !confirm(&task) {
         return Ok(FixOutcome::Declined { task });
     }
+    // 修正ループが動いている印（開発役が動いていて見張りのロックを持っていないあいだも含めて、終えるまで持つ）。
+    // Daihon は人の記録を付けた時点でこの印を見て、ページの「前回見たときからの変更」に印を付ける。
+    let _running = FixRunningMark::hold(root);
     let targets: Vec<String> = task.failed.iter().map(|f| f.id.clone()).collect();
     // 原本の場所は開発役を動かす前に読む（開発役が設定を変えても見逃さない）。
     let originals_dirs = original_dirs(root)?;
@@ -773,5 +809,23 @@ impl FixTask {
             o.push_str(&format!("  落ちたチェック {}: {}\n    理由: {}\n", f.id, f.operation, f.reason));
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod running_mark_tests {
+    use super::*;
+
+    #[test]
+    fn mark_is_held_while_running_and_removed_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = FixRunningMark::path(dir.path());
+        {
+            let _m = FixRunningMark::hold(dir.path());
+            assert!(path.is_file());
+            assert!(crate::watch::lock::holder(&path).is_some(), "動いているあいだはロックを持つ");
+            assert!(dir.path().join(".kantoku/.gitignore").is_file());
+        }
+        assert!(!path.exists(), "終えたら消す");
     }
 }

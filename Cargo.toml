@@ -7,3 +7,7 @@ default-members = ["src-tauri", "crates/*"]
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# 一時的: Daihon の未 merge の変更（チェックの補助行 title・steps・ok）を手元の作業コピーから使う。Daihon を merge したらこの節を消す。
+[patch."https://github.com/maromocooo/Daihon"]
+daihon-core = { path = "../Daihon/crates/daihon-core" }
