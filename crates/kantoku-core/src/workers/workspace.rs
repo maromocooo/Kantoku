@@ -120,18 +120,43 @@ fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Entry>) {
     }
 }
 
+/// Nesting limit for git submodules / nested repositories.
+const MAX_SUBMODULE_DEPTH: usize = 8;
+
+/// Dirty files of the git repository `dir` (paths prefixed with `prefix`).
+/// A dirty entry that is itself a git repository (a submodule, or a nested
+/// repository) is expanded into the dirty files inside it, so a run that
+/// edits a file in a submodule is attributed that file, not just the
+/// submodule's folder (`git status` of the parent shows only ` M tool`).
+fn git_entries(dir: &Path, prefix: &str, depth: usize, out: &mut BTreeMap<String, Entry>) -> Option<()> {
+    let items = git_status(dir)?;
+    for (status, p) in items {
+        let rel = p.trim_end_matches('/');
+        let full = format!("{prefix}{rel}");
+        if ignored(&full) || ignored(rel) {
+            continue;
+        }
+        let path = dir.join(rel);
+        if depth < MAX_SUBMODULE_DEPTH && path.is_dir() && path.join(".git").exists() {
+            let before = out.len();
+            if git_entries(&path, &format!("{full}/"), depth + 1, out).is_some() && out.len() > before {
+                continue;
+            }
+            // Only the recorded commit moved (or the inner status failed): keep the folder entry.
+        }
+        let hash = hash_file(&path);
+        out.insert(full, Entry { hash, status });
+    }
+    Some(())
+}
+
 /// Capture the current state of `dir`.
 pub fn capture(dir: &Path) -> WorkspaceSnapshot {
-    if let Some(items) = is_git_repo(dir).then(|| git_status(dir)).flatten() {
-        let entries = items
-            .into_iter()
-            .filter(|(_, p)| !ignored(p))
-            .map(|(status, p)| {
-                let hash = hash_file(&dir.join(&p));
-                (p, Entry { hash, status })
-            })
-            .collect();
-        return WorkspaceSnapshot { entries, git: true };
+    if is_git_repo(dir) {
+        let mut entries = BTreeMap::new();
+        if git_entries(dir, "", 0, &mut entries).is_some() {
+            return WorkspaceSnapshot { entries, git: true };
+        }
     }
     let mut entries = BTreeMap::new();
     walk(dir, "", &mut entries);
@@ -294,5 +319,42 @@ mod tests {
         let d = diff(&before, &after, dir.path());
         let got: Vec<_> = d.iter().map(|c| (c.path.as_str(), c.change)).collect();
         assert_eq!(got, [("b.txt", FileChange::Modified), ("c.txt", FileChange::Added)]);
+    }
+
+    #[test]
+    fn git_diff_sees_files_inside_a_submodule() {
+        let base = tempfile::tempdir().unwrap();
+        let tool = base.path().join("tool-src");
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(tool.join("examples")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{:?}", String::from_utf8_lossy(&ok.stderr));
+        };
+        std::fs::write(tool.join("examples/sample-cli"), "#!/bin/sh\n").unwrap();
+        git(&tool, &["init", "-q"]);
+        git(&tool, &["add", "-A"]);
+        git(&tool, &["commit", "-qm", "base"]);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["submodule", "add", "-q", tool.to_str().unwrap(), "tool"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let before = capture(&repo);
+        assert!(before.paths().next().is_none(), "clean: {:?}", before.paths().collect::<Vec<_>>());
+        std::fs::write(repo.join("tool/examples/sample-cli"), "#!/bin/sh\n# added\n").unwrap();
+        std::fs::write(repo.join("tool/examples/new.txt"), "n").unwrap();
+        let after = capture(&repo);
+        let d = diff(&before, &after, &repo);
+        let got: Vec<_> = d.iter().map(|c| (c.path.as_str(), c.change)).collect();
+        assert_eq!(
+            got,
+            [("tool/examples/new.txt", FileChange::Added), ("tool/examples/sample-cli", FileChange::Modified)]
+        );
     }
 }

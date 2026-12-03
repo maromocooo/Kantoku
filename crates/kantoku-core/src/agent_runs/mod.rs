@@ -61,16 +61,21 @@ pub fn script_changes(root: &Path, result: &WorkerRunResult) -> Vec<String> {
     crate::orchestrator::script_guard::script_paths_in(root, &changed)
 }
 
-/// 原本の場所を決めるファイル（`<リポジトリ>/.kantoku/guard.json`）。
+/// 原本の場所を決めるファイル。リポジトリのルートの `.kantoku-guard.json`（git で追跡して
+/// clone した先にも渡す置き場所）と、手元だけの `<リポジトリ>/.kantoku/guard.json`
+/// （`.kantoku/` を git で追跡しないリポジトリでは clone に渡らない）。
 ///
 /// ```json
 /// { "original_dirs": ["testbed"] }
 /// ```
 ///
-/// `original_dirs` はリポジトリのルートからの相対パス（フォルダでもファイルでもよい）。
-/// 道具のリポジトリにある試験台・見本の原本の場所で、修正ループの開発役がここを変えた
-/// 試行は失格になる。どこが原本の場所にあたるかはプロダクトごとに違うので、
-/// プロダクトごとにこのファイルで 1 か所に決める。ないときは原本の場所はない。
+/// `original_dirs` はリポジトリのルートからの相対パス（フォルダでもファイルでもよい。
+/// git のサブモジュールの中でもよい）。道具のリポジトリにある試験台・見本の原本の場所で、
+/// 修正ループの開発役がここを変えた試行は失格になる。どこが原本の場所にあたるかは
+/// プロダクトごとに違うので、プロダクトごとにこのファイルで決める。両方あれば合わせて使う。
+/// どちらもないときは原本の場所はない。
+pub const TRACKED_GUARD_FILE: &str = ".kantoku-guard.json";
+/// 手元だけの原本の場所の設定（`.kantoku/` の中のファイル名）。
 pub const GUARD_FILE: &str = "guard.json";
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -82,20 +87,23 @@ struct GuardConfig {
 /// 原本の場所（ルートからの相対パス。`./` と末尾の `/` は外す）。
 /// 設定ファイルが読めないときは `Err`（黙って見逃さない）。
 pub fn original_dirs(root: &Path) -> Result<Vec<String>, String> {
-    let path = crate::watch::state_dir_for(root).join(GUARD_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("原本の場所の設定を読めません（{}/{GUARD_FILE}）: {e}", crate::watch::STATE_DIR_NAME)),
-    };
-    let cfg: GuardConfig = serde_json::from_str(&text)
-        .map_err(|e| format!("原本の場所の設定が読めません（{}/{GUARD_FILE}）: {e}", crate::watch::STATE_DIR_NAME))?;
-    Ok(cfg
-        .original_dirs
-        .iter()
-        .map(|d| normalize_rel(d))
-        .filter(|d| !d.is_empty() && d != ".")
-        .collect())
+    let local = format!("{}/{GUARD_FILE}", crate::watch::STATE_DIR_NAME);
+    let mut out: Vec<String> = Vec::new();
+    for rel in [TRACKED_GUARD_FILE, local.as_str()] {
+        let text = match std::fs::read_to_string(root.join(rel)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("原本の場所の設定を読めません（{rel}）: {e}")),
+        };
+        let cfg: GuardConfig =
+            serde_json::from_str(&text).map_err(|e| format!("原本の場所の設定が読めません（{rel}）: {e}"))?;
+        for d in cfg.original_dirs.iter().map(|d| normalize_rel(d)) {
+            if !d.is_empty() && d != "." && !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn normalize_rel(p: &str) -> String {
@@ -210,6 +218,18 @@ mod tests {
         assert_eq!(original_paths_in(&dirs, &changed), vec!["testbed/sample-cli", "examples/a.sh"]);
         std::fs::write(dir.path().join(".kantoku/guard.json"), "{").unwrap();
         assert!(original_dirs(dir.path()).is_err(), "読めない設定は黙って見逃さない");
+    }
+
+    #[test]
+    fn original_dirs_also_come_from_the_tracked_guard_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".kantoku-guard.json"), r#"{"original_dirs": ["tool/examples/"]}"#).unwrap();
+        assert_eq!(original_dirs(dir.path()).unwrap(), vec!["tool/examples"], "git で追跡するファイルだけでも決まる");
+        std::fs::create_dir_all(dir.path().join(".kantoku")).unwrap();
+        std::fs::write(dir.path().join(".kantoku/guard.json"), r#"{"original_dirs": ["testbed", "tool/examples"]}"#).unwrap();
+        assert_eq!(original_dirs(dir.path()).unwrap(), vec!["tool/examples", "testbed"], "両方あれば合わせる");
+        std::fs::write(dir.path().join(".kantoku-guard.json"), "[").unwrap();
+        assert!(original_dirs(dir.path()).is_err());
     }
 
     #[test]
