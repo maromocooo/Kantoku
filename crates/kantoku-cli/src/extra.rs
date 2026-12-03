@@ -216,6 +216,8 @@ fn run_manual(a: &ManualArgs, out: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
     let project = notice::open_project(&root)?;
     let list = manual::build(&project);
+    // 修正ループの順番待ち（人の確認には数えない。空なら何も出さない）。
+    let queued = kantoku_core::agent_runs::recheck::fix_queue(&project).len();
     let outcome = if a.notify {
         Some(manual::notify_for_root(&root, &list)?)
     } else {
@@ -226,10 +228,16 @@ fn run_manual(a: &ManualArgs, out: &mut dyn Write) -> CmdResult {
         if let Some(o) = &outcome {
             v["notify"] = serde_json::to_value(o).unwrap_or_default();
         }
+        if queued > 0 {
+            v["fix_queue"] = serde_json::json!(queued);
+        }
         print_json(out, &v);
         return Ok(EXIT_OK);
     }
     let _ = write!(out, "{}", list.render_text());
+    if queued > 0 {
+        let _ = writeln!(out, "\n修正ループの順番待ち: {queued} 件（開発役が直すもの。kantoku fix --root {} --queue で見る）", a.root.display());
+    }
     if let Some(o) = outcome {
         let line = match o {
             manual::NotifyOutcome::Sent { location } => format!("知らせを出しました: {location}"),

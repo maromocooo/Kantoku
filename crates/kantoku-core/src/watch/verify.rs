@@ -298,11 +298,20 @@ impl CoreWatchRunner {
                 ..Default::default()
             },
         };
-        let targets = run.select(&project, req.scenario)?;
+        let targets = run.select(&project, req.scenario, req.ignore_dependencies)?;
         for sid in &targets {
             run.verify_scenario(&mut project, sid);
         }
         run.after_checks(&mut project, &targets);
+        // 修正ループの順番待ちから、落ちていたチェックがどれも落ちていなくなったシナリオを消す。
+        match project.prune_fix_queue() {
+            Ok(removed) => {
+                for sid in removed {
+                    (req.progress)(&format!("修正ループの順番待ちから {sid} を外しました（落ちていたチェックが落ちていない）"));
+                }
+            }
+            Err(e) => notes.push(format!("修正ループの順番待ちを書けませんでした: {e}")),
+        }
         if let Err(e) = run.repairs.save(req.state_dir) {
             notes.push(format!("スクリプトの作り直しの記録を書けませんでした: {e}"));
         }
@@ -446,7 +455,8 @@ impl Run<'_> {
 
     /// Scenarios to verify (in list order). A scenario named with
     /// `--scenario` that cannot be worked on is reported, not verified.
-    fn select(&mut self, project: &Project, only: Option<&str>) -> Result<Vec<String>, String> {
+    /// `ignore_dependencies`: verify scenarios whose dependencies are not met too.
+    fn select(&mut self, project: &Project, only: Option<&str>, ignore_dependencies: bool) -> Result<Vec<String>, String> {
         let report = daihon_core::status_report(&project.script);
         if let Some(id) = only {
             if project.script.scenario(id).is_none() {
@@ -462,7 +472,7 @@ impl Run<'_> {
                 Some("見送りのシナリオ".to_string())
             } else if view.status == Status::Undetailed {
                 Some("詳細（scenarios/<id>.md）がない".to_string())
-            } else if !view.blocked_by.is_empty() {
+            } else if !ignore_dependencies && !view.blocked_by.is_empty() {
                 Some(format!(
                     "依存が満たされていない: {}",
                     view.blocked_by.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")

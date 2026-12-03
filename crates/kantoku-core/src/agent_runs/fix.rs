@@ -33,6 +33,8 @@ use crate::workers::{run_worker, WorkerRunner, WorkerTask};
 
 /// 試行の上限の既定値。
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// 落ちた理由の 1 行の長さの上限（文字数）。
+pub const FAILED_REASON_MAX: usize = 300;
 
 #[derive(Debug, Clone)]
 pub struct FixOptions {
@@ -63,6 +65,9 @@ pub struct FixTask {
     /// リポジトリからの相対パス。
     pub path: String,
     pub failed: Vec<FailedCheck>,
+    /// 修正ループの順番待ちから選んだときの、入った日時（RFC 3339）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_queue: Option<String>,
     /// タスクの本文（Markdown）。
     #[serde(skip)]
     pub body: String,
@@ -151,26 +156,23 @@ pub fn failed_checks(project: &Project, scenario: &str) -> Vec<FailedCheck> {
         .filter(|c| c.mode.counts_as_auto() && c.status == CheckStatus::Failed)
         .map(|c| {
             let def = defs.iter().find(|(_, d)| d.id == c.id);
-            let ev = c.record.as_ref().map(|r| &r.evidence);
-            let reason = ev
-                .and_then(|e| e.summary.clone().filter(|s| !s.trim().is_empty()))
-                .or_else(|| {
-                    ev.and_then(|e| e.log.as_deref())
-                        .and_then(|l| l.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
-                })
-                .or_else(|| ev.and_then(|e| e.exit_code).map(|c| format!("終了コード {c}")))
-                .unwrap_or_else(|| "理由の記録なし".into());
+            let reason = record_reason(c.record.as_ref());
             let script = project.script_path(scenario, &c.id);
             FailedCheck {
                 id: c.id.clone(),
                 step: def.map(|(t, _)| t.clone()).unwrap_or_default(),
                 operation: def.map(|(_, d)| d.operation.clone()).filter(|o| !o.is_empty()).unwrap_or_else(|| c.text.clone()),
                 expect: def.map(|(_, d)| d.expect.clone()).unwrap_or_default(),
-                reason: one_line(&reason, 300),
+                reason: one_line(&reason, FAILED_REASON_MAX),
                 script: project.abs(&script).is_file().then_some(script),
             }
         })
         .collect()
+}
+
+/// 記録から落ちた理由の 1 行を取り出す（要約、ログの最後の行、終了コードの順）。
+pub(crate) fn record_reason(record: Option<&daihon_core::Record>) -> String {
+    daihon_core::failure_reason(record)
 }
 
 /// タスクを起票する（`<リポジトリ>/.kantoku/tasks/<日時>-<シナリオ><suffix>.md`）。
@@ -202,6 +204,7 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
         summary: ctx.summary,
         path: format!("{}/tasks/{name}", crate::watch::STATE_DIR_NAME),
         failed,
+        from_queue: None,
         body,
     })
 }
@@ -262,7 +265,24 @@ pub fn run_fix(
             return Err(format!("シナリオ `{id}` は台本にありません"));
         }
     }
-    let Some(scenario) = select_failing(&project, opts.scenario.as_deref()) else {
+    // シナリオを指定しないときは、修正ループの順番待ちの一番古いもの（まだ落ちているもの）を先に選ぶ。
+    let from_queue = if opts.scenario.is_none() {
+        daihon_core::fix_queue(&project.script).into_iter().find(|q| select_failing(&project, Some(&q.scenario)).is_some())
+    } else {
+        None
+    };
+    if let Some(q) = &from_queue {
+        progress(&format!(
+            "修正ループの順番待ちから {} を選びました（入った日時: {}）",
+            q.scenario,
+            super::recheck::short_at(&q.at)
+        ));
+    }
+    let picked = match &from_queue {
+        Some(q) => Some(q.scenario.clone()),
+        None => select_failing(&project, opts.scenario.as_deref()),
+    };
+    let Some(scenario) = picked else {
         return Ok(FixOutcome::NothingFailing {
             message: match &opts.scenario {
                 Some(id) => format!("`{id}` に落ちている auto のチェックはありません"),
@@ -273,7 +293,13 @@ pub fn run_fix(
     let started = chrono::Local::now().fixed_offset();
     let stamp = started.format("%Y%m%d-%H%M%S").to_string();
     let max = opts.max_retries.max(1);
-    let mut task = write_task(root, &project, &scenario, &stamp, "", Some(&format!("試行の上限: {max} 回")))?;
+    let queue_note = from_queue
+        .as_ref()
+        .map(|q| format!("。修正ループの順番待ちから選んだ（入った日時: {}）", super::recheck::short_at(&q.at)))
+        .unwrap_or_default();
+    let queued_at = from_queue.as_ref().map(|q| q.at.clone());
+    let mut task = write_task(root, &project, &scenario, &stamp, "", Some(&format!("試行の上限: {max} 回{queue_note}")))?;
+    task.from_queue = queued_at.clone();
     if opts.dry_run {
         return Ok(FixOutcome::Planned { task });
     }
@@ -294,6 +320,7 @@ pub fn run_fix(
                 &format!("-retry{n}"),
                 Some(&format!("試行 {n} / {max}。前回はまだ通らなかった: {prev}")),
             )?;
+            task.from_queue = queued_at.clone();
         }
         progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.name(), task.path));
         let prompt = developer_prompt(&project, &task);
@@ -332,7 +359,10 @@ pub fn run_fix(
             return Ok(FixOutcome::ScriptTouched { scenario, attempts, files: touched, notice });
         }
         progress(&format!("試行 {n}/{max}: 見張りで {scenario} を確かめ直します"));
-        let watcher = Watcher::new(WatchTarget::new(root, Some(scenario.clone())), watch.clone()).skip_unchanged(false);
+        // 担当のシナリオは、依存（ほかのシナリオ）が満たされていなくても確かめる。
+        let watcher = Watcher::new(WatchTarget::new(root, Some(scenario.clone())), watch.clone())
+            .skip_unchanged(false)
+            .ignore_dependencies(true);
         let outcome = watcher.tick(progress).map_err(|e| format!("見張りを回せません: {e}"))?;
         let verify = match &outcome {
             TickOutcome::Ran { report } => report.verify.clone(),
@@ -433,6 +463,9 @@ pub fn run_fix(
 impl FixTask {
     pub fn render_text(&self) -> String {
         let mut o = format!("タスクを起票しました: {}\n  シナリオ: {} — {}\n", self.path, self.scenario, self.summary);
+        if let Some(at) = &self.from_queue {
+            o.push_str(&format!("  修正ループの順番待ちから {} を選びました（入った日時: {}）\n", self.scenario, super::recheck::short_at(at)));
+        }
         for f in &self.failed {
             o.push_str(&format!("  落ちたチェック {}: {}\n    理由: {}\n", f.id, f.operation, f.reason));
         }

@@ -256,6 +256,9 @@ pub struct WatchRequest<'a> {
     pub state_dir: &'a Path,
     /// Live progress lines (CLI prints them, the daemon logs them).
     pub progress: &'a (dyn Fn(&str) + Sync),
+    /// Verify scenarios whose dependencies are not met too (the fix loop:
+    /// its own scenario and the whole-script recheck before merge).
+    pub ignore_dependencies: bool,
 }
 
 /// Runs the watch once. Implementations must be safe to call from the

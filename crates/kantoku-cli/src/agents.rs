@@ -7,6 +7,7 @@
 //! kantoku rehearse --root REPO SCENARIO [--persona ID] [--force] [--json]
 //! kantoku spike run --root REPO [SPIKE] [--force] [--json]
 //! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--no-model] [--json]
+//! kantoku fix --root REPO --queue [--json]
 //! ```
 
 use std::io::Write;
@@ -14,6 +15,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use kantoku_core::agent_runs::fix::{self, FixOptions, FixOutcome};
+use kantoku_core::agent_runs::recheck::{self, Baseline, MergeReport};
 use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
 use kantoku_core::agent_runs::spike::{self, SpikeRunOptions, SpikeRunResult};
 use kantoku_core::notice::stuck::RaiseOutcome;
@@ -64,9 +66,12 @@ pub(crate) struct SpikeRunArgs {
 pub(crate) struct FixArgs {
     #[arg(long, value_name = "DIR")]
     root: PathBuf,
-    /// Scenario to fix (default: the first scenario with a failing auto check).
+    /// Scenario to fix (default: the oldest scenario in the fix queue, else the first scenario with a failing auto check).
     #[arg(long, value_name = "ID")]
     scenario: Option<String>,
+    /// Show the fix queue (scenarios whose checks were already failing before a fix loop) and stop.
+    #[arg(long, conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model"])]
+    queue: bool,
     /// File the task under <ROOT>/.kantoku/tasks/ and stop.
     #[arg(long)]
     dry_run: bool,
@@ -207,6 +212,16 @@ fn developer_role(a: &FixArgs) -> Result<AgentRole, Failure> {
 
 pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
+    if a.queue {
+        let project = kantoku_core::notice::open_project(&root)?;
+        let queue = recheck::fix_queue(&project);
+        if a.json {
+            print_json(out, &serde_json::json!({ "queue": queue }));
+        } else {
+            let _ = write!(out, "{}", recheck::render_queue(&queue));
+        }
+        return Ok(EXIT_OK);
+    }
     let opts = FixOptions {
         scenario: a.scenario.clone(),
         dry_run: a.dry_run,
@@ -234,17 +249,43 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         let _ = write!(out, "{}", task.render_text());
         deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.name()), out)
     };
+    // 修正ループの前に落ちていたチェックを控える（merge の判定で「前から落ちていた」に分ける）。
+    let baseline = Baseline::capture(&kantoku_core::notice::open_project(&root)?);
     let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
+    // 担当のシナリオが通ったら、台本全体をモデルなしで見張り直して merge してよいかを決める。
+    let recheck_runner = deps.runner(&RunnerConfig {
+        no_model: true,
+        rehearse: false,
+    });
+    let merge = recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?;
     if json {
-        print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+        let mut v = serde_json::to_value(&r).unwrap_or_default();
+        if let (Some(m), Some(obj)) = (&merge, v.as_object_mut()) {
+            if let Some(mo) = serde_json::to_value(m).ok().and_then(|x| x.as_object().cloned()) {
+                obj.extend(mo);
+            }
+        }
+        print_json(out, &v);
     } else {
         print_fix(&r, &root, out);
+        if let Some(m) = &merge {
+            let _ = write!(out, "{}", m.render_text());
+        }
     }
-    Ok(match r {
-        FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } | FixOutcome::Resolved { .. } => EXIT_OK,
+    Ok(fix_exit_code(&r, merge.as_ref()))
+}
+
+/// merge してよいときだけ 0（修正ループが開発役を動かさずに終わったときは今までどおり）。
+fn fix_exit_code(r: &FixOutcome, merge: Option<&MergeReport>) -> i32 {
+    match r {
+        FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } => EXIT_OK,
         FixOutcome::Declined { .. } => EXIT_REFUSED,
         FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } => EXIT_FAILED,
-    })
+        FixOutcome::Resolved { .. } => match merge {
+            Some(m) if !m.ok() => EXIT_FAILED,
+            _ => EXIT_OK,
+        },
+    }
 }
 
 fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
