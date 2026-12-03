@@ -496,3 +496,110 @@ fn the_fix_loop_rebuilds_a_script_broken_by_the_new_feature() {
     assert_eq!(record(&root, "s1-c2")["state"], "passed");
     assert!(s1c1(&root).contains(LOOSE));
 }
+
+// --- The model-free check of scripts written by the strong model ------------
+
+/// `x=ok; echo "「$x」"` (bad) or `echo "「${x}」"` (good), built so this file
+/// itself does not carry the bad form literally.
+fn kagi_body(good: bool) -> String {
+    let d = '$';
+    let var = if good { format!("{d}{{x}}") } else { format!("{d}x") };
+    format!("#!/usr/bin/env bash\nset -euo pipefail\nx=ok\necho \"「{var}」\"\n")
+}
+
+/// Writes the bad form for the first `bad` calls per check, then the good one.
+fn lint_mock(bad: usize, purpose: StrongPurpose) -> Arc<MockStrongModel> {
+    let seen = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
+    Arc::new(MockStrongModel::new(move |req| {
+        let n = {
+            let mut m = seen.lock().unwrap();
+            let e = m.entry(req.check.clone()).or_default();
+            *e += 1;
+            *e
+        };
+        assert_eq!(req.purpose, purpose);
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: format!("{} の {n} 回目", req.check),
+            script: Some(kagi_body(n > bad)),
+            cause: (purpose == StrongPurpose::Diagnose).then_some(kantoku_core::watch::strong::FailureCause::Script),
+        })
+    }))
+}
+
+#[test]
+fn a_script_failing_the_lint_is_rewritten_before_it_is_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = lint_mock(1, StrongPurpose::FirstVerify);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("検査に引っかかった") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 2);
+    assert!(s1[0].lint_feedback.is_none());
+    let fb = s1[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains(kagi_body(false).lines().nth(3).unwrap()) && fb.contains("${名前}"), "{fb}");
+    let body = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
+    assert!(body.contains(kagi_body(true).lines().nth(3).unwrap()), "{body}");
+    assert_eq!(s.strong_calls, 4, "two checks, one rewrite each");
+}
+
+#[test]
+fn a_script_that_keeps_failing_the_lint_is_given_up_and_never_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = lint_mock(usize::MAX, StrongPurpose::FirstVerify);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_ne!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("検査に通らなかった") && summary.contains(kagi_body(false).lines().nth(3).unwrap()), "{summary}");
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1 + kantoku_core::watch::verify::LINT_REWRITE_LIMIT);
+    assert!(!root.join("daihon/state/scripts/hello/s1-c1.sh").exists());
+    let state = root.join("daihon/state/scenarios/hello.json");
+    assert!(!state.exists() || state_json(&root)["checks"]["s1-c1"]["result"].is_null(), "nothing recorded");
+}
+
+#[test]
+fn a_diagnosis_rewrite_is_linted_too_and_a_new_reason_is_diagnosed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    tick(&root, CoreWatchRunner::new().with_strong(first_verify_mock()));
+    let script = root.join("daihon/state/scripts/hello/s1-c1.sh");
+    let header: String = std::fs::read_to_string(&script).unwrap().lines().take(3).collect::<Vec<_>>().join("\n");
+
+    // Same exit code, different reason: diagnosed again.
+    let unknown = Arc::new(MockStrongModel::new(|_| {
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Failed,
+            summary: "判断できない".into(),
+            script: None,
+            cause: Some(kantoku_core::watch::strong::FailureCause::Unknown),
+        })
+    }));
+    std::fs::write(&script, format!("{header}\necho 'まだ作っていない' >&2\nexit 1\n")).unwrap();
+    tick(&root, CoreWatchRunner::new().with_strong(unknown.clone()));
+    tick(&root, CoreWatchRunner::new().with_strong(unknown.clone()));
+    assert_eq!(unknown.calls(), 1, "same code and reason: not diagnosed again");
+    std::fs::write(&script, format!("{header}\necho 'x: unbound variable' >&2\nexit 1\n")).unwrap();
+    let s = tick(&root, CoreWatchRunner::new().with_strong(unknown.clone()));
+    assert_eq!(unknown.calls(), 2, "same code, new reason: diagnosed");
+    assert!(unknown.seen()[1].previous_log.as_deref().unwrap().contains("unbound variable"));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Failed);
+
+    // The rewrite from a diagnosis goes through the lint as well.
+    std::fs::write(&script, format!("{header}\necho 'もう一度落とす' >&2\nexit 1\n")).unwrap();
+    let mock = lint_mock(1, StrongPurpose::Diagnose);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    assert!(c.summary.as_deref().unwrap().contains("書き直させた"), "{c:?}");
+    assert_eq!(mock.calls(), 2);
+    let body = std::fs::read_to_string(&script).unwrap();
+    assert!(body.contains(kagi_body(true).lines().nth(3).unwrap()), "{body}");
+}

@@ -25,6 +25,7 @@
 pub mod fingerprint;
 pub mod host;
 pub mod inproc;
+pub mod lint;
 pub mod lock;
 pub mod repair;
 pub mod rerun_only;
