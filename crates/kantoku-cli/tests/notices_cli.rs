@@ -316,6 +316,127 @@ fn foundation_check_appears_once_the_spike_has_a_result() {
     assert_eq!(g["items"][0]["status"], "foundation_pending");
 }
 
+#[test]
+fn foundation_manual_check_is_listed_once_when_it_is_ready_as_a_manual_check() {
+    let (_d, root) = sample_repo();
+    // done-notify の s1-c1（[manual] [foundation]）から、試作での土台確認の記録を外す。
+    let path = root.join("daihon/state/scenarios/done-notify.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["checks"].as_object_mut().unwrap().remove("s1-c1");
+    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+    let out = run_ok(&["manual", "--root", s(&root)]);
+    let sec: String = out
+        .split("\n■ ")
+        .find(|g| g.starts_with("done-notify:"))
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_string();
+    assert_eq!(sec.matches("  - s1-c1 ").count(), 1, "{sec}");
+    assert!(sec.contains("s1-c1 [人の確認・土台の確認も兼ねる"), "{sec}");
+    assert!(sec.contains("daihon check done-notify s1-c1 --pass"), "{sec}");
+    assert!(!sec.contains("s1-c1 --foundation"), "{sec}");
+    let j = json(&["manual", "--root", s(&root), "--json"]);
+    let g = j["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["scenario"] == "done-notify")
+        .unwrap();
+    let items: Vec<&serde_json::Value> = g["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["check"] == "s1-c1")
+        .collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kind"], "manual");
+    assert_eq!(items[0]["also_foundation"], true);
+
+    // 製品で通した記録（daihon check … --pass が書く、結果と製品での土台確認）があれば、
+    // リストから消える。
+    let mut p = Project::open(&root).unwrap();
+    p.record_check(
+        "done-notify",
+        "s1-c1",
+        CheckRecord::new(RecordState::Passed, By::Human).actor("owner"),
+    )
+    .unwrap();
+    p.record_foundation(
+        "done-notify",
+        "s1-c1",
+        RecordState::Passed,
+        Some("owner".into()),
+        None,
+        Evidence {
+            target: Some("product".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out = run_ok(&["manual", "--root", s(&root)]);
+    assert!(!out.contains("s1-c1"), "{out}");
+}
+
+#[test]
+fn conditional_spike_is_listed_apart_from_manual_checks_until_raised() {
+    let (_d, root) = sample_repo();
+    let out = run_ok(&["manual", "--root", s(&root)]);
+    let head: usize = out
+        .lines()
+        .next()
+        .and_then(|l| l.split('（').nth(1))
+        .and_then(|l| l.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{out}"));
+    let items = out.lines().filter(|l| l.starts_with("  - s")).count();
+    assert_eq!(head, items, "{out}");
+    let sec = out
+        .split("\n条件つき可の先行調査")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(sec.contains("notify-permission"), "{sec}");
+    assert!(sec.contains("端末アプリごとに 1 回ずつ通知の許可が要る"), "{sec}");
+    assert!(
+        sec.contains("daihon check spike notify-permission --go --reason '<根拠>'"),
+        "{sec}"
+    );
+    let j = json(&["manual", "--root", s(&root), "--json"]);
+    assert_eq!(j["spikes"][0]["spike"], "notify-permission");
+
+    // 補助行 spike でつないだ人の確認がまだなら、その項目に「この 1 回で済むもの」として添える。
+    let md = root.join("daihon/scenarios/done-notify.md");
+    let text = std::fs::read_to_string(&md).unwrap();
+    std::fs::write(
+        &md,
+        text.replacen(
+            "  - covers: r1\n",
+            "  - covers: r1\n  - spike: notify-permission\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let path = root.join("daihon/state/scenarios/done-notify.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["checks"].as_object_mut().unwrap().remove("s1-c1");
+    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let out = run_ok(&["manual", "--root", s(&root)]);
+    assert!(!out.contains("条件つき可の先行調査"), "{out}");
+    assert!(out.contains("この 1 回で済むもの: 土台の確認 / 先行調査 notify-permission"), "{out}");
+
+    // 人が通すと先行調査も可に上がり、どちらも出なくなる。
+    let mut p = Project::open(&root).unwrap();
+    p.record_check(
+        "done-notify",
+        "s1-c1",
+        CheckRecord::new(RecordState::Passed, By::Human).actor("owner"),
+    )
+    .unwrap();
+    let out = run_ok(&["manual", "--root", s(&root)]);
+    assert!(!out.contains("notify-permission") && !out.contains("s1-c1"), "{out}");
+}
+
 fn side(check: &str, by: By, at: &str, summary: Option<&str>) -> GapSide {
     GapSide {
         check: check.into(),
