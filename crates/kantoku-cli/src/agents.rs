@@ -257,7 +257,12 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         no_model: true,
         rehearse: false,
     });
-    let merge = recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?;
+    // --dry-run で落ちたチェックがないときは記録を変えない（見張り直さない）。
+    let merge = if a.dry_run && matches!(r, FixOutcome::NothingFailing { .. }) {
+        None
+    } else {
+        recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?
+    };
     if json {
         let mut v = serde_json::to_value(&r).unwrap_or_default();
         if let (Some(m), Some(obj)) = (&merge, v.as_object_mut()) {
@@ -275,13 +280,13 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     Ok(fix_exit_code(&r, merge.as_ref()))
 }
 
-/// merge してよいときだけ 0（修正ループが開発役を動かさずに終わったときは今までどおり）。
+/// merge してよいときだけ 0（起票だけ・断られたときは今までどおり）。
 fn fix_exit_code(r: &FixOutcome, merge: Option<&MergeReport>) -> i32 {
     match r {
-        FixOutcome::NothingFailing { .. } | FixOutcome::Planned { .. } => EXIT_OK,
+        FixOutcome::Planned { .. } => EXIT_OK,
         FixOutcome::Declined { .. } => EXIT_REFUSED,
         FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } => EXIT_FAILED,
-        FixOutcome::Resolved { .. } => match merge {
+        FixOutcome::NothingFailing { .. } | FixOutcome::Resolved { .. } => match merge {
             Some(m) if !m.ok() => EXIT_FAILED,
             _ => EXIT_OK,
         },
@@ -305,7 +310,7 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
         }
     };
     match r {
-        FixOutcome::NothingFailing { message } => {
+        FixOutcome::NothingFailing { message, .. } => {
             let _ = writeln!(out, "{message}");
         }
         FixOutcome::Planned { task } => {

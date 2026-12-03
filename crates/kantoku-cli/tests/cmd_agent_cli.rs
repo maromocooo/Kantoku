@@ -248,6 +248,11 @@ fn the_fix_loop_rebuilds_a_too_strict_script_with_a_fake_strong_model() {
 /// `hello` (fails), `bye/s1-c1` wants bye.txt (passes), `third/s1-c1` wants
 /// third.txt (fails before any fix loop).
 fn recheck_repo(sb: &Sandbox) -> PathBuf {
+    recheck_repo_with(sb, "", "test -f bye.txt")
+}
+
+/// [`recheck_repo`] with extra lines after `third`'s step 1 and a custom body for `bye/s1-c1.sh`.
+fn recheck_repo_with(sb: &Sandbox, third_extra: &str, bye_body: &str) -> PathBuf {
     let root = hello_repo(sb);
     std::fs::write(
         root.join("daihon/scenarios.md"),
@@ -257,13 +262,16 @@ fn recheck_repo(sb: &Sandbox) -> PathBuf {
     for (id, file) in [("bye", "bye.txt"), ("third", "third.txt")] {
         std::fs::write(
             root.join(format!("daihon/scenarios/{id}.md")),
-            format!("---\nid: {id}\n---\n\n## 概要\n{id}。\n\n## 要件\n- r1: ある\n\n## ステップ\n\n### Step 1: 見る\n- [auto] s1-c1: `test -f {file}` を実行する → 終了コード 0\n  - covers: r1\n"),
+            format!(
+                "---\nid: {id}\n---\n\n## 概要\n{id}。\n\n## 要件\n- r1: ある\n\n## ステップ\n\n### Step 1: 見る\n- [auto] s1-c1: `test -f {file}` を実行する → 終了コード 0\n  - covers: r1\n{}",
+                if id == "third" { third_extra } else { "" }
+            ),
         )
         .unwrap();
     }
     std::fs::write(root.join("bye.txt"), "bye\n").unwrap();
     let project = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();
-    for (id, body) in [("hello", "test \"$(cat greeting.txt)\" = hello"), ("bye", "test -f bye.txt"), ("third", "test -f third.txt")] {
+    for (id, body) in [("hello", "test \"$(cat greeting.txt)\" = hello"), ("bye", bye_body), ("third", "test -f third.txt")] {
         let hash = project.script.scenario(id).unwrap().check("s1-c1").unwrap().def_hash.clone();
         let script = root.join(format!("daihon/state/scripts/{id}/s1-c1.sh"));
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
@@ -323,6 +331,28 @@ fn the_fix_loop_rechecks_the_whole_script_and_says_whether_to_merge() {
     assert!(text.contains("修正ループのあいだに落ちるようになったチェック: 無し"), "{text}");
     assert!(text.contains("前から落ちていたチェック（1 件") && text.contains("- third/s1-c1: "), "{text}");
     assert!(text.trim_end().lines().last().unwrap().contains("merge してよい"), "{text}");
+
+    // 2b. The same loop again: hello has nothing failing now, but the whole script is still
+    // rechecked and the verdict is given (also in --json).
+    commit_all(&root);
+    let again = |extra: &[&str]| {
+        let mut args = vec!["fix", "--root", root.to_str().unwrap(), "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1"];
+        args.extend_from_slice(extra);
+        sb.cmd().env("KANTOKU_WORKER", format!("cmd:{}", dev.display())).args(args).output().unwrap()
+    };
+    let out = again(&["--json"]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["outcome"], "nothing_failing", "{v}");
+    assert_eq!(v["rechecked"], true, "{v}");
+    assert_eq!(v["merge"], "ok", "{v}");
+    assert_eq!(v["already_failed"], serde_json::json!(["third/s1-c1"]), "{v}");
+    // --dry-run with nothing failing does not recheck (records stay as they are).
+    let before = std::fs::read_to_string(root.join("daihon/state/scenarios/bye.json")).unwrap();
+    let out = again(&["--dry-run"]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    assert!(!stdout(&out).contains("台本全体をモデルなしで見張り直しました"), "{}", stdout(&out));
+    assert_eq!(std::fs::read_to_string(root.join("daihon/state/scenarios/bye.json")).unwrap(), before);
 
     // 3. The developer does nothing: hello does not pass, nothing else is rechecked.
     let sb = Sandbox::new();
@@ -447,4 +477,61 @@ fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(e.path(), dest).unwrap();
         }
     }
+}
+
+#[test]
+fn a_human_record_made_during_the_fix_loop_does_not_block_merge_and_is_kept() {
+    // `bye/s1-c1.sh` stands in for a person: after the developer has left `dev-done`, the
+    // first time it runs (in the whole-script recheck) it puts a human "failed" record on the
+    // manual check `third/s1-c2` from outside the watcher, like `daihon check` from the page.
+    let sb = Sandbox::new();
+    let human_json = sb.dir.path().join("human-third.json");
+    let marked = sb.dir.path().join("human-marked");
+    let bye_body = format!(
+        "if [ -f dev-done ] && [ ! -f '{m}' ]; then touch '{m}'; cp '{h}' daihon/state/scenarios/third.json; fi\ntest -f bye.txt",
+        m = marked.display(),
+        h = human_json.display()
+    );
+    let root = recheck_repo_with(&sb, "- [manual] s1-c2: 画面を見る → 文字が読める\n  - covers: r1\n", &bye_body);
+    let project = kantoku_core::notice::daihon_core::Project::open(&root).unwrap();
+    let hash = project.script.scenario("third").unwrap().check("s1-c2").unwrap().def_hash.clone();
+    let mut third = read_json(&root.join("daihon/state/scenarios/third.json"));
+    third["checks"]["s1-c2"] = serde_json::json!({
+        "result": {"state": "failed", "by": "human", "actor": "owner", "at": "2026-12-03T10:00:00+09:00",
+                   "def_hash": hash, "evidence": {"summary": "本文の文字が小さい"}}
+    });
+    std::fs::write(&human_json, serde_json::to_string_pretty(&third).unwrap()).unwrap();
+
+    let dev = sb.dir.path().join("fake-dev.sh");
+    write_script(&dev, "#!/bin/sh\ncat > /dev/null\necho hello > greeting.txt\ntouch dev-done\n");
+    let fix = |extra: &[&str]| {
+        let mut args = vec!["fix", "--root", root.to_str().unwrap(), "--scenario", "hello", "--yes", "--no-model", "--max-retries", "1"];
+        args.extend_from_slice(extra);
+        sb.cmd().env("KANTOKU_WORKER", format!("cmd:{}", dev.display())).args(args).output().unwrap()
+    };
+    let out = fix(&[]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    assert!(marked.exists(), "the stand-in person did not run: {}", stdout(&out));
+    let text = stdout(&out);
+    assert!(text.contains("修正ループのあいだに落ちるようになったチェック: 無し"), "{text}");
+    let human = text.find("修正ループのあいだに人が記録したもの（1 件").expect(&text);
+    assert!(text[human..].contains("- third/s1-c2: 本文の文字が小さい"), "{text}");
+    let already = text.find("前から落ちていたチェック（1 件").expect(&text);
+    assert!(!text[already..human].contains("third/s1-c2"), "{text}");
+    assert!(text.trim_end().lines().last().unwrap().contains("merge してよい"), "{text}");
+    // The person's record survives the recheck's own writes to third.json.
+    let st = read_json(&root.join("daihon/state/scenarios/third.json"));
+    assert_eq!(st["checks"]["s1-c2"]["result"]["by"], "human", "{st}");
+    assert_eq!(st["checks"]["s1-c1"]["result"]["by"], "script", "{st}");
+
+    // A second loop: the human record is now from before the loop, so it counts as failing before.
+    std::fs::write(root.join("greeting.txt"), "hi\n").unwrap();
+    sb.cmd().args(["watch", "--root", root.to_str().unwrap(), "--once", "--scenario", "hello", "--no-model", "--force"]).output().unwrap();
+    commit_all(&root);
+    let out = fix(&["--json"]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}{}", stdout(&out), stderr(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["newly_failed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["human_recorded"], serde_json::json!([]), "{v}");
+    assert_eq!(v["already_failed"], serde_json::json!(["third/s1-c1", "third/s1-c2"]), "{v}");
 }
