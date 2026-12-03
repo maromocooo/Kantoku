@@ -327,6 +327,9 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    /// Environment variables not to pass on from this process (e.g. the developer's mark).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
     pub stdin: Option<String>,
 }
 
@@ -337,6 +340,7 @@ impl CommandSpec {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_remove: Vec::new(),
             stdin: None,
         }
     }
@@ -362,6 +366,15 @@ impl CommandSpec {
 
     pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.env.insert(k.into(), v.into());
+        self
+    }
+
+    /// Do not pass `k` on from this process's environment (an explicit `env` still wins).
+    pub fn env_remove(mut self, k: impl Into<String>) -> Self {
+        let k = k.into();
+        if !self.env_remove.contains(&k) {
+            self.env_remove.push(k);
+        }
         self
     }
 
@@ -493,6 +506,9 @@ fn run_with_policy(
         .env("PATH", effective_path);
     if let Some(dir) = &spec.cwd {
         cmd.current_dir(dir);
+    }
+    for k in &spec.env_remove {
+        cmd.env_remove(k);
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);

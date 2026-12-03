@@ -301,6 +301,7 @@ pub fn rehearse(root: &Path, runner: &dyn WorkerRunner, opts: &RehearseOptions) 
             prompt: prompt.clone(),
             workdir: root.to_path_buf(),
             timeout: opts.timeout,
+            env: Vec::new(),
         },
     );
     if let Some(e) = run_failure("Yakusha", &result) {

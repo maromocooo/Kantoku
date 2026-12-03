@@ -26,6 +26,14 @@ pub use runner::{
 
 use serde::{Deserialize, Serialize};
 
+/// 修正ループの開発役のプロセスに付ける目印（環境変数）。Daihon は、この変数が空でない
+/// 環境から打った `daihon check`・`daihon approve` と、この環境で出したページ
+/// （`daihon view --serve`）の記録を断る（開発役からは人の記録ができない）。
+/// 見張りが走らせる再実行用スクリプトには付けない（[`crate::watch`] が外してから起動する）。
+pub const DEVELOPER_MARK_ENV: &str = "DAIHON_AGENT";
+/// [`DEVELOPER_MARK_ENV`] の値。
+pub const DEVELOPER_MARK_VALUE: &str = "kantoku-developer";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerKind {

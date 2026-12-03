@@ -232,7 +232,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     let prompt = build_prompt(&project, root, &spike)?;
     let result = run_worker(
         runner,
-        &WorkerTask { worker: runner.kind(), prompt: prompt.clone(), workdir: root.to_path_buf(), timeout: opts.timeout },
+        &WorkerTask { worker: runner.kind(), prompt: prompt.clone(), workdir: root.to_path_buf(), timeout: opts.timeout, env: Vec::new() },
     );
     if let Some(e) = run_failure("先行調査の強いモデル", &result) {
         return Err(e);

@@ -62,13 +62,14 @@ impl CommandWorkerRunner {
 
     /// 起動するコマンド（プロンプトのファイルの場所を決めたあと）。
     pub fn command(&self, task: &WorkerTask, prompt_file: &std::path::Path) -> CommandSpec {
-        CommandSpec::new(&self.program)
+        let spec = CommandSpec::new(&self.program)
             .args(self.args.clone())
             .cwd(&task.workdir)
             .stdin(task.prompt.clone())
             .env(PROMPT_FILE_ENV, prompt_file.to_string_lossy())
             .env(ROOT_ENV, task.workdir.to_string_lossy())
-            .env("DAIHON_INTERNAL_RUN", "1")
+            .env("DAIHON_INTERNAL_RUN", "1");
+        task.apply_env(spec)
     }
 }
 
@@ -191,7 +192,7 @@ mod tests {
         let r = CommandWorkerRunner::new("sh", vec!["-c".into(), script.into()]);
         let res = run_worker(
             &r,
-            &WorkerTask { worker: r.kind(), prompt: "こんにちは".into(), workdir: root.clone(), timeout: Duration::from_secs(20) },
+            &WorkerTask { worker: r.kind(), prompt: "こんにちは".into(), workdir: root.clone(), timeout: Duration::from_secs(20), env: Vec::new() },
         );
         assert!(res.success, "{res:?}");
         assert_eq!(res.worker, WorkerKind::Command);
@@ -212,6 +213,7 @@ mod tests {
             prompt: String::new(),
             workdir: dir.path().to_path_buf(),
             timeout: Duration::from_millis(300),
+            env: Vec::new(),
         };
         assert!(slow.execute(&task).timed_out);
         let missing = CommandWorkerRunner::new("/nonexistent/kantoku-fake", vec![]);
