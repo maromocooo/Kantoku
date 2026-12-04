@@ -12,7 +12,7 @@
 
 # Kantoku
 
-[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
+[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
 
 **Kantoku（監督）** は、1 体の**俯瞰エージェント**を唯一の対話窓口として自律開発を進める macOS デスクトップアプリ（Tauri v2 + React）です。
 

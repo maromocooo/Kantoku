@@ -12,7 +12,7 @@
 
 # Kantoku
 
-[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
+[![CI](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/maromocooo/Kantoku/actions/workflows/ci.yml)
 
 **Kantoku** (*"director"*) is a macOS desktop app (Tauri v2 + React) where a single **overseer agent** acts as your sole conversation partner for autonomous multi-agent software development.
 
