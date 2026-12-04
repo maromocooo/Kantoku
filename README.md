@@ -81,6 +81,7 @@ kantoku daemon install | uninstall              # macOS launchd user agent
 # The watcher, on a bare repository (no database, no app)
 kantoku watch  --root ~/projects/xxx --once [--json]        # run once
 kantoku watch  --root ~/projects/xxx --once --no-model      # scripts only, no model at all
+kantoku watch  --root ~/projects/xxx --once --no-model --ignore-dependencies # also verify scenarios whose dependencies (after:) are not met (one-off watch only)
 kantoku watch  --once --scenario <id> --no-model --no-record # re-run scripts, record nothing (for developers)
 kantoku watch  --root ~/projects/xxx --interval 15m         # periodic (at least 1m)
 kantoku watch  --root ~/projects/xxx --stop

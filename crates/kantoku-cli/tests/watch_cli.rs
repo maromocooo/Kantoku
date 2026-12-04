@@ -365,3 +365,88 @@ fn watch_v2_no_model_json_reports_checks_and_skips_unchanged_code() {
     let v: serde_json::Value = serde_json::from_slice(&edited.stdout).unwrap();
     assert_eq!(v["skipped_run"], false, "{v}");
 }
+
+/// `--ignore-dependencies` verifies a scenario whose `after:` dependency is
+/// not met yet (here: the dependency has a check that needs a model), instead
+/// of reporting it as not verified. Without the flag it stays unverified.
+#[test]
+fn watch_ignore_dependencies_verifies_blocked_scenarios_too() {
+    let sb = Sandbox::new();
+    let root = sb.dir.path().join("v2dep");
+    let w = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    w("daihon/spec.md", "---\ndaihon: 2\nproject: demo\n---\n\n# デモ\n\n## 目的\n試す。\n");
+    w(
+        "daihon/personas/dev.md",
+        "---\nid: dev\nname: 開発者\n---\n\n## 人物像\n一人。\n\n## 目的\n作る。\n\n## 前提知識\nCLI。\n",
+    );
+    w(
+        "daihon/scenarios.md",
+        "# シナリオ一覧\n\n## シナリオ\n- `first` [P0] @dev: 先に作る\n- `second` [P0] @dev: あとで作る\n  - after: first\n",
+    );
+    w(
+        "daihon/scenarios/first.md",
+        "---\nid: first\n---\n\n## 概要\n先。\n\n## 要件\n- r1: 出る\n\n## ステップ\n\n### Step 1: 出す\n- [auto] s1-c1: `first` を読む → 親しみがある\n  - covers: r1\n",
+    );
+    w(
+        "daihon/scenarios/second.md",
+        "---\nid: second\n---\n\n## 概要\nあと。\n\n## 要件\n- r1: 出る\n\n## ステップ\n\n### Step 1: 出す\n- [auto] s1-c1: `false` を実行する → 終了コード 0\n  - covers: r1\n",
+    );
+    let project = kantoku_core::daihon::daihon_core::Project::open(&root).unwrap();
+    let hash = project.script.scenario("second").unwrap().check("s1-c1").unwrap().def_hash.clone();
+    w(
+        "daihon/state/scripts/second/s1-c1.sh",
+        &format!("#!/usr/bin/env bash\n# daihon-check: second/s1-c1\n# def-hash: {hash}\nset -euo pipefail\nfalse\n"),
+    );
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "base"]);
+    let root_s = root.to_str().unwrap();
+    let checks = |v: &serde_json::Value| -> Vec<(String, String, String)> {
+        v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["scenario"].as_str().unwrap_or_default().to_string(),
+                    c["check"].as_str().unwrap().to_string(),
+                    c["result"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let plain = sb
+        .cmd()
+        .env("KANTOKU_STRONG_MODEL", "none")
+        .args(["watch", "--root", root_s, "--once", "--no-model", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(checks(&v), vec![("first".into(), "s1-c1".into(), "needs_model".into())], "{v}");
+
+    let all = sb
+        .cmd()
+        .env("KANTOKU_STRONG_MODEL", "none")
+        .args(["watch", "--root", root_s, "--once", "--no-model", "--force", "--ignore-dependencies", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(
+        checks(&v),
+        vec![
+            ("first".into(), "s1-c1".into(), "needs_model".into()),
+            ("second".into(), "s1-c1".into(), "failed".into()),
+        ],
+        "{v}"
+    );
+    assert_eq!(v["model_calls"], 0, "{v}");
+
+    // Only for a one-off watch.
+    let bad = sb.cmd().args(["watch", "--root", root_s, "--interval", "1m", "--ignore-dependencies"]).output().unwrap();
+    assert_ne!(bad.status.code(), Some(EXIT_OK));
+}

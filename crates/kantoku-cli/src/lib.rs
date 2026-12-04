@@ -257,6 +257,11 @@ struct WatchArgs {
     /// `<ROOT>/.kantoku/rehearse.json` says (off).
     #[arg(long, conflicts_with = "no_model")]
     rehearse: bool,
+    /// Verify scenarios whose dependencies (`after:`) are not met yet too,
+    /// instead of reporting them as not verified (only with a one-off watch;
+    /// e.g. to see where an unfinished testbed stops).
+    #[arg(long, conflicts_with_all = ["interval", "stop"])]
+    ignore_dependencies: bool,
     /// Re-run the current re-run scripts only and record nothing: no model,
     /// no writes to the script directory or `.kantoku/`, no watch lock (for
     /// a developer to check before saying it is done). Prints passed /
@@ -619,7 +624,9 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
         no_model: args.no_model,
         rehearse: args.rehearse,
     });
-    let watcher = Watcher::new(target.clone(), runner).skip_unchanged(!args.force);
+    let watcher = Watcher::new(target.clone(), runner)
+        .skip_unchanged(!args.force)
+        .ignore_dependencies(args.ignore_dependencies);
     let stderr_lock = Mutex::new(());
     let progress = |line: &str| {
         let _g = stderr_lock.lock();
