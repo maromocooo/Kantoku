@@ -9,3 +9,5 @@ src-tauri/target/
 *.db-wal
 src-tauri/gen/
 !crates/kantoku-core/tests/fixtures/daihon/*/.daihon/
+# Database samples made by older Kantoku versions (upgrade tests)
+!crates/kantoku-core/tests/data/*.db
