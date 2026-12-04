@@ -81,6 +81,7 @@ kantoku daemon install | uninstall              # macOS の launchd に登録／
 # 見張り（リポジトリだけで動く。DB もアプリも不要）
 kantoku watch  --root ~/projects/xxx --once [--json]        # 1 回だけ
 kantoku watch  --root ~/projects/xxx --once --no-model      # スクリプトだけ。モデルを呼ばない
+kantoku watch  --root ~/projects/xxx --once --no-model --ignore-dependencies # 依存（after:）が満たされていないシナリオも確かめる（1 回だけの見張りで）
 kantoku watch  --once --scenario <id> --no-model --no-record # 再実行だけ。記録は変えない（開発役向け）
 kantoku watch  --root ~/projects/xxx --interval 15m         # 定期的に（1m 以上）
 kantoku watch  --root ~/projects/xxx --stop
