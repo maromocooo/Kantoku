@@ -20,12 +20,21 @@
 //! How (git): the copy is `git clone --shared --no-checkout` of the working
 //! folder's repository, reset to its `HEAD`, with every tracked and untracked
 //! (not ignored) file copied over from the working folder; nested repositories
-//! (submodules) are copied the same way. Ignored entries (`target/`,
-//! `node_modules/`, tool folders…) are not copied: the copy has a symbolic link
-//! to the working folder's entry instead (they are never read while copying).
+//! (submodules) are copied the same way. Ignored entries (`node_modules/`,
+//! tool folders…) are not copied: the copy has a symbolic link to the working
+//! folder's entry instead (they are never read while copying). A Cargo build
+//! folder (an ignored folder with cargo's `CACHEDIR.TAG`, such as `target/`) is
+//! cloned copy-on-write instead (`cp -c` on APFS, `cp --reflink=always` on
+//! btrfs / XFS…): what the working folder already built is used in the copy
+//! as is (same files, same times, so cargo does not rebuild it), and what a
+//! build or a test in the copy makes stays in the copy's own folder and goes
+//! away with the copy — it never lands in the working folder's `target/`, where
+//! a test built in the copy would keep the copy's (gone) paths (Issue #37).
+//! Where cloning is not possible, or with `KANTOKU_SNAPSHOT_BUILD=link`, the
+//! build folder is linked like the others (as before).
 //! Nothing is added to the working folder's repository (no worktree, no
 //! branch). Without git, the folder is walked and copied (heavy build folders
-//! are linked).
+//! are linked, Cargo build folders cloned as above).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -43,6 +52,8 @@ pub const SNAPSHOT_DIR_ENV: &str = "KANTOKU_SNAPSHOT_DIR";
 pub const SNAPSHOT_MODE_ENV: &str = "KANTOKU_SNAPSHOT";
 /// Folder name of the copies under the temporary folder.
 pub const BASE_NAME: &str = "kantoku-snapshots";
+/// `link`: link Cargo build folders into the copy instead of cloning them.
+pub const SNAPSHOT_BUILD_ENV: &str = "KANTOKU_SNAPSHOT_BUILD";
 
 /// Nesting limit for nested repositories (submodules).
 const MAX_DEPTH: usize = 8;
@@ -372,7 +383,7 @@ fn copy_listed(src: &Path, dst: &Path, depth: usize) -> Result<Vec<String>, Stri
         if target.symlink_metadata().is_ok() {
             continue;
         }
-        link(&src.join(rel), &target)?;
+        link_or_clone(&src.join(rel), &target)?;
         linked.push(rel.to_string());
     }
     Ok(linked)
@@ -417,7 +428,7 @@ fn copy_walk(src: &Path, dst: &Path, top: bool, count: &mut usize) -> Result<(),
         let (s, d) = (entry.path(), dst.join(&name));
         let Ok(ft) = entry.file_type() else { continue };
         if top && LINKED_WITHOUT_GIT.contains(&name.as_str()) {
-            link(&s, &d)?;
+            link_or_clone(&s, &d)?;
         } else if ft.is_symlink() {
             let to = std::fs::read_link(&s).map_err(|e| format!("{}: {e}", s.display()))?;
             link(&to, &d)?;
@@ -432,6 +443,62 @@ fn copy_walk(src: &Path, dst: &Path, top: bool, count: &mut usize) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Put an ignored entry into the copy: a Cargo build folder is cloned
+/// copy-on-write when possible, anything else (and a build folder that cannot
+/// be cloned) is linked.
+fn link_or_clone(src: &Path, at: &Path) -> Result<(), String> {
+    if is_cargo_build_dir(src) && clone_builds() && clone_dir(src, at) {
+        return Ok(());
+    }
+    link(src, at)
+}
+
+/// Whether Cargo build folders are cloned (`KANTOKU_SNAPSHOT_BUILD` is not `link`).
+fn clone_builds() -> bool {
+    !matches!(
+        std::env::var(SNAPSHOT_BUILD_ENV).unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "link" | "off" | "0" | "no" | "false"
+    )
+}
+
+/// A folder (not a link) with cargo's cache directory tag at its top.
+fn is_cargo_build_dir(dir: &Path) -> bool {
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    std::fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|t| t.contains("cargo"))
+}
+
+/// Clone the folder `src` to `at` copy-on-write (times kept). `false` (and
+/// nothing left at `at`) when the file system cannot clone.
+fn clone_dir(src: &Path, at: &Path) -> bool {
+    if let Some(parent) = at.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let args: &[&str] = if cfg!(target_os = "macos") {
+        &["-c", "-R", "-p"]
+    } else if cfg!(target_os = "linux") {
+        &["-a", "--reflink=always"]
+    } else {
+        return false;
+    };
+    let ok = Command::new("cp")
+        .args(args)
+        .arg(src)
+        .arg(at)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        let _ = std::fs::remove_dir_all(at);
+    }
+    ok
 }
 
 #[cfg(unix)]
@@ -526,6 +593,47 @@ mod tests {
         assert!(list(base.path()).is_empty());
         assert!(root.join("build/out").exists(), "the linked folder is not removed");
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0, "nothing left in the base");
+    }
+
+    #[test]
+    fn a_cargo_build_folder_is_cloned_and_what_the_copy_builds_stays_in_the_copy() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::write(root.join(".gitignore"), "target/\nbuild/\n").unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-qm", "base"]);
+        std::fs::create_dir_all(root.join("target/release")).unwrap();
+        std::fs::write(root.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n").unwrap();
+        std::fs::write(root.join("target/release/app"), "built in the working folder").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/out"), "bin").unwrap();
+
+        let snap = Snapshot::create_in(base.path(), root, "watch").unwrap();
+        let s = snap.path().to_path_buf();
+        // What the working folder built is there in the copy.
+        assert_eq!(std::fs::read_to_string(s.join("target/release/app")).unwrap(), "built in the working folder");
+        // A folder that is not a Cargo build folder is still linked.
+        assert!(s.join("build").symlink_metadata().unwrap().file_type().is_symlink());
+        let status = git(&s, &["status", "--porcelain"]);
+        assert!(!status.contains("target") && !status.contains("build"), "{status}");
+        let cloned = !s.join("target").symlink_metadata().unwrap().file_type().is_symlink();
+        if cfg!(target_os = "macos") {
+            assert!(cloned, "APFS clones the build folder");
+        }
+        if cloned {
+            // What a build in the copy makes or changes stays in the copy.
+            std::fs::write(s.join("target/release/app"), "built in the copy").unwrap();
+            std::fs::write(s.join("target/release/new"), "new").unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("target/release/app")).unwrap(), "built in the working folder");
+            assert!(!root.join("target/release/new").exists());
+        }
+        drop(snap);
+        assert!(!s.exists());
+        assert_eq!(std::fs::read_to_string(root.join("target/release/app")).unwrap(), "built in the working folder");
+        assert!(root.join("build/out").exists());
     }
 
     #[test]
