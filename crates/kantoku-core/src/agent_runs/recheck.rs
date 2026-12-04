@@ -37,7 +37,24 @@ pub struct Baseline {
     /// 落ちていたチェックの記録の日時（`<シナリオ>/<チェック>` → `at`）。修正ループのあいだに
     /// 付け直された記録を見分けるのに使う。
     pub recorded_at: BTreeMap<String, Option<String>>,
+    /// merge していない変更が残っているときの、最後に merge した時点（merge していない変更が
+    /// 無かった最後の修正ループを始めた時点）の控え。あれば、この時点でも落ちていたチェックだけを
+    /// 「前から落ちていた」に数える。
+    pub merged: Option<MergedBaseline>,
 }
+
+/// 最後に merge した時点（merge していない変更が無かった最後の修正ループを始めた時点）に
+/// 落ちていたチェック。`.kantoku/merged-baseline.json` に置く。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct MergedBaseline {
+    /// 控えた日時（RFC 3339）。
+    pub at: String,
+    /// 落ちていたチェック（`<シナリオ>/<チェック>` → 理由の 1 行）。
+    pub failed: BTreeMap<String, String>,
+}
+
+/// 最後に merge した時点の控えの場所（リポジトリのルートからの相対パス）。
+pub const MERGED_BASELINE_FILE: &str = ".kantoku/merged-baseline.json";
 
 impl Baseline {
     /// いまの状態から、落ちているチェック（見送りのシナリオは除く）を控える。
@@ -46,13 +63,89 @@ impl Baseline {
         Self {
             recorded_at: now.iter().map(|(id, f)| (id.clone(), f.at.clone())).collect(),
             failed: now.into_iter().map(|(id, f)| (id, f.reason)).collect(),
+            merged: None,
         }
+    }
+
+    /// 修正ループを始めるときの控え。merge していない変更（[`unmerged_changes`]）が無ければ、
+    /// いまの控えを「最後に merge した時点」として残す。残っていれば、残してある最後に merge した
+    /// 時点の控えも基準に使う（前の回が壊したものを「前から落ちていた」に数えない）。
+    pub fn capture_for_fix(root: &Path, project: &Project) -> Self {
+        let mut b = Self::capture(project);
+        let path = root.join(MERGED_BASELINE_FILE);
+        match unmerged_changes(root) {
+            // git の管理下にない: 何が merge 済みか分からないので、今までどおり。
+            None => {}
+            Some(changes) if changes.is_empty() => {
+                let m = MergedBaseline { at: chrono::Local::now().to_rfc3339(), failed: b.failed.clone() };
+                if let Ok(text) = serde_json::to_string_pretty(&m) {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(&path, text + "\n");
+                }
+            }
+            Some(_) => {
+                b.merged = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<MergedBaseline>(&t).ok());
+            }
+        }
+        b
+    }
+
+    /// `id` を「前から落ちていた」に数えるか（この修正ループを始めた時点で落ちていて、
+    /// 最後に merge した時点の控えを使うときは、そのときも落ちていた）。
+    fn failed_before(&self, id: &str) -> bool {
+        self.failed.contains_key(id) && self.merged.as_ref().is_none_or(|m| m.failed.contains_key(id))
     }
 
     /// `id` の落ちた記録が、修正ループの前に控えたものと同じか（前から落ちていて、付け直されていない）。
     fn same_record(&self, id: &str, at: &Option<String>) -> bool {
         self.failed.contains_key(id) && self.recorded_at.get(id).is_none_or(|a| a == at)
     }
+}
+
+/// merge していない変更（git の作業中のフォルダの、commit していない変更と追跡していない
+/// ファイル。ルートからの相対パス）。台本の状態（`state/`）と、Kantoku・Daihon の実行時
+/// ディレクトリ（`.kantoku/`・`.daihon/` など。[`crate::watch::fingerprint::is_ignored`]）は数えない。
+/// git の管理下になければ `None`。
+pub fn unmerged_changes(root: &Path) -> Option<Vec<String>> {
+    use crate::watch::fingerprint;
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let prefix = git(&["rev-parse", "--show-prefix"])?.trim().to_string();
+    let porcelain = git(&["status", "--porcelain", "-z", "--untracked-files=all", "--", "."])?;
+    let ignored = fingerprint::script_ignored_dirs(root);
+    let mut out = Vec::new();
+    let mut entries = porcelain.split('\0').filter(|s| !s.is_empty());
+    while let Some(e) = entries.next() {
+        if e.len() < 4 {
+            continue;
+        }
+        let (xy, p) = e.split_at(3);
+        // 名前を変えたもの・写したものは、元の名前が次に続く。
+        if xy.starts_with('R') || xy.starts_with('C') {
+            entries.next();
+        }
+        let top_rel = Path::new(p);
+        let rel = top_rel.strip_prefix(&prefix).unwrap_or(top_rel);
+        if fingerprint::is_ignored(rel, None) || ignored.iter().any(|d| rel.starts_with(d)) {
+            continue;
+        }
+        out.push(rel.to_string_lossy().into_owned());
+    }
+    Some(out)
 }
 
 /// いま落ちているチェック 1 つの記録。
@@ -244,6 +337,9 @@ pub struct MergeReport {
     /// 順番待ちに入れられなかったときの誤り。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_errors: Vec<String>,
+    /// merge していない変更が残っていたので基準にも使った、最後に merge した時点（RFC 3339）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_base_at: Option<String>,
 }
 
 impl MergeReport {
@@ -261,6 +357,7 @@ impl MergeReport {
             failures: Vec::new(),
             queued: Vec::new(),
             queue_errors: Vec::new(),
+            merged_base_at: None,
         }
     }
 
@@ -338,6 +435,12 @@ impl MergeReport {
             for e in &self.queue_errors {
                 o.push_str(&format!("  ! {e}\n"));
             }
+            if let Some(at) = &self.merged_base_at {
+                o.push_str(&format!(
+                    "  merge していない前の修正ループの変更が残っているので、最後に merge した時点（{}。merge していない変更が無かった最後の修正ループを始めた時点）も基準に使いました（両方の時点で落ちていたものだけを「前から落ちていた」に数えた）\n",
+                    short_at(at)
+                ));
+            }
         }
         match self.merge {
             Merge::Ok => o.push_str(&format!("判定: merge してよい（{}）\n", self.merge_reason)),
@@ -407,7 +510,7 @@ pub fn judge_merge(
         if f.by_human && !baseline.same_record(id, &f.at) {
             // 修正ループのあいだに人が記録した（前は落ちていなかった・付け直された）。
             human.push(id.clone());
-        } else if baseline.failed.contains_key(id) {
+        } else if baseline.failed_before(id) {
             already.push(id.clone());
         } else {
             newly.push(id.clone());
@@ -421,7 +524,7 @@ pub fn judge_merge(
             continue;
         }
         let reason = one_line(c.summary.as_deref().unwrap_or("見張りで誤りが出た"), FAILED_REASON_MAX);
-        if baseline.failed.contains_key(&id) {
+        if baseline.failed_before(&id) {
             already.push(id.clone());
         } else {
             newly.push(id.clone());
@@ -490,6 +593,7 @@ pub fn judge_merge(
         failures,
         queued,
         queue_errors,
+        merged_base_at: baseline.merged.as_ref().map(|m| m.at.clone()),
     }))
 }
 
@@ -518,6 +622,62 @@ mod tests {
         assert!(many.contains("確かめるのにモデルが要るチェック: 11 件"), "{many}");
         assert!(!many.contains("a/s1-c"), "{many}");
         assert!(many.trim_end().lines().last().unwrap().starts_with("判定: merge してよい"), "{many}");
+    }
+
+    #[test]
+    fn with_a_merged_base_only_checks_failing_at_both_points_count_as_already_failing() {
+        let mut b = Baseline::default();
+        b.failed.insert("a/s1-c1".into(), "x".into());
+        b.failed.insert("a/s1-c2".into(), "y".into());
+        assert!(b.failed_before("a/s1-c1") && b.failed_before("a/s1-c2"));
+        let mut m = MergedBaseline { at: "2026-12-05T03:30:00+09:00".into(), failed: BTreeMap::new() };
+        m.failed.insert("a/s1-c1".into(), "x".into());
+        m.failed.insert("a/s1-c3".into(), "z".into());
+        b.merged = Some(m);
+        assert!(b.failed_before("a/s1-c1"));
+        // 前の回が壊した（最後に merge した時点では落ちていなかった）。
+        assert!(!b.failed_before("a/s1-c2"));
+        // 前の回で直したものをまた壊した（この修正ループを始めた時点では通っていた）。
+        assert!(!b.failed_before("a/s1-c3"));
+    }
+
+    #[test]
+    fn the_merged_base_line_has_its_date_and_time() {
+        let mut r = report(0, &[]);
+        r.merged_base_at = Some("2026-12-05T03:30:00+09:00".into());
+        let t = r.render_text();
+        assert!(t.contains("最後に merge した時点（2026-12-05 03:30。"), "{t}");
+        assert!(t.trim_end().lines().last().unwrap().starts_with("判定:"), "{t}");
+        assert!(!report(0, &[]).render_text().contains("最後に merge した時点"));
+    }
+
+    #[test]
+    fn unmerged_changes_skip_script_state_and_runtime_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        };
+        assert_eq!(unmerged_changes(root), None);
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(root.join("daihon/state")).unwrap();
+        std::fs::create_dir_all(root.join("daihon/scenarios")).unwrap();
+        std::fs::write(root.join("daihon/spec.md"), "# spec\n").unwrap();
+        std::fs::write(root.join("daihon/scenarios/a.md"), "a").unwrap();
+        std::fs::write(root.join("daihon/state/a.json"), "{}").unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"]);
+        assert_eq!(unmerged_changes(root), Some(vec![]));
+        std::fs::write(root.join("daihon/state/a.json"), "{\"x\":1}").unwrap();
+        std::fs::create_dir_all(root.join(".kantoku")).unwrap();
+        std::fs::write(root.join(".kantoku/x.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join(".daihon")).unwrap();
+        std::fs::write(root.join(".daihon/y"), "").unwrap();
+        assert_eq!(unmerged_changes(root), Some(vec![]));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/tool"), "").unwrap();
+        assert_eq!(unmerged_changes(root), Some(vec!["bin/tool".to_string()]));
     }
 
     #[test]
