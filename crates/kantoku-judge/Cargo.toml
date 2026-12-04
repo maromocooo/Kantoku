@@ -2,6 +2,7 @@
 name = "kantoku-judge"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 rust-version = "1.89"
 description = "Kantoku: pluggable judge layer (tier 2 of the watcher) that answers yes/no, choice, or score questions with a probability"
 publish = false
