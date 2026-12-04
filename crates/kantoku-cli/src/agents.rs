@@ -250,7 +250,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.name()), out)
     };
     // 修正ループの前に落ちていたチェックを控える（merge の判定で「前から落ちていた」に分ける）。
-    let baseline = Baseline::capture(&kantoku_core::notice::open_project(&root)?);
+    let baseline = Baseline::capture_for_fix(&root, &kantoku_core::notice::open_project(&root)?);
     let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
     // 担当のシナリオが通ったら、台本全体をモデルなしで見張り直して merge してよいかを決める。
     let recheck_runner = deps.runner(&RunnerConfig {
