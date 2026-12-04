@@ -271,3 +271,12 @@ cargo clippy --workspace --all-targets
 
 - **Japanese README**: [README.ja.md](README.ja.md)
 - **Daihon × Kantoku Workflow Playbook**: [docs/daihon-kantoku-workflow.md](docs/daihon-kantoku-workflow.md)
+
+## License
+
+You may use this project under either of the following licenses, at your option:
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
