@@ -20,6 +20,10 @@
 
 対話・設計判断・用語はローカル SQLite に永続化されるため、「〇〇プロジェクトの△△ってどういう意味だっけ？」とプロジェクトを横断して出典付きで質問することもできます。
 
+Kantoku は [Gekidan](https://github.com/maromocooo/Gekidan) エコシステムの一部です。[Daihon](https://github.com/maromocooo/Daihon) が台本の形式を決め、[Sakka](https://github.com/maromocooo/Sakka) が対話で台本を書き、Kantoku が開発を動かして見張り、Yakusha（Kantoku の見張り役のモード）がペルソナとして使ってみます。
+
+**動く環境：** デスクトップのアプリは macOS のみで、見張りと CLI（`kantoku`）は Linux でも動きます。
+
 ## 主な機能
 
 - **単一の俯瞰窓口 × 複数作業エージェント**：対話相手は俯瞰エージェント（`claude` / `codex` / `agy` CLI、Anthropic API、OpenAI API）だけ。必要に応じて対象リポジトリを読み取り専用で参照しつつ、実装・テスト・ドキュメント作成は適材適所で作業エージェントへ任せます。
