@@ -56,6 +56,18 @@ open target/release/bundle/macos/Kantoku.app
 
 データは `~/Library/Application Support/com.kantoku.desktop/kantoku.db` に保存されます（環境変数 `KANTOKU_DB_PATH` で変更可能）。
 
+### ふだんとは別のデータベースでアプリを試す
+
+ふだんのデータに触らずにアプリを試すときは、`KANTOKU_DB_PATH` に新しいファイルの場所を指定して起動します（絶対パスで指定します。フォルダがなければ作られます）。
+
+```bash
+KANTOKU_DB_PATH="$HOME/kantoku-try/kantoku.db" npm run tauri dev
+# ビルドしたアプリの場合（`open` では環境変数が渡らないので、中の実行ファイルを直接起動します）:
+KANTOKU_DB_PATH="$HOME/kantoku-try/kantoku.db" target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku-app
+```
+
+`KANTOKU_DB_PATH` を指定して起動したアプリは、ふだんのデータベース（`~/Library/Application Support/com.kantoku.desktop/kantoku.db`）には触りません。開きも書き換えもしないので、更新日時も変わりません。新しいデータベースと `state/` フォルダ（デーモンの状態やログ）は、指定した場所の隣に作られます。試し終わったらそのフォルダごと消してかまいません。試している間は、**設定** から `launchd` のデーモンを登録しないでください（ふだんの環境と共有されます）。
+
 Rust 側は Cargo ワークスペースです。`crates/kantoku-core`（画面なしで動く部分すべて）、`crates/kantoku-cli`（画面なしの `kantoku` コマンド）、`src-tauri`（デスクトップアプリ。バイナリ名は `kantoku-app`）。ビルド結果はリポジトリ直下の `target/` に出ます。
 
 > **分割前のビルドから更新する場合**：`Kantoku.app` の中のバイナリ名が `kantoku`（旧）から `kantoku-app` に変わりました。`launchd` のデーモンを登録していた場合は、**設定** から（または `kantoku daemon install` で）一度登録し直してください。

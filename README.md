@@ -56,6 +56,18 @@ open target/release/bundle/macos/Kantoku.app
 
 Local data is stored in `~/Library/Application Support/com.kantoku.desktop/kantoku.db` (override with `KANTOKU_DB_PATH`).
 
+### Try the app with a separate database
+
+To try the app without touching your usual data, point `KANTOKU_DB_PATH` at a new file (use an absolute path; the folder is created if missing):
+
+```bash
+KANTOKU_DB_PATH="$HOME/kantoku-try/kantoku.db" npm run tauri dev
+# or the built app (launch the binary directly; `open` does not pass the variable on):
+KANTOKU_DB_PATH="$HOME/kantoku-try/kantoku.db" target/release/bundle/macos/Kantoku.app/Contents/MacOS/kantoku-app
+```
+
+With `KANTOKU_DB_PATH` set, the app does not touch your usual database (`~/Library/Application Support/com.kantoku.desktop/kantoku.db`): it is not opened, written or modified, so its modification time stays unchanged. The new database and its `state/` folder (daemon state, logs) are created next to the path you gave. Delete that folder when you are done. While trying, do not install the `launchd` daemon from **Settings**, since that is shared with your usual setup.
+
 The Rust code is a Cargo workspace: `crates/kantoku-core` (everything that runs without a window), `crates/kantoku-cli` (the headless `kantoku` binary) and `src-tauri` (the desktop app, binary `kantoku-app`). Build output goes to `target/` at the repository root.
 
 > **Upgrading from a build before the split:** the app binary inside `Kantoku.app` is now `kantoku-app` (was `kantoku`). If you had installed the `launchd` daemon, reinstall it once from **Settings** (or `kantoku daemon install`) so the agent points at the new binary.
