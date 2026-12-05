@@ -220,3 +220,39 @@ jobs:
             sleep 0.5
           done
           kill -9 "$pid" || true
+
+  # Keeps the declared `rust-version = "1.89"` of the CLI crates true: build them with Rust 1.89.
+  # The desktop app (`src-tauri`, rust-version 1.90) is not built here.
+  msrv:
+    name: build with the declared Rust (1.89) on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out Kantoku
+        uses: actions/checkout@v7
+
+      - name: Set up Rust 1.89 (the declared rust-version)
+        run: |
+          rustup toolchain install 1.89 --profile minimal
+          rustc +1.89 --version
+          cargo +1.89 --version
+
+      - name: Cache cargo registry and git deps
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-msrv-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-msrv-
+
+      - name: Build (cargo +1.89 build -p kantoku-core -p kantoku-judge -p kantoku-cli)
+        run: |
+          log="$RUNNER_TEMP/msrv-build.log"
+          if ! cargo +1.89 build -p kantoku-core -p kantoku-judge -p kantoku-cli 2>&1 | tee "$log"; then
+            echo "::error title=build with Rust 1.89 failed::$(tail -n 30 "$log" | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS = "%0A" } { print }')"
+            exit 1
+          fi
