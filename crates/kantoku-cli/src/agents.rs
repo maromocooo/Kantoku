@@ -285,10 +285,15 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         }
         m
     });
+    // 開発役の作業のあいだの git の動き（HEAD・stash・reflog）。知らせるだけで、判定は変えない。
+    let git_moves = r.git_moves();
     if json {
         let mut v = serde_json::to_value(&r).unwrap_or_default();
         if let (Some(p), Some(obj)) = (&pending, v.as_object_mut()) {
             obj.insert("pending".into(), serde_json::to_value(p).unwrap_or_default());
+        }
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("git_moves".into(), serde_json::to_value(&git_moves).unwrap_or_default());
         }
         if let (Some(m), Some(obj)) = (&merge, v.as_object_mut()) {
             if let Some(mo) = serde_json::to_value(m).ok().and_then(|x| x.as_object().cloned()) {
@@ -305,6 +310,10 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
             let _ = write!(out, "{}", p.render_text());
         }
         print_fix(&r, &root, out);
+        // 判定の行と次の一手の行より前に、動いたリポジトリごとに 1 行ずつ出す。
+        for g in &git_moves {
+            let _ = writeln!(out, "{}", g.render_line());
+        }
         if let Some(m) = &merge {
             let _ = write!(out, "{}", m.render_text());
         }
