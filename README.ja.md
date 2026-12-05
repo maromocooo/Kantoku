@@ -38,7 +38,7 @@ Kantoku は [Gekidan](https://github.com/maromocooo/Gekidan) エコシステム�
 
 ## 動作要件
 
-- デスクトップアプリ：macOS 11+、Node.js 20+、Rust（stable、1.89 以上）、Xcode Command Line Tools
+- デスクトップアプリ：macOS 11+、Node.js 20+、Rust（stable、1.90 以上）、Xcode Command Line Tools
 - 画面なしの CLI だけ：Rust（stable、1.89 以上）。macOS でも Linux でも可
 - ローカル CLI（Finder／Dock 起動時もログインシェルの `PATH` を自動補完して探索します）：`claude`（既定の俯瞰脳・作業役）、`codex`、`agy`。`daihon` コマンドは Kantoku の動作には要りません（進み具合を見るときに `daihon status` を使います）
 - または Anthropic / OpenAI の API キー（**設定**画面、または環境変数 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`）

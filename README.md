@@ -38,7 +38,7 @@ Kantoku is one part of the [Gekidan](https://github.com/maromocooo/Gekidan) ecos
 
 ## Requirements
 
-- Desktop app: macOS 11+, Node.js 20+, Rust (stable, 1.89+), Xcode Command Line Tools
+- Desktop app: macOS 11+, Node.js 20+, Rust (stable, 1.90+), Xcode Command Line Tools
 - Headless CLI only: Rust (stable, 1.89+) on macOS or Linux
 - Local CLIs on your shell `PATH` (automatically discovered even when launched from Finder/Dock): `claude` (default overseer brain & worker), `codex`, `agy`. The `daihon` command is not needed to run Kantoku (use it to look at progress: `daihon status`).
 - Or an Anthropic / OpenAI API key (configured in **Settings** or via `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`)
