@@ -876,18 +876,18 @@ impl Run<'_> {
                 } else {
                     format!(
                         "再実行用スクリプトが終了コード {code_text} で落ちた: {}",
-                        reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                        failure_reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                     )
                 };
                 o.result = CheckResult::Failed;
                 // Diagnose only a new failure: the same one as last time is a
                 // failure by the script with the same exit code and the same
-                // reason (the last output line).
+                // reason (the failure-like line picked from the output).
                 let same_as_before = previous.is_some_and(|r| {
                     r.state == RecordState::Failed
                         && r.by == By::Script
                         && r.evidence.exit_code == code.map(i64::from)
-                        && r.evidence.log.as_deref().and_then(reason_line) == reason_line(&run.log)
+                        && r.evidence.log.as_deref().and_then(failure_reason_line) == failure_reason_line(&run.log)
                         // A failed run right after a first pass is the script's
                         // fault, not the product's: never skip the next diagnosis.
                         && !r.evidence.extra.contains_key(EVIDENCE_FIRST_PASS_KEY)
@@ -1045,7 +1045,7 @@ impl Run<'_> {
                 format!(
                     "終了コード {}: {}",
                     run.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
-                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                    failure_reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                 )
             });
             return fail(
@@ -1229,7 +1229,7 @@ impl Run<'_> {
                 format!(
                     "終了コード {}: {}",
                     run.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
-                    reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                    failure_reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                 )
             });
             return Err((format!("書き直させたスクリプトが通らなかったため置き換えなかった（{how}）"), None));
@@ -1539,7 +1539,7 @@ impl Run<'_> {
                     format!(
                         "再実行用スクリプトが終了コード {} で落ちた: {}（強いモデルの所見: {}）",
                         code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
-                        reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into()),
+                        failure_reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into()),
                         reply.summary
                     ),
                 ),
@@ -1832,13 +1832,47 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
     }
 }
 
-/// The last non-empty output line (the reason of a failure).
+/// The last non-empty output line (the reason of a skip, the last line the
+/// run-twice check compares).
 pub(crate) fn reason_line(log: &str) -> Option<String> {
     log.lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(|l| l.chars().take(200).collect())
+}
+
+/// Words that start a failure-like line (`NG: …`, `FAIL …`, `not ok 3`).
+const FAILURE_HEADS: &[&str] = &["NG", "FAIL", "FAILED", "ERROR", "not ok"];
+/// Words that start a success-like line (`OK: …`, `PASS`).
+const SUCCESS_HEADS: &[&str] = &["OK", "PASS", "PASSED"];
+
+/// Whether the trimmed `line` starts with one of `heads` (case-insensitive)
+/// followed by the end of the line or a character that is not an ASCII
+/// letter or digit.
+fn starts_with_head(line: &str, heads: &[&str]) -> bool {
+    heads.iter().any(|h| {
+        line.get(..h.len()).is_some_and(|p| p.eq_ignore_ascii_case(h))
+            && line[h.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
+    })
+}
+
+/// The reason of a failed script run, picked from its output:
+/// the first failure-like line; else the last non-empty line that is not
+/// success-like; else (only success-like lines) a sentence saying no
+/// failure-like line was found, with the last line attached. The head words
+/// are a guess, not a contract with the script: the whole tail of the output
+/// stays in the record's excerpt either way. `None` when the output is empty.
+pub(crate) fn failure_reason_line(log: &str) -> Option<String> {
+    let cut = |l: &str| -> String { l.chars().take(200).collect() };
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if let Some(l) = lines.iter().find(|l| starts_with_head(l, FAILURE_HEADS)) {
+        return Some(cut(l));
+    }
+    if let Some(l) = lines.iter().rev().find(|l| !starts_with_head(l, SUCCESS_HEADS)) {
+        return Some(cut(l));
+    }
+    lines.last().map(|l| format!("出力に失敗らしい行が無い（最後の行は「{}」）", cut(l)))
 }
 
 /// The tail of a log, at most [`LOG_LIMIT`] characters (`None` when empty).
@@ -1935,6 +1969,19 @@ mod tests {
     fn reason_and_excerpt() {
         assert_eq!(reason_line("a\nb\n\n").as_deref(), Some("b"));
         assert_eq!(reason_line("  \n"), None);
+        let log = "OK: a\nng: README\nOK: b\nFAIL: second\nOK: end\n";
+        assert_eq!(failure_reason_line(log).as_deref(), Some("ng: README"));
+        assert_eq!(failure_reason_line("  not ok 3 - x\nok\n").as_deref(), Some("not ok 3 - x"));
+        assert_eq!(failure_reason_line("Failure: x\nERROR\n").as_deref(), Some("ERROR"));
+        assert_eq!(failure_reason_line("FAILED: x\n").as_deref(), Some("FAILED: x"));
+        assert_eq!(failure_reason_line("NGINX up\nErrors: 0\nOK\n").as_deref(), Some("Errors: 0"));
+        assert_eq!(
+            failure_reason_line("OK: a\ngrep: docs/guide.md: No such file or directory\nOK: end\n").as_deref(),
+            Some("grep: docs/guide.md: No such file or directory")
+        );
+        let only_ok = failure_reason_line("OK: a\n\npassed\nPASS: end\n").unwrap();
+        assert!(only_ok.contains("失敗らしい行") && only_ok.contains("PASS: end"), "{only_ok}");
+        assert_eq!(failure_reason_line(" \n"), None);
         assert_eq!(excerpt(""), None);
         let long = "x".repeat(LOG_LIMIT + 10);
         assert_eq!(excerpt(&long).unwrap().chars().count(), LOG_LIMIT + 1);

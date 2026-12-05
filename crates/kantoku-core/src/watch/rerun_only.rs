@@ -15,7 +15,7 @@ use std::time::Duration;
 use daihon_core::Project;
 use serde::Serialize;
 
-use super::verify::{reason_line, run_script, EXIT_UNRUNNABLE};
+use super::verify::{failure_reason_line, reason_line, run_script, EXIT_UNRUNNABLE};
 use crate::agent_runs::fix::{rerun_availability, RerunAvailability};
 
 /// 再実行用スクリプトの時間の上限の既定値（見張りと同じ）。リポジトリの設定は
@@ -160,7 +160,7 @@ pub fn rerun_without_record(
                             c.reason = Some(format!(
                                 "終了コード {}: {}",
                                 code.map(|c| c.to_string()).unwrap_or_else(|| "なし（シグナル）".into()),
-                                reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
+                                failure_reason_line(&run.log).unwrap_or_else(|| "（出力なし）".into())
                             ));
                         }
                     }
