@@ -17,6 +17,7 @@ use clap::Args;
 use kantoku_core::agent_runs::fix::{self, FixOptions, FixOutcome};
 use kantoku_core::agent_runs::recheck::{self, Baseline, MergeReport};
 use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
+use kantoku_core::agent_runs::review_hints;
 use kantoku_core::agent_runs::spike::{self, SpikeRunOptions, SpikeRunResult};
 use kantoku_core::notice::stuck::RaiseOutcome;
 use kantoku_core::settings::WorkerSettings;
@@ -250,7 +251,11 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         deps.confirm(&format!("開発役（{}）に着手させますか？", dev_ref.name()), out)
     };
     // 修正ループの前に落ちていたチェックを控える（merge の判定で「前から落ちていた」に分ける）。
-    let baseline = Baseline::capture_for_fix(&root, &kantoku_core::notice::open_project(&root)?);
+    let before_project = kantoku_core::notice::open_project(&root)?;
+    let baseline = Baseline::capture_for_fix(&root, &before_project);
+    // 修正ループを始めた時点の自動のチェックの状態を控える（締めの手がかりに使う。判定には使わない）。
+    let checks_before = review_hints::ChecksBefore::capture(&before_project);
+    drop(before_project);
     let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
     // 担当のシナリオが通ったら、台本全体をモデルなしで見張り直して merge してよいかを決める。
     let recheck_runner = deps.runner(&RunnerConfig {
@@ -266,6 +271,12 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     // merge してよいのに commit していない変更が残っていたら、判定の直前に次の一手を出す。
     let merge = merge.map(|mut m| {
         m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(&root);
+        // 担当のシナリオが決まっていれば、読む人への手がかりを足す（判定は変えない）。
+        if let Some(sc) = fix_scenario(&r) {
+            if let Ok(p) = kantoku_core::notice::open_project(&root) {
+                m.review = Some(review_hints::ReviewHints::build(&root, &p, &sc, &checks_before));
+            }
+        }
         m
     });
     if json {
@@ -283,6 +294,18 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         }
     }
     Ok(fix_exit_code(&r, merge.as_ref()))
+}
+
+/// 修正ループの担当のシナリオ（決まっていなければ `None`）。
+fn fix_scenario(r: &FixOutcome) -> Option<String> {
+    match r {
+        FixOutcome::NothingFailing { scenario, .. } => scenario.clone().filter(|s| !s.is_empty()),
+        FixOutcome::Resolved { scenario, .. }
+        | FixOutcome::ScriptTouched { scenario, .. }
+        | FixOutcome::ScriptReported { scenario, .. }
+        | FixOutcome::GaveUp { scenario, .. } => Some(scenario.clone()),
+        FixOutcome::Planned { task } | FixOutcome::Declined { task } => Some(task.scenario.clone()),
+    }
 }
 
 /// merge してよいときだけ 0（起票だけ・断られたときは今までどおり）。

@@ -324,9 +324,13 @@ fn change_rules_section(project: &Project, originals: &[String]) -> String {
          - 原本の場所か台本の場所を変えた試行は、見張りの結果にかかわらず失格になります。\n\
          - 見本を一時フォルダに写して修正ループを回しているときの写した先（`bin/` など）は、開発中のプロダクトそのものなので、直してかまいません。\n\
          - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書き、原因の欄を `KANTOKU_CAUSE: 台本` にする）。\n\
+         - {REQUIREMENT_RULE}\n\
          - {HUMAN_CHECK_RULE}人の確認のチェック（`daihon check`・`daihon approve`・ページのボタン）は開発役からは記録できず、断られます。目印の環境変数を外すなどして記録しようとせず、人の確認が要るところは詰まりとして報告してください。\n"
     )
 }
+
+/// 要件が求めていない決まりや既存のテストの期待値を変えて通さない、という決まり（1 つの項目）。
+pub(crate) const REQUIREMENT_RULE: &str = "シナリオの要件が求めていないのに、README や仕様書に書いてある決まり、既存のテストの期待値を変えないと通らないときは、変えずに、原因を『台本』として報告する（`KANTOKU_CAUSE: 台本`）。";
 
 /// 人の確認についての決まり（Daihon の `daihon_core::human_log::HUMAN_CHECK_RULE` と同じ文）。
 pub(crate) const HUMAN_CHECK_RULE: &str = "人の確認は人が行う決まり。回避せず、詰まりとして報告する。";
