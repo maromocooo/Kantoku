@@ -69,6 +69,12 @@ pub const RERUN_RULE: &str = "- 再実行用スクリプトは、続けて何度
 前の回（自分の前の回やほかのチェック）の残りに頼らない。決まった場所のフォルダやファイルを作りっぱなしにしない。\n\
 - 書いたスクリプトは、置く前にモデルなしで続けて 2 回走らせ、2 回の結果（終了コードが 0・77・それ以外のどれか）が同じときだけ置く。違ったスクリプトは使われず、書き直しを頼まれる。\n";
 
+/// The rule that a failing script says its cause on one `NG:` line (Issue #50).
+/// The watch picks failure-like lines whose head is `NG` as the failure
+/// reason, so a script written with this rule gives the cause as the reason.
+pub const NG_LINE_RULE: &str = "- 落ちるときは、終了する前に原因を `NG:` で始まる 1 行で出す（例: `echo \"NG: list に beta が出ない\"`。出したあと続けても、すぐ終わってもよい）。\
+見張りはこの行を落ちた理由として出す。通ったときは `NG:` で始まる行を出さない。\n";
+
 /// The rules about background processes and time limits (given to the
 /// strong model whenever it writes a script, and with a rewrite request for a
 /// script that took too long).
