@@ -292,6 +292,21 @@ fn enqueue_already(project: &mut Project, already: &[String], errors: &mut Vec<S
     notes
 }
 
+/// 「merge してよい」で commit していない変更があるときに、判定の直前に出す 1 行。
+pub const UNCOMMITTED_NOTE: &str = "変更はまだ commit されていません（修正ループは commit も push もしない）。次の一手: git status で変わったものを見て commit する。作業ブランチで回したなら、そのあと merge する";
+
+/// `root` の作業中のフォルダに commit していない変更（追跡していないファイルを含む）があるか。
+/// git のリポジトリでない・git が無いときは `false`。
+pub fn has_uncommitted_changes(root: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.iter().all(|b| b.is_ascii_whitespace()))
+        .unwrap_or(false)
+}
+
 /// merge してよいか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -340,6 +355,10 @@ pub struct MergeReport {
     /// merge していない変更が残っていたので基準にも使った、最後に merge した時点（RFC 3339）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_base_at: Option<String>,
+    /// 判定が「merge してよい」のとき、作業中のフォルダに commit していない変更が残っていたか
+    /// （修正ループは commit も push もしないので、次の一手を判定の直前に 1 行で知らせる）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncommitted_changes: bool,
 }
 
 impl MergeReport {
@@ -358,6 +377,7 @@ impl MergeReport {
             queued: Vec::new(),
             queue_errors: Vec::new(),
             merged_base_at: None,
+            uncommitted_changes: false,
         }
     }
 
@@ -441,6 +461,10 @@ impl MergeReport {
                     short_at(at)
                 ));
             }
+        }
+        if self.merge == Merge::Ok && self.uncommitted_changes {
+            o.push_str(UNCOMMITTED_NOTE);
+            o.push('\n');
         }
         match self.merge {
             Merge::Ok => o.push_str(&format!("判定: merge してよい（{}）\n", self.merge_reason)),
@@ -594,6 +618,7 @@ pub fn judge_merge(
         queued,
         queue_errors,
         merged_base_at: baseline.merged.as_ref().map(|m| m.at.clone()),
+        uncommitted_changes: false,
     }))
 }
 
@@ -610,6 +635,24 @@ mod tests {
         r.human_recorded = human.iter().map(|s| s.to_string()).collect();
         r.failures = human.iter().map(|s| RecheckFailure { check: s.to_string(), reason: "文字が小さい".into() }).collect();
         r
+    }
+
+    #[test]
+    fn uncommitted_note_comes_right_before_an_ok_verdict_only() {
+        let mut r = report(0, &[]);
+        r.uncommitted_changes = true;
+        let t = r.render_text();
+        let lines: Vec<&str> = t.trim_end().lines().collect();
+        assert!(lines[lines.len() - 1].starts_with("判定: merge してよい"), "{t}");
+        let prev = lines[lines.len() - 2];
+        assert!(prev.contains("commit") && prev.contains("git status"), "{t}");
+        r.merge = Merge::Blocked;
+        let t = r.render_text();
+        assert!(!t.contains("git status"), "{t}");
+        assert!(t.trim_end().lines().last().unwrap().starts_with("判定: merge しない"), "{t}");
+        let mut clean = report(0, &[]);
+        clean.uncommitted_changes = false;
+        assert!(!clean.render_text().contains("git status"));
     }
 
     #[test]

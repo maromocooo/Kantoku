@@ -33,7 +33,7 @@ pub const WORKER_ENV: &str = "KANTOKU_WORKER";
 #[derive(Debug, Args)]
 pub(crate) struct RehearseArgs {
     /// Repository holding the Daihon v2 script.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Scenario to rehearse.
     #[arg(value_name = "SCENARIO")]
@@ -50,7 +50,7 @@ pub(crate) struct RehearseArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct SpikeRunArgs {
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Spike to run (default: the first one to settle, as in `kantoku spike list`).
     #[arg(value_name = "SPIKE")]
@@ -64,7 +64,7 @@ pub(crate) struct SpikeRunArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct FixArgs {
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Scenario to fix (default: the oldest scenario in the fix queue, else the first scenario with a failing auto check).
     #[arg(long, value_name = "ID")]
@@ -263,6 +263,11 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     } else {
         recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?
     };
+    // merge してよいのに commit していない変更が残っていたら、判定の直前に次の一手を出す。
+    let merge = merge.map(|mut m| {
+        m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(&root);
+        m
+    });
     if json {
         let mut v = serde_json::to_value(&r).unwrap_or_default();
         if let (Some(m), Some(obj)) = (&merge, v.as_object_mut()) {
