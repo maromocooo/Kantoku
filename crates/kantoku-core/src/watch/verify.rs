@@ -391,7 +391,7 @@ impl CoreWatchRunner {
         details.extend(s.rehearsals.iter().map(|r| format!("通し稽古 {}: {} — {}", r.scenario, r.outcome, r.summary)));
         details.extend(s.stuck_notices.iter().cloned());
         details.extend(notes);
-        details.push(s.real_model_line());
+        details.extend(s.real_model_line());
         let mut out = RunnerOutput::new(verdict, headline).with_details(details.join("\n"));
         out.verify = Some(s);
         Ok(out)

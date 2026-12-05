@@ -243,13 +243,16 @@ pub struct VerifySummary {
 
 impl VerifySummary {
     /// The line about [`VerifySummary::real_model_scripts`] shown at the end
-    /// of the watch output.
-    pub fn real_model_line(&self) -> String {
-        format!(
-            "本物のモデルを呼ぶ印（`{}`）の付いた再実行用スクリプト: {} 個（見張ったシナリオの分。続けて 2 回ではなく 1 回だけ走らせる）",
-            super::limits::REAL_MODEL_MARK,
-            self.real_model_scripts
-        )
+    /// of the watch output: only when at least one script carries the mark
+    /// (none at all is an internal detail, so no line).
+    pub fn real_model_line(&self) -> Option<String> {
+        (self.real_model_scripts > 0).then(|| {
+            format!(
+                "本物のモデルを呼ぶ印（`{}`）の付いた再実行用スクリプト: {} 個（見張ったシナリオの分。続けて 2 回ではなく 1 回だけ走らせる）",
+                super::limits::REAL_MODEL_MARK,
+                self.real_model_scripts
+            )
+        })
     }
 }
 

@@ -40,7 +40,7 @@ use kantoku_core::settings::ExecutionMode;
 use kantoku_core::workers::{WorkerKind, WorkerRunner};
 use kantoku_core::watch::host::WatchSpec;
 use kantoku_core::watch::{
-    self, format_interval, ScheduleOwner, TickOutcome, WatchRunner, WatchStatus,
+    self, format_interval, CheckResult, ScheduleOwner, TickOutcome, WatchRunner, WatchStatus,
     WatchTarget, WatchVerdict, Watcher,
 };
 
@@ -565,7 +565,8 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
     let now = chrono_now();
     match outcome {
         TickOutcome::Ran { report } => {
-            let _ = writeln!(out, "[{now}] {}（{}）: {}", report.verdict.label_ja(), report.runner, report.summary);
+            // 中の仕組みの名前（`report.runner`）は出さない（`--json` には残る）。
+            let _ = writeln!(out, "[{now}] {}: {}", report.verdict.label_ja(), report.summary);
             if let Some(line) = &report.changed_during {
                 let _ = writeln!(out, "    {line}");
             }
@@ -587,7 +588,9 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
                 for n in &v.not_verified {
                     let _ = writeln!(out, "    {}: 確かめていない — {}", n.scenario, n.reason);
                 }
-                let _ = writeln!(out, "    {}", v.real_model_line());
+                if let Some(line) = v.real_model_line() {
+                    let _ = writeln!(out, "    {line}");
+                }
             } else if report.verdict == WatchVerdict::Failed {
                 if let Some(d) = &report.details {
                     for line in d.lines() {
@@ -600,6 +603,51 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
             let _ = writeln!(out, "[{now}] {}", other.summary_ja());
         }
     }
+}
+
+/// The first scenario with a failed check in a one-off watch (`None` when
+/// no check failed).
+fn first_failed_scenario(outcome: &TickOutcome) -> Option<&str> {
+    let TickOutcome::Ran { report } = outcome else {
+        return None;
+    };
+    report
+        .verify
+        .as_ref()?
+        .checks
+        .iter()
+        .find(|c| c.result == CheckResult::Failed)
+        .map(|c| c.scenario.as_str())
+}
+
+/// Quote `s` for a POSIX shell when it is not made of plain characters only.
+fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The lines printed at the end of a one-off watch that ended with a failed
+/// check: the fix loop of the first failing scenario and the page, as commands
+/// to type in the same folder (Issue #26). Nothing when no check failed.
+fn next_step_lines(outcome: &TickOutcome, root_arg: &Path, root: &Path) -> Vec<String> {
+    let Some(sid) = first_failed_scenario(outcome) else {
+        return Vec::new();
+    };
+    // `--root` を省いた（カレントディレクトリの）ときは、そのまま打てる短い形にする。
+    let explicit = root_arg != Path::new(".");
+    let root_s = shell_word(&root.to_string_lossy());
+    let fix_root = if explicit { format!(" --root {root_s}") } else { String::new() };
+    let view_root = if explicit { format!(" --workdir {root_s}") } else { String::new() };
+    vec![
+        "次に打つコマンド:".to_string(),
+        format!("  落ちたシナリオを作らせる: kantoku fix{fix_root} --scenario {}", shell_word(sid)),
+        format!("  ページで見る: daihon view{view_root} --serve"),
+    ]
 }
 
 fn chrono_now() -> String {
@@ -638,6 +686,15 @@ fn run_watch(args: &WatchArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dy
         return match watcher.tick(&progress) {
             Ok(outcome) => {
                 print_outcome(&outcome, args.json, out);
+                if !args.json {
+                    let lines = next_step_lines(&outcome, &args.root, &root);
+                    if !lines.is_empty() {
+                        let _ = writeln!(out);
+                        for line in lines {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    }
+                }
                 exit_for(&outcome)
             }
             Err(e) => {
