@@ -13,6 +13,7 @@
 //! kantoku rehearse --root REPO SCENARIO [--persona ID] [--force] [--json]
 //! kantoku spike run --root REPO [SPIKE] [--force] [--json]
 //! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--json]
+//! kantoku build-info [--json]
 //! ```
 //!
 //! The watch reads the repository's Daihon script with `daihon-core` and
@@ -47,7 +48,9 @@ use kantoku_core::watch::{
 pub use kantoku_core::watch::host::default_runner;
 
 mod agents;
+pub mod build_info;
 mod extra;
+mod source_hash;
 
 /// Exit code: success.
 pub const EXIT_OK: i32 = 0;
@@ -201,6 +204,9 @@ enum Command {
     Watch(WatchArgs),
     /// Show the watch state of a repository.
     Status(StatusArgs),
+    /// Show the commit and source hash this binary was built from, and whether
+    /// the source now (or $KANTOKU_BUILD_SOURCE) has the same contents.
+    BuildInfo(build_info::BuildInfoArgs),
     #[command(flatten)]
     Extra(extra::ExtraCommand),
 }
@@ -384,6 +390,7 @@ where
         Command::Daemon { action } => run_daemon(action, out, err),
         Command::Watch(args) => run_watch(&args, deps, out, err),
         Command::Status(args) => run_status(&args, out, err),
+        Command::BuildInfo(args) => build_info::run(&args, out, err),
         Command::Extra(cmd) => extra::run(cmd, deps, out, err),
     }
 }

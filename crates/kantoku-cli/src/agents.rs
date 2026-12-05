@@ -268,7 +268,11 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     let merge = if a.dry_run && matches!(r, FixOutcome::NothingFailing { .. } | FixOutcome::PendingLeft { .. }) {
         None
     } else {
-        recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?
+        recheck::judge_merge_with_tools(&root, &r, &baseline, recheck_runner, &progress, &|| {
+            // 判定のための見張り直しの前に、道具の実行ファイルをいまのソースと中身で比べる
+            // （ソースがこのリポジトリのルートの中にある道具だけ）。
+            crate::build_info::tool_checks(&root)
+        })?
     };
     // merge してよいのに commit していない変更が残っていたら、判定の直前に次の一手を出す。
     let merge = merge.map(|mut m| {
