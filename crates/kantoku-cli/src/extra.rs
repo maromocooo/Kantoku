@@ -48,7 +48,7 @@ pub(crate) enum ExtraCommand {
 #[derive(Debug, Args)]
 pub(crate) struct NotifyArgs {
     /// Repository (notices go to <ROOT>/.kantoku/notifications.jsonl).
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Send the fixed-form sample stuck notice once.
     #[arg(long)]
@@ -59,7 +59,7 @@ pub(crate) struct NotifyArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ManualArgs {
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     #[arg(long)]
     json: bool,
@@ -79,7 +79,7 @@ pub(crate) enum SpikeCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct SpikeListArgs {
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     #[arg(long)]
     json: bool,
@@ -111,7 +111,7 @@ pub(crate) enum JudgeCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct JudgeLogArgs {
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     #[arg(long)]
     json: bool,

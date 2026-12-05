@@ -279,7 +279,7 @@ struct WatchArgs {
 #[derive(Debug, Clone, Args)]
 struct StatusArgs {
     /// Repository whose watch state to show.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     #[arg(long)]
     json: bool,
