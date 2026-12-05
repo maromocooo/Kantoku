@@ -54,7 +54,7 @@ use super::lint;
 use super::repair::{self, RepairLog, RepairMemory, DEFAULT_REPAIR_LIMIT, DEFAULT_REPAIR_WINDOW};
 use super::runner::{
     CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RewriteReason, RewritesExhausted, RunnerOutput, ScenarioNote,
-    ScriptRepair, VerifySummary, WatchRequest,
+    ScriptRepair, UnmetDependency, VerifySummary, WatchRequest,
 };
 use super::strong::{FailureCause, StrongModel, StrongPurpose, StrongReply, StrongRequest, StrongVerdict};
 use super::{WatchRunner, WatchVerdict};
@@ -368,7 +368,14 @@ impl CoreWatchRunner {
         let failed = s.count(CheckResult::Failed) + s.count(CheckResult::Error);
         let verdict = if failed > 0 { WatchVerdict::Failed } else { WatchVerdict::Passed };
         let mut headline = s.headline();
-        if s.checks.is_empty() {
+        if req.scenario.is_some() && s.skipped_for_dependencies() {
+            // 名指ししたシナリオを、依存が満たされていないために 1 つも確かめなかった（合格ではない）。
+            headline = format!(
+                "{} は確かめていない — {}",
+                s.not_verified.iter().map(|n| n.scenario.as_str()).collect::<Vec<_>>().join(", "),
+                s.not_verified.iter().map(|n| n.reason.as_str()).collect::<Vec<_>>().join(" / ")
+            );
+        } else if s.checks.is_empty() {
             headline = format!("確かめる [auto] のチェックがありませんでした（{headline}）");
         }
         if s.format_errors > 0 {
@@ -547,14 +554,26 @@ impl Run<'_> {
             if only.is_some_and(|id| id != view.id) {
                 continue;
             }
+            let mut unmet = Vec::new();
             let reason = if view.status == Status::Declined {
                 Some("見送りのシナリオ".to_string())
             } else if view.status == Status::Undetailed {
                 Some("詳細（scenarios/<id>.md）がない".to_string())
             } else if !ignore_dependencies && !view.blocked_by.is_empty() {
+                unmet = view.blocked_by.iter().map(|d| unmet_dependency(&report, d)).collect();
                 Some(format!(
                     "依存が満たされていない: {}",
-                    view.blocked_by.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")
+                    unmet
+                        .iter()
+                        .map(|u: &UnmetDependency| {
+                            if u.not_passed.len() == 1 && u.not_passed[0] == u.dependency {
+                                u.dependency.clone()
+                            } else {
+                                format!("{}（通っていない: {}）", u.dependency, u.not_passed.join(", "))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))
             } else {
                 None
@@ -563,6 +582,7 @@ impl Run<'_> {
                 Some(reason) => self.summary.not_verified.push(ScenarioNote {
                     scenario: view.id.clone(),
                     reason,
+                    unmet,
                 }),
                 None => out.push(view.id.clone()),
             }
@@ -1599,6 +1619,35 @@ enum Diagnosed {
 
 /// How many re-run scripts of the scenario `sid` carry the mark of a script
 /// calling a real model (r21).
+/// What has not passed in a dependency that is not met: the auto checks of a
+/// scenario that have not passed (`<scenario>/<check>`; the scenario id when
+/// there is none to name), or `spike:<id>` for a spike.
+pub fn unmet_dependency(report: &daihon_core::StatusReport, dep: &daihon_core::Dependency) -> UnmetDependency {
+    let dependency = dep.to_string();
+    let not_passed = match dep {
+        daihon_core::Dependency::Spike(_) => vec![dependency.clone()],
+        daihon_core::Dependency::Scenario(id) => {
+            let ids: Vec<String> = report
+                .scenario(id)
+                .map(|v| {
+                    v.steps
+                        .iter()
+                        .flat_map(|s| &s.checks)
+                        .filter(|c| c.mode.counts_as_auto() && c.status != CheckStatus::Passed)
+                        .map(|c| format!("{id}/{}", c.id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                vec![dependency.clone()]
+            } else {
+                ids
+            }
+        }
+    };
+    UnmetDependency { dependency, not_passed }
+}
+
 fn real_model_scripts(project: &Project, sid: &str) -> usize {
     let Some(dir) = project.abs(&project.script_path(sid, "_")).parent().map(Path::to_path_buf) else {
         return 0;

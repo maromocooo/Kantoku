@@ -46,7 +46,7 @@ pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
 pub use runner::{
     CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RewriteReason, RewritesExhausted, RunnerOutput, ScenarioNote,
-    ScriptRepair, VerifySummary,
+    ScriptRepair, UnmetDependency, VerifySummary,
     WatchRequest,
     WatchRunner, WatchVerdict,
 };
@@ -588,7 +588,11 @@ impl Watcher {
         entry.last_tick_at = Some(report.finished_at.clone());
         entry.last_tick_by = Some(trigger);
         entry.last_tick_outcome = Some("ran".into());
-        if report.verdict.completed() {
+        // 名指ししたシナリオを依存のせいで 1 つも確かめなかったときは、確かめたことにしない
+        // （次の見張り・依存を無視した見張りを「変わっていない」で飛ばさない）。
+        let examined_nothing =
+            report.scenario.is_some() && report.verify.as_ref().is_some_and(|v| v.skipped_for_dependencies());
+        if report.verdict.completed() && !examined_nothing {
             entry.last_fingerprint = Some(fp.value);
         }
         entry.last_report = Some(report.clone());

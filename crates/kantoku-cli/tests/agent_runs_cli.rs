@@ -528,6 +528,117 @@ fn fix_with_nothing_failing_does_nothing() {
     assert!(out.contains("落ちている auto のチェックはありません"), "{out}");
 }
 
+/// A watch whose strong model writes `body` as the re-run script and answers `verdict`
+/// (the merge re-check gets no model, as in the CLI).
+fn strong_watch(body: &'static str, verdict: kantoku_core::watch::strong::StrongVerdict) -> (RunnerFactory, Arc<kantoku_core::watch::MockStrongModel>) {
+    let model = Arc::new(kantoku_core::watch::MockStrongModel::scripting(body, verdict));
+    let m = model.clone();
+    let f: RunnerFactory = Arc::new(move |cfg| {
+        let r = CoreWatchRunner::new().no_model(cfg.no_model);
+        Arc::new(if cfg.no_model { r } else { r.with_strong(m.clone()) }) as Arc<dyn WatchRunner>
+    });
+    (f, model)
+}
+
+fn has_pending_line(out: &str, id: &str) -> bool {
+    out.lines().any(|l| l.contains("検証待ち") && l.contains(id))
+}
+
+#[test]
+fn fix_checks_the_pending_checks_of_the_named_scenario_first_and_judges_without_the_developer() {
+    let (_d, root) = sample_repo();
+    let agents = Agents::new(|_, _| MockResponse { stdout: "KANTOKU_SUMMARY: x\n".into(), ..Default::default() });
+    let (watch, model) = strong_watch("echo ok", kantoku_core::watch::strong::StrongVerdict::Passed);
+    let deps = CliDeps::with_runner(watch).with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["fix", "--root", s(&root), "--scenario", "session-start", "--yes", "--max-retries", "1"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert!(has_pending_line(&out, "session-start/s1-c3"), "{out}");
+    assert!(!out.contains("落ちている auto のチェックはありません"), "{out}");
+    assert!(out.trim_end().lines().last().unwrap().starts_with("判定: merge してよい"), "{out}");
+    assert!(model.seen().iter().any(|r| r.check == "s1-c3"), "the strong model checked s1-c3");
+    assert!(agents.mock.calls().is_empty(), "the developer is not called");
+    assert_eq!(s1c3(&root)["state"], "passed");
+}
+
+#[test]
+fn fix_goes_into_the_loop_when_a_pending_check_of_the_named_scenario_fails() {
+    let (_d, root) = sample_repo();
+    let agents = Agents::new(|_, _| MockResponse { stdout: "KANTOKU_SUMMARY: 何も変えていない\n".into(), ..Default::default() });
+    let (watch, _model) = strong_watch("echo 'NG: まだ'; exit 1", kantoku_core::watch::strong::StrongVerdict::Failed);
+    let deps = CliDeps::with_runner(watch).with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["fix", "--root", s(&root), "--scenario", "session-start", "--yes", "--max-retries", "1"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert!(has_pending_line(&out, "session-start/s1-c3"), "{out}");
+    assert!(out.lines().any(|l| l.contains("session-start/s1-c3") && l.contains("落ちた")), "{out}");
+    assert!(out.trim_end().lines().last().unwrap().starts_with("判定: merge しない"), "{out}");
+    assert_eq!(agents.mock.calls().len(), 1);
+}
+
+#[test]
+fn fix_without_a_model_leaves_the_pending_checks_unverified() {
+    for extra in [&["--dry-run"][..], &["--no-model", "--yes"][..]] {
+        let (_d, root) = sample_repo();
+        let agents = Agents::new(|_, _| MockResponse::default());
+        let (watch, model) = strong_watch("echo ok", kantoku_core::watch::strong::StrongVerdict::Passed);
+        let deps = CliDeps::with_runner(watch).with_agents(agents.factory());
+        let mut args = vec!["fix", "--root", s(&root), "--scenario", "session-start"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run_cli(&deps, &args);
+        assert_eq!(code, EXIT_OK, "{extra:?}: {out}\n{err}");
+        assert!(has_pending_line(&out, "session-start/s1-c3"), "{extra:?}: {out}");
+        let last = out.trim_end().lines().last().unwrap_or_default();
+        if extra.contains(&"--dry-run") {
+            // --dry-run は判定を出さない。
+            assert!(!out.lines().any(|l| l.starts_with("判定: ")), "{extra:?}: {out}");
+        } else {
+            // --no-model は今までどおり判定を出し、その行で検証待ちを確かめていないと言う。
+            assert!(last.starts_with("判定: merge してよい"), "{extra:?}: {out}");
+            assert!(last.contains("検証待ち") && last.contains("確かめていない"), "{extra:?}: {out}");
+        }
+        assert_eq!(model.calls(), 0, "{extra:?}");
+        assert!(agents.mock.calls().is_empty(), "{extra:?}");
+        assert!(!root.join(".kantoku/tasks").exists() || std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().next().is_none(), "{extra:?}: no task");
+    }
+}
+
+#[test]
+fn fix_without_scenario_lists_the_scenarios_with_only_pending_checks() {
+    let (_d, root) = sample_repo();
+    let path = root.join("daihon/state/scenarios/session-handoff.json");
+    let mut v = read_json(&path);
+    v["checks"].as_object_mut().unwrap().remove("s2-c1");
+    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    commit_all(&root);
+    let (code, out, err) = run_cli(&CliDeps::with_runner(script_watch()).with_agents(no_agents()), &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert!(out.contains("落ちている auto のチェックはありません"), "{out}");
+    assert_eq!(
+        out.lines()
+            .filter(|l| l.contains("検証待ち") && l.contains("session-start") && l.contains("session-handoff") && l.contains("kantoku fix --scenario"))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(!root.join(".kantoku/tasks").exists() || std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().next().is_none());
+}
+
+#[test]
+fn a_named_watch_skipped_for_its_dependencies_says_it_did_not_check_and_what_to_do() {
+    let (_d, root) = sample_repo();
+    let deps = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (code, out, err) = run_cli(&deps, &["watch", "--root", s(&root), "--once", "--no-model", "--force", "--scenario", "session-handoff"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let first = out.lines().find(|l| l.starts_with('[')).unwrap();
+    let after = first.split_once("] ").unwrap().1;
+    assert!(!after.starts_with("合格") && !after.starts_with("不合格") && first.contains("確かめていない"), "{out}");
+    assert!(out.contains("session-start/s1-c3"), "{out}");
+    let next = out.lines().find(|l| l.contains("--ignore-dependencies")).unwrap();
+    assert!(next.contains("kantoku watch") && next.contains("--scenario session-handoff"), "{out}");
+    // The skipped run is not remembered as done: the next watch (ignoring dependencies) runs.
+    let (_, out2, _) = run_cli(&deps, &["watch", "--root", s(&root), "--once", "--no-model", "--scenario", "session-handoff", "--ignore-dependencies"]);
+    assert!(out2.contains("session-handoff/s1-c2"), "{out2}");
+}
+
 // ---------------------------------------------------------------------------
 // the watch: a check that keeps failing
 // ---------------------------------------------------------------------------

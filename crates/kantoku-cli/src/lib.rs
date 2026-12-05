@@ -566,7 +566,9 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
     match outcome {
         TickOutcome::Ran { report } => {
             // 中の仕組みの名前（`report.runner`）は出さない（`--json` には残る）。
-            let _ = writeln!(out, "[{now}] {}: {}", report.verdict.label_ja(), report.summary);
+            // 名指ししたシナリオを依存のせいで 1 つも確かめなかったときは、合格とも不合格とも書かない。
+            let label = if dependency_skip(outcome).is_some() { "確かめていない" } else { report.verdict.label_ja() };
+            let _ = writeln!(out, "[{now}] {label}: {}", report.summary);
             if let Some(line) = &report.changed_during {
                 let _ = writeln!(out, "    {line}");
             }
@@ -634,14 +636,41 @@ fn shell_word(s: &str) -> String {
 /// The lines printed at the end of a one-off watch that ended with a failed
 /// check: the fix loop of the first failing scenario and the page, as commands
 /// to type in the same folder (Issue #26). Nothing when no check failed.
-fn next_step_lines(outcome: &TickOutcome, root_arg: &Path, root: &Path) -> Vec<String> {
-    let Some(sid) = first_failed_scenario(outcome) else {
-        return Vec::new();
+/// The scenario named with `--scenario` that a one-off watch did not verify
+/// at all because its dependencies are not met (`None` otherwise).
+fn dependency_skip(outcome: &TickOutcome) -> Option<&kantoku_core::watch::ScenarioNote> {
+    let TickOutcome::Ran { report } = outcome else {
+        return None;
     };
+    report.scenario.as_ref()?;
+    let v = report.verify.as_ref()?;
+    if !v.skipped_for_dependencies() {
+        return None;
+    }
+    v.not_verified.first()
+}
+
+fn next_step_lines(outcome: &TickOutcome, root_arg: &Path, root: &Path) -> Vec<String> {
     // `--root` を省いた（カレントディレクトリの）ときは、そのまま打てる短い形にする。
     let explicit = root_arg != Path::new(".");
     let root_s = shell_word(&root.to_string_lossy());
     let fix_root = if explicit { format!(" --root {root_s}") } else { String::new() };
+    if let Some(note) = dependency_skip(outcome) {
+        // 依存のせいで確かめなかった: 依存ごとに通っていないものと、依存を無視して確かめる打ち方。
+        let mut lines = vec![format!("{} を確かめていません（依存が満たされていない）:", note.scenario)];
+        for u in &note.unmet {
+            lines.push(format!("  依存 {} の通っていないもの: {}", u.dependency, u.not_passed.join(", ")));
+        }
+        lines.push("次に打つコマンド:".to_string());
+        lines.push(format!(
+            "  依存を無視して確かめる: kantoku watch{fix_root} --once --scenario {} --ignore-dependencies",
+            shell_word(&note.scenario)
+        ));
+        return lines;
+    }
+    let Some(sid) = first_failed_scenario(outcome) else {
+        return Vec::new();
+    };
     let view_root = if explicit { format!(" --workdir {root_s}") } else { String::new() };
     vec![
         "次に打つコマンド:".to_string(),

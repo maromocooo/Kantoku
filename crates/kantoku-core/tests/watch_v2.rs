@@ -482,6 +482,7 @@ fn the_fix_loop_rebuilds_a_script_broken_by_the_new_feature() {
         yes: true,
         max_retries: 2,
         timeout: std::time::Duration::from_secs(30),
+        pending_blocker: None,
     };
     let out = run_fix(&root, &dev, watch, &opts, &mut |_| true, &|_| {}).unwrap();
     match out {

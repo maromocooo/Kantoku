@@ -54,6 +54,63 @@ pub struct FixOptions {
     pub yes: bool,
     pub max_retries: u32,
     pub timeout: Duration,
+    /// 名指ししたシナリオの検証待ちのチェックを、強いモデルで確かめられない理由
+    /// （`--no-model`・強いモデルが設定されていないなど）。`None` なら確かめる。
+    /// `dry_run` のときは、これにかかわらず確かめない。
+    pub pending_blocker: Option<String>,
+}
+
+/// 検証待ちのチェック 1 つを、開発役を呼ぶ前に確かめた結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingResult {
+    pub check: String,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// 名指ししたシナリオに落ちているチェックが無く、検証待ちのチェックがあったときの、先に確かめた結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingReport {
+    pub scenario: String,
+    /// 確かめた検証待ちのチェック（通った・落ちた）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified: Vec<PendingResult>,
+    /// 確かめられずに残った検証待ちのチェック（id）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    /// 確かめられなかった理由。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PendingReport {
+    /// 端末に出す文（`検証待ち` と `<シナリオ>/<チェック>` を同じ行に書く）。
+    pub fn render_text(&self) -> String {
+        let sc = &self.scenario;
+        let mut o = String::new();
+        if !self.verified.is_empty() {
+            o.push_str(&format!(
+                "{sc} に落ちている auto のチェックが無く、検証待ちのチェックがあったので、開発役を呼ぶ前に強いモデルで確かめました:\n"
+            ));
+            for v in &self.verified {
+                o.push_str(&format!(
+                    "  検証待ちだった {sc}/{}: {}{}\n",
+                    v.check,
+                    if v.passed { "通った" } else { "落ちた" },
+                    v.summary.as_deref().map(|s| format!(" — {}", one_line(s, 200))).unwrap_or_default()
+                ));
+            }
+        }
+        if !self.unverified.is_empty() {
+            o.push_str(&format!(
+                "検証待ちのチェックが確かめられないまま残っています{}: {}\n",
+                self.reason.as_deref().map(|r| format!("（{r}）")).unwrap_or_default(),
+                self.unverified.iter().map(|c| format!("{sc}/{c}")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        o
+    }
 }
 
 /// 落ちたチェック 1 つ。
@@ -128,6 +185,18 @@ pub enum FixOutcome {
         /// 落ちているが、`--scenario` を付けない修正ループに選ばなかったシナリオ（Sakka の仕分け待ち・オーナーの判断待ち）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         held: Vec<Hold>,
+        /// シナリオを指定しないとき: 落ちているチェックは無いが、検証待ちの自動のチェックがあるシナリオ。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_scenarios: Vec<String>,
+    },
+    /// 名指ししたシナリオに落ちているチェックが無く、検証待ちのチェックが確かめられないまま残った
+    /// （`--no-model`・`--dry-run`・強いモデルが無い）。開発役は呼んでいない。
+    /// `--dry-run` では判定を出さない。それ以外は、呼ぶ側が台本全体をモデルなしで見張り直して判定を出す
+    /// （判定の行で、検証待ちを確かめていないことを言う）。
+    PendingLeft {
+        scenario: String,
+        pending: Vec<String>,
+        reason: String,
     },
     /// `dry_run`: 起票まで。
     Planned { task: FixTask },
@@ -191,6 +260,34 @@ pub fn failing_scenarios(project: &Project, only: Option<&str>) -> Vec<String> {
         report.scenarios.iter().filter(|v| only.is_none_or(|id| id == v.id)).filter(failing).collect();
     cands.sort_by_key(|v| !v.blocked_by.is_empty());
     cands.into_iter().map(|v| v.id.clone()).collect()
+}
+
+/// 検証待ち（記録が無い・検証待ちに戻された・定義が変わって記録が古い）の auto のチェック（一覧の順）。
+pub fn pending_checks(project: &Project, scenario: &str) -> Vec<String> {
+    let report = status_report(&project.script);
+    let Some(view) = report.scenario(scenario) else { return Vec::new() };
+    if view.status == Status::Declined {
+        return Vec::new();
+    }
+    view.steps
+        .iter()
+        .flat_map(|s| &s.checks)
+        .filter(|c| c.mode.counts_as_auto() && matches!(c.status, CheckStatus::Pending | CheckStatus::Stale))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// 落ちている auto のチェックは無いが、検証待ちの auto のチェックがあるシナリオ（一覧の順）。
+pub fn pending_only_scenarios(project: &Project) -> Vec<String> {
+    let report = status_report(&project.script);
+    report
+        .scenarios
+        .iter()
+        .filter(|v| v.status != Status::Declined)
+        .filter(|v| !v.steps.iter().flat_map(|s| &s.checks).any(|c| c.mode.counts_as_auto() && c.status == CheckStatus::Failed))
+        .filter(|v| !pending_checks(project, &v.id).is_empty())
+        .map(|v| v.id.clone())
+        .collect()
 }
 
 /// 落ちている auto のチェック。
@@ -478,9 +575,135 @@ impl Drop for FixRunningMark {
     }
 }
 
+/// 修正ループの結果と、開発役を呼ぶ前に確かめた検証待ちのチェック。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixRun {
+    /// 名指ししたシナリオに落ちているチェックが無く、検証待ちのチェックがあったときだけ。
+    pub pending: Option<PendingReport>,
+    pub outcome: FixOutcome,
+}
+
 /// 修正ループを回す。`confirm` は起票したタスクを見せて着手してよいか聞く
 /// （`yes` なら呼ばない）。
 pub fn run_fix(
+    root: &Path,
+    developer: &dyn WorkerRunner,
+    watch: Arc<dyn WatchRunner>,
+    opts: &FixOptions,
+    confirm: &mut dyn FnMut(&FixTask) -> bool,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<FixOutcome, String> {
+    run_fix_full(root, developer, watch, opts, confirm, progress).map(|r| r.outcome)
+}
+
+/// [`run_fix`] に、先に確かめた検証待ちのチェックを添えて返す。
+///
+/// `--scenario` で名指ししたシナリオに落ちている auto のチェックが無く、検証待ちの auto のチェックが
+/// あるときは、開発役を呼ぶ前に、そのシナリオを（依存を無視して）強いモデルつきの見張りで確かめる。
+/// 落ちたものがあれば、そのまま修正ループに入る。どれも通れば落ちているチェックは無しとして返し、
+/// 呼ぶ側が台本全体を見張り直して判定を出す。確かめられないまま残れば [`FixOutcome::PendingLeft`]。
+pub fn run_fix_full(
+    root: &Path,
+    developer: &dyn WorkerRunner,
+    watch: Arc<dyn WatchRunner>,
+    opts: &FixOptions,
+    confirm: &mut dyn FnMut(&FixTask) -> bool,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<FixRun, String> {
+    let pending = verify_pending_first(root, &watch, opts, progress)?;
+    if let Some(p) = &pending {
+        let project = notice::open_project(root)?;
+        if !p.unverified.is_empty() && select_failing(&project, Some(&p.scenario)).is_none() {
+            let outcome = FixOutcome::PendingLeft {
+                scenario: p.scenario.clone(),
+                pending: p.unverified.clone(),
+                reason: p.reason.clone().unwrap_or_default(),
+            };
+            return Ok(FixRun { pending, outcome });
+        }
+    }
+    let mut outcome = run_fix_inner(root, developer, watch, opts, confirm, progress)?;
+    if let (Some(p), FixOutcome::NothingFailing { message, .. }) = (&pending, &mut outcome) {
+        *message = format!("`{}` の検証待ちのチェックを確かめて、どれも通りました（落ちているチェックは無し）", p.scenario);
+    }
+    Ok(FixRun { pending, outcome })
+}
+
+/// 名指ししたシナリオに落ちている auto のチェックが無く、検証待ちの auto のチェックがあれば、
+/// 強いモデルつきの見張りで確かめる（`dry_run`・`pending_blocker` のときは確かめずに残す）。
+/// 当てはまらなければ `None`。
+fn verify_pending_first(
+    root: &Path,
+    watch: &Arc<dyn WatchRunner>,
+    opts: &FixOptions,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<Option<PendingReport>, String> {
+    let Some(id) = opts.scenario.as_deref() else { return Ok(None) };
+    let project = notice::open_project(root)?;
+    if project.script.scenario(id).is_none() || select_failing(&project, Some(id)).is_some() {
+        return Ok(None);
+    }
+    let pending = pending_checks(&project, id);
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    drop(project);
+    let left = |reason: String| PendingReport {
+        scenario: id.to_string(),
+        verified: Vec::new(),
+        unverified: pending.clone(),
+        reason: Some(reason),
+    };
+    if opts.dry_run {
+        return Ok(Some(left("--dry-run なので確かめていない。タスクも作っていない".into())));
+    }
+    if let Some(why) = &opts.pending_blocker {
+        return Ok(Some(left(format!("{why}。開発役は呼んでいない"))));
+    }
+    progress(&format!(
+        "{id} に落ちている auto のチェックは無く、検証待ちのチェック（{}）があるので、開発役を呼ぶ前に強いモデルで確かめます",
+        pending.join(", ")
+    ));
+    // 依存（ほかのシナリオ）が満たされていなくても確かめる。
+    let watcher = Watcher::new(WatchTarget::new(root, Some(id.to_string())), watch.clone())
+        .skip_unchanged(false)
+        .ignore_dependencies(true);
+    let outcome = watcher.tick(progress).map_err(|e| format!("見張りを回せません: {e}"))?;
+    let report = match &outcome {
+        TickOutcome::Ran { report } => report,
+        other => return Ok(Some(left(format!("見張りが走らなかった: {}", other.summary_ja())))),
+    };
+    let checks = report.verify.as_ref().map(|v| v.checks.clone()).unwrap_or_default();
+    let mut out = PendingReport { scenario: id.to_string(), verified: Vec::new(), unverified: Vec::new(), reason: None };
+    let mut why: Vec<String> = Vec::new();
+    for cid in &pending {
+        match checks.iter().find(|c| c.scenario == id && &c.check == cid) {
+            Some(c) if matches!(c.result, CheckResult::Passed | CheckResult::Failed) => out.verified.push(PendingResult {
+                check: cid.clone(),
+                passed: c.result == CheckResult::Passed,
+                summary: c.summary.clone(),
+            }),
+            Some(c) => {
+                out.unverified.push(cid.clone());
+                why.push(format!(
+                    "{cid}: {}{}",
+                    c.result.label_ja(),
+                    c.summary.as_deref().map(|s| format!(" — {}", one_line(s, 120))).unwrap_or_default()
+                ));
+            }
+            None => {
+                out.unverified.push(cid.clone());
+                why.push(format!("{cid}: 見張りで確かめられなかった"));
+            }
+        }
+    }
+    if !why.is_empty() {
+        out.reason = Some(why.join(" / "));
+    }
+    Ok(Some(out))
+}
+
+fn run_fix_inner(
     root: &Path,
     developer: &dyn WorkerRunner,
     watch: Arc<dyn WatchRunner>,
@@ -540,6 +763,7 @@ pub fn run_fix(
             },
             scenario: opts.scenario.clone(),
             held,
+            pending_scenarios: if opts.scenario.is_none() { pending_only_scenarios(&project) } else { Vec::new() },
         });
     };
     let started = chrono::Local::now().fixed_offset();

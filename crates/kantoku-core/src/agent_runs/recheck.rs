@@ -495,7 +495,11 @@ pub fn judge_merge(
     progress: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<MergeReport>, String> {
     let scenario = match outcome {
+        // 起票だけ・断られたときは、判定を出さない。
         FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => return Ok(None),
+        // 名指ししたシナリオの検証待ちが確かめられないまま残った（`--no-model`・強いモデルが無い）ときも、
+        // 今までどおり台本全体をモデルなしで見張り直して判定を出す（判定の行で確かめていないことを言う）。
+        FixOutcome::PendingLeft { scenario, .. } => scenario.clone(),
         // 担当のシナリオに落ちが無い（前の修正ループで通ったなど）ときも、判定は必ず出す。
         FixOutcome::NothingFailing { scenario, .. } => scenario.clone().unwrap_or_default(),
         FixOutcome::ScriptTouched { scenario, .. } => {
@@ -593,7 +597,12 @@ pub fn judge_merge(
     );
     let head = match outcome {
         FixOutcome::NothingFailing { .. } if scenario.is_empty() => "落ちている auto のチェックはなく".to_string(),
-        FixOutcome::NothingFailing { .. } => format!("担当の {scenario} に落ちている auto のチェックはなく"),
+        FixOutcome::NothingFailing { message, .. } if message.contains("検証待ち") => {
+            format!("担当の {scenario} の検証待ちのチェックを確かめてどれも通り")
+        }
+        FixOutcome::NothingFailing { .. } | FixOutcome::PendingLeft { .. } => {
+            format!("担当の {scenario} に落ちている auto のチェックはなく")
+        }
         _ => format!("担当の {scenario} が通り"),
     };
     let (merge, merge_reason) = if newly.is_empty() {
@@ -612,6 +621,13 @@ pub fn judge_merge(
     } else {
         (Merge::Blocked, format!("修正ループのあいだに落ちるようになったチェックがある: {}", newly.join(", ")))
     };
+    let mut merge_reason = merge_reason;
+    if let FixOutcome::PendingLeft { pending, .. } = outcome {
+        merge_reason.push_str(&format!(
+            "。名指しした {scenario} の検証待ち（{}）は確かめていない",
+            pending.iter().map(|c| format!("{scenario}/{c}")).collect::<Vec<_>>().join(", ")
+        ));
+    }
     // 前から落ちていた自動のチェックは、merge してよいかに関わらず順番待ちに入れる。
     let mut queue_errors = Vec::new();
     let queued = enqueue_already(&mut project, &already, &mut queue_errors);

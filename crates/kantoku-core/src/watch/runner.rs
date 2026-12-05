@@ -204,6 +204,41 @@ pub struct ScriptRepair {
 pub struct ScenarioNote {
     pub scenario: String,
     pub reason: String,
+    /// Dependencies that are not met (only when the scenario was skipped for
+    /// its dependencies), each with what has not passed yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet: Vec<UnmetDependency>,
+}
+
+/// A dependency that is not met, and what has not passed in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmetDependency {
+    /// The dependency as written in `after:` (`<scenario>` or `spike:<id>`).
+    pub dependency: String,
+    /// What has not passed: `<scenario>/<check>` for the auto checks of a
+    /// scenario, `spike:<id>` for a spike (the scenario id when it has no
+    /// check to name).
+    pub not_passed: Vec<String>,
+}
+
+impl ScenarioNote {
+    /// `通っていないもの: a/s1-c3, spike:x` (empty when no dependency is unmet).
+    pub fn not_passed_ja(&self) -> String {
+        let all: Vec<&str> = self.unmet.iter().flat_map(|u| u.not_passed.iter().map(|s| s.as_str())).collect();
+        if all.is_empty() {
+            String::new()
+        } else {
+            format!("通っていないもの: {}", all.join(", "))
+        }
+    }
+}
+
+impl VerifySummary {
+    /// The run (named with `--scenario`) verified nothing because the
+    /// scenario's dependencies are not met.
+    pub fn skipped_for_dependencies(&self) -> bool {
+        self.checks.is_empty() && !self.not_verified.is_empty() && self.not_verified.iter().all(|n| !n.unmet.is_empty())
+    }
 }
 
 /// Check-by-check result of a daihon-core watch run.
