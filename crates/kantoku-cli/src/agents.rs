@@ -253,9 +253,11 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     };
     // 修正ループの前に落ちていたチェックを控える（merge の判定で「前から落ちていた」に分ける）。
     let before_project = kantoku_core::notice::open_project(&root)?;
+    // 最後に merge した時点の控えの日時は、下の控えで書き換わる前に読む（今回足した・変えたチェックの印に使う）。
+    let merged_at = review_hints::read_merged_at(&root);
     let baseline = Baseline::capture_for_fix(&root, &before_project);
     // 修正ループを始めた時点の自動のチェックの状態を控える（締めの手がかりに使う。判定には使わない）。
-    let checks_before = review_hints::ChecksBefore::capture(&before_project);
+    let checks_before = review_hints::ChecksBefore::capture_with_merged_at(&before_project, merged_at.as_deref());
     drop(before_project);
     let run = fix::run_fix_full(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
     let (pending, r) = (run.pending, run.outcome);
