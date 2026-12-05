@@ -42,6 +42,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
+use daihon_core::state::ScenarioState;
+use daihon_core::Project;
 use serde::{Deserialize, Serialize};
 
 use super::lock::{self, FileLock};
@@ -513,6 +515,35 @@ fn link(to: &Path, at: &Path) -> Result<(), String> {
 fn link(_to: &Path, _at: &Path) -> Result<(), String> {
     // Without symbolic links the entry is left out of the copy.
     Ok(())
+}
+
+/// Put the record of `scenario/check` that the run has just written to the
+/// working folder (`project`, whose state is the one just written) into the
+/// copy's state too (Issue #48), so that the checks that run later in the copy
+/// read what this run has recorded so far. Only that one check's entry is
+/// replaced in the copy's `state/scenarios/<scenario>.json`; anything else
+/// written to the working folder meanwhile (people, other records) stays out
+/// of the copy. The state is read and written with daihon-core's types. Only
+/// for v2 scripts (a v1 script keeps its records in the scenario files).
+pub fn mirror_check_record(project: &Project, copy: &Path, scenario: &str, check: &str) -> Result<(), String> {
+    if project.script.version != daihon_core::Version::V2 || same_dir(copy, &project.root) {
+        return Ok(());
+    }
+    let Some(entry) = project.script.state.scenarios.get(scenario).and_then(|s| s.checks.get(check)) else {
+        return Ok(());
+    };
+    let rel = format!("{}/scenarios/{scenario}.json", project.script.state_dir());
+    let path = copy.join(&rel);
+    let mut st = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<ScenarioState>(&t).ok())
+        .filter(|s| s.scenario == scenario)
+        .unwrap_or_else(|| ScenarioState::new(scenario));
+    st.checks.insert(check.to_string(), entry.clone());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    daihon_core::common::atomic_write(&path, &daihon_core::state::to_json_string(&st)).map_err(|e| format!("{rel}: {e}"))
 }
 
 /// Copy the folder `src` into `dst` (files added or replaced; nothing removed).
