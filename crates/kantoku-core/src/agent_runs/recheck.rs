@@ -324,6 +324,64 @@ pub struct RecheckFailure {
     pub reason: String,
 }
 
+/// 判定の前に、道具（kantoku・daihon・sakka）の実行ファイルをいまのソースと比べた結果 1 つ。
+/// `kantoku fix --json` の `tools` に並ぶ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolCheck {
+    /// 道具の名前（`kantoku`・`daihon`・`sakka`）。
+    pub name: String,
+    /// 実行ファイルを作ったときの commit（分からない・答えないときは `None`）。
+    pub commit: Option<String>,
+    /// 道具のソースの場所（答えないときは `None`）。
+    pub source: Option<String>,
+    /// `same`・`different`・`unknown`。
+    pub source_check: String,
+}
+
+impl ToolCheck {
+    pub fn is_different(&self) -> bool {
+        self.source_check == "different"
+    }
+
+    fn label(&self) -> String {
+        match self.commit.as_deref() {
+            Some(c) => format!("{}（{}）", self.name, c.chars().take(7).collect::<String>()),
+            None => format!("{}（commit 不明）", self.name),
+        }
+    }
+}
+
+/// 道具を比べた結果の行（違う・同じ・比べられないの順に、それぞれ 1 行）。
+pub fn render_tool_lines(tools: &[ToolCheck]) -> String {
+    let mut o = String::new();
+    let different: Vec<String> = tools.iter().filter(|t| t.is_different()).map(|t| t.label()).collect();
+    let same: Vec<String> = tools.iter().filter(|t| t.source_check == "same").map(|t| t.label()).collect();
+    let unknown: Vec<String> = tools
+        .iter()
+        .filter(|t| t.source_check != "same" && !t.is_different())
+        .map(|t| {
+            if t.source.is_none() {
+                format!("{}（build-info --json に答えない）", t.name)
+            } else {
+                format!("{}（いまのソースを読めない）", t.name)
+            }
+        })
+        .collect();
+    if !different.is_empty() {
+        o.push_str(&format!(
+            "道具の実行ファイルがいまのソースと違う: {}（作り直してから出し直す）\n",
+            different.join("、")
+        ));
+    }
+    if !same.is_empty() {
+        o.push_str(&format!("道具の実行ファイルはいまのソースと同じ: {}\n", same.join("、")));
+    }
+    if !unknown.is_empty() {
+        o.push_str(&format!("道具の実行ファイルをいまのソースと比べられない: {}\n", unknown.join("、")));
+    }
+    o
+}
+
 /// 台本全体の見張り直しの結果と merge の判定。`kantoku fix --json` の出力の上の段に並ぶ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MergeReport {
@@ -364,6 +422,12 @@ pub struct MergeReport {
     /// `changed_existing` として上の段に並ぶ。
     #[serde(flatten)]
     pub review: Option<super::review_hints::ReviewHints>,
+    /// 判定の前に、道具の実行ファイルをいまのソースと比べた結果（ソースが修正ループのリポジトリの
+    /// ルートの中にある道具と、`build-info --json` に答えない道具だけ。当たる道具が無ければ空）。
+    pub tools: Vec<ToolCheck>,
+    /// 判定の直前に出す次の一手（道具がいまのソースと違って止めたときなど）。
+    #[serde(skip)]
+    pub next_step: Option<String>,
 }
 
 impl MergeReport {
@@ -384,6 +448,8 @@ impl MergeReport {
             merged_base_at: None,
             uncommitted_changes: false,
             review: None,
+            tools: Vec::new(),
+            next_step: None,
         }
     }
 
@@ -398,6 +464,8 @@ impl MergeReport {
     /// 端末に出す文（最後の行が判定）。
     pub fn render_text(&self) -> String {
         let mut o = String::new();
+        // 道具をいまのソースと比べた結果は、見張り直しより前に比べたので先に出す。
+        o.push_str(&render_tool_lines(&self.tools));
         if self.rechecked {
             o.push_str(&format!(
                 "台本全体をモデルなしで見張り直しました{}\n",
@@ -476,6 +544,10 @@ impl MergeReport {
             o.push_str(UNCOMMITTED_NOTE);
             o.push('\n');
         }
+        if let Some(next) = &self.next_step {
+            o.push_str(next);
+            o.push('\n');
+        }
         match self.merge {
             Merge::Ok => o.push_str(&format!("判定: merge してよい（{}）\n", self.merge_reason)),
             Merge::Blocked => o.push_str(&format!("判定: merge しない（{}）\n", self.merge_reason)),
@@ -493,6 +565,21 @@ pub fn judge_merge(
     baseline: &Baseline,
     recheck: Arc<dyn WatchRunner>,
     progress: &(dyn Fn(&str) + Sync),
+) -> Result<Option<MergeReport>, String> {
+    judge_merge_with_tools(root, outcome, baseline, recheck, progress, &Vec::new)
+}
+
+/// [`judge_merge`] に、判定のための見張り直しの前に道具をいまのソースと比べる口を足したもの。
+/// `tools` は見張り直しを走らせるときだけ呼ぶ。比べた道具が 1 つでも `different` なら、
+/// 見張り直さずに「merge しない」にし、作り直してから出し直す次の一手を判定の直前に出す
+/// （道具を自分で作り直さない）。
+pub fn judge_merge_with_tools(
+    root: &Path,
+    outcome: &FixOutcome,
+    baseline: &Baseline,
+    recheck: Arc<dyn WatchRunner>,
+    progress: &(dyn Fn(&str) + Sync),
+    tools: &dyn Fn() -> Vec<ToolCheck>,
 ) -> Result<Option<MergeReport>, String> {
     let scenario = match outcome {
         // 起票だけ・断られたときは、判定を出さない。
@@ -523,6 +610,24 @@ pub fn judge_merge(
         }
         FixOutcome::Resolved { scenario, .. } => scenario.clone(),
     };
+    let tools = tools();
+    let different: Vec<&str> = tools.iter().filter(|t| t.is_different()).map(|t| t.name.as_str()).collect();
+    if !different.is_empty() {
+        let names = different.join("、");
+        let mut r = MergeReport::not_resolved(format!(
+            "道具の実行ファイルがいまのソースと違う: {names}。古い道具で確かめた判定にしないため、台本全体は見張り直していない"
+        ));
+        let again = if scenario.is_empty() {
+            "kantoku fix --yes".to_string()
+        } else {
+            format!("kantoku fix --scenario {scenario} --yes")
+        };
+        r.next_step = Some(format!(
+            "次の一手: 道具（{names}）を作り直してから {again} を打つ（修正ループは道具を作り直さない）"
+        ));
+        r.tools = tools;
+        return Ok(Some(r));
+    }
     progress("台本全体をモデルなしで見張り直します（merge してよいかを決める）");
     let watcher = Watcher::new(WatchTarget::new(root, None), recheck).skip_unchanged(false).ignore_dependencies(true);
     let tick = watcher.tick(progress).map_err(|e| format!("台本全体の見張り直しを回せません: {e}"))?;
@@ -646,6 +751,8 @@ pub fn judge_merge(
         merged_base_at: baseline.merged.as_ref().map(|m| m.at.clone()),
         uncommitted_changes: false,
         review: None,
+        tools,
+        next_step: None,
     }))
 }
 
@@ -759,5 +866,44 @@ mod tests {
         assert!(none.contains("  修正ループのあいだに人が記録したもの: 無し\n"), "{none}");
         let v = serde_json::to_value(report(0, &["b/s2-c2"])).unwrap();
         assert_eq!(v["human_recorded"], serde_json::json!(["b/s2-c2"]));
+    }
+
+    fn tool(name: &str, check: &str, commit: Option<&str>, source: Option<&str>) -> ToolCheck {
+        ToolCheck {
+            name: name.into(),
+            commit: commit.map(str::to_string),
+            source: source.map(str::to_string),
+            source_check: check.into(),
+        }
+    }
+
+    #[test]
+    fn tool_lines_come_before_the_next_step_and_the_verdict() {
+        let mut r = report(0, &[]);
+        r.tools = vec![
+            tool("daihon", "same", Some("abcdef0123456789abcdef0123456789abcdef01"), Some("/r/daihon")),
+            tool("sakka", "unknown", None, None),
+        ];
+        let t = r.render_text();
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].contains("daihon") && lines[0].contains("同じ") && lines[0].contains("abcdef0"), "{t}");
+        assert!(lines[1].contains("sakka") && lines[1].contains("比べられない"), "{t}");
+        assert!(lines.last().unwrap().starts_with("判定: merge してよい"), "{t}");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["tools"][1], serde_json::json!({"name": "sakka", "commit": null, "source": null, "source_check": "unknown"}));
+        // 当たる道具が無ければ空の配列。
+        assert_eq!(serde_json::to_value(report(0, &[])).unwrap()["tools"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_different_tool_is_named_and_the_next_step_is_right_before_the_verdict() {
+        let mut r = MergeReport::not_resolved("道具の実行ファイルがいまのソースと違う: kantoku".into());
+        r.tools = vec![tool("kantoku", "different", None, Some("/r/k"))];
+        r.next_step = Some("次の一手: 道具（kantoku）を作り直してから kantoku fix --scenario a --yes を打つ".into());
+        let t = r.render_text();
+        let lines: Vec<&str> = t.trim_end().lines().collect();
+        assert!(lines[0].contains("kantoku") && lines[0].contains("違う"), "{t}");
+        assert!(lines[lines.len() - 2].contains("kantoku fix --scenario a --yes"), "{t}");
+        assert!(lines[lines.len() - 1].starts_with("判定: merge しない") && lines[lines.len() - 1].contains("kantoku"), "{t}");
     }
 }
