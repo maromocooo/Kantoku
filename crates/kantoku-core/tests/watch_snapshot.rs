@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use kantoku_core::agent_runs::rehearse::{rehearse, RehearseOptions, RehearseResult};
 use kantoku_core::agent_runs::spike::{run_spike, SpikeRunOptions, SpikeRunResult};
-use kantoku_core::notice::daihon_core::{By, CheckRecord, Project, RecordState};
+use kantoku_core::notice::daihon_core::{By, CheckRecord, Evidence, Project, RecordState};
 use kantoku_core::watch::snapshot;
 use kantoku_core::watch::strong::{StrongReply, StrongVerdict};
 use kantoku_core::watch::{AgentCliStrongModel, CheckResult, CoreWatchRunner, MockStrongModel, StrongModel, TickOutcome, WatchTarget, Watcher};
@@ -267,4 +267,78 @@ fn a_rehearsal_keeps_its_record_when_the_working_folder_changes() {
     let e = rehearse(&root2, &bad, &opts).unwrap_err();
     assert!(e.contains("Yakusha が台本ディレクトリを変えたため、結果を使いません"), "{e}");
     assert!(!std::fs::read_to_string(root2.join("daihon/scenarios.md")).unwrap().contains("fake"));
+}
+
+/// Issue #48: each record the watch writes to the working folder is also put
+/// into its copy, so a later check in the copy reads what the same watch has
+/// recorded so far — while other changes made in the working folder meanwhile
+/// (a person's record, other files) still stay out of the copy.
+#[test]
+fn a_later_check_in_the_copy_reads_the_records_of_the_same_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = hello_repo(dir.path());
+    // s1-c3 reads the copy's record of s1-c1 and the copy's notes.txt.
+    let md = root.join("daihon/scenarios/hello.md");
+    let t = std::fs::read_to_string(&md).unwrap().replace(
+        "  - title: 読める\n",
+        "  - title: 読める\n- [auto] s1-c3: 記録を読む → s1-c1 が通っている\n  - covers: r1\n",
+    );
+    std::fs::write(&md, t).unwrap();
+    let p = Project::open(&root).unwrap();
+    let hash = |c: &str| p.script.scenario("hello").unwrap().check(c).unwrap().def_hash.clone();
+    let (h1, h3) = (hash("s1-c1"), hash("s1-c3"));
+    let mut p = Project::open(&root).unwrap();
+    p.record_check("hello", "s1-c1", CheckRecord::new(RecordState::Failed, By::Script).actor("t").evidence(Evidence {
+        script: Some("daihon/state/scripts/hello/s1-c1.sh".into()),
+        exit_code: Some(1),
+        summary: Some("前の回で落ちた".into()),
+        ..Default::default()
+    }))
+        .unwrap();
+    let notes = root.join("notes.txt");
+    write(
+        &root,
+        "daihon/state/scripts/hello/s1-c1.sh",
+        &format!(
+            "#!/usr/bin/env bash\n# daihon-check: hello/s1-c1\n# def-hash: {h1}\nprintf 'edited\\n' >> '{}'\ntest \"$(cat greeting.txt)\" = hi\n",
+            notes.display()
+        ),
+    );
+    write(
+        &root,
+        "daihon/state/scripts/hello/s1-c3.sh",
+        &format!(
+            "#!/usr/bin/env bash\n# daihon-check: hello/s1-c3\n# def-hash: {h3}\n\
+             grep -A4 '\"s1-c1\"' daihon/state/scenarios/hello.json | grep -q '\"state\": \"passed\"' || {{ echo 'NG: s1-c1'; exit 1; }}\n\
+             grep -q edited notes.txt && {{ echo 'NG: notes'; exit 1; }}\n\
+             grep -q '\"s1-c2\"' daihon/state/scenarios/hello.json && {{ echo 'NG: s1-c2'; exit 1; }}\n\
+             echo OK\n"
+        ),
+    );
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "scripts"]);
+    // A person records s1-c2 in the working folder while the watch runs (before s1-c1 is checked).
+    let working = root.clone();
+    let progress = move |line: &str| {
+        if line.contains("s1-c1: 確かめています") {
+            let mut p = Project::open(&working).unwrap();
+            p.record_check("hello", "s1-c2", CheckRecord::new(RecordState::Passed, By::Human).actor("owner")).unwrap();
+        }
+    };
+    let w = Watcher::new(WatchTarget::new(&root, Some("hello".into())), Arc::new(CoreWatchRunner::new().no_model(true)))
+        .skip_unchanged(false);
+    let report = match w.tick(&progress).unwrap() {
+        TickOutcome::Ran { report } => report,
+        other => panic!("did not run: {other:?}"),
+    };
+    let checks = report.verify.unwrap().checks;
+    let result = |c: &str| checks.iter().find(|o| o.check == c).unwrap().clone();
+    assert_eq!(result("s1-c1").result, CheckResult::Passed, "{checks:?}");
+    assert_eq!(result("s1-c3").result, CheckResult::Passed, "{checks:?}");
+    let st = state(&root);
+    assert_eq!(st["checks"]["s1-c1"]["result"]["state"], "passed");
+    assert_eq!(st["checks"]["s1-c3"]["result"]["state"], "passed");
+    assert_eq!(st["checks"]["s1-c2"]["result"]["by"], "human", "the person's record stays in the working folder");
+    assert!(std::fs::read_to_string(&notes).unwrap().contains("edited"), "the working folder was written to");
+    assert_eq!(copies_of(&root), 0);
 }

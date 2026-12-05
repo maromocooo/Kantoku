@@ -735,7 +735,16 @@ impl Run<'_> {
 
     fn record(&self, project: &mut Project, sid: &str, check: &Check, rec: CheckRecord, o: &mut CheckOutcome) -> bool {
         match project.record_check_redacted(sid, &check.id, rec) {
-            Ok(()) => true,
+            Ok(()) => {
+                // 同じ記録を写しの中にも入れる。あとから写しの中で走るチェックが、
+                // この見張りのそこまでの記録を読めるように（Issue #48）。
+                if self.work != self.root {
+                    if let Err(e) = super::snapshot::mirror_check_record(project, self.work, sid, &check.id) {
+                        self.note(&format!("{sid}/{}: 写しの中の記録を書けませんでした: {e}", check.id));
+                    }
+                }
+                true
+            }
             Err(e) => {
                 o.result = CheckResult::Error;
                 o.summary = Some(format!("状態に記録できませんでした: {e}"));
