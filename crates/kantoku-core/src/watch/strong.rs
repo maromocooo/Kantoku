@@ -271,6 +271,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          - 先頭 10 行以内に次の 2 行を入れる:\n{header}\n\
          - カレントディレクトリはリポジトリのルート。終了コードは 0 = 通った、77 = この環境では実行できない、それ以外 = 落ちた。\n\
          {scope}\
+         {ng_line}\
          {style}\
          {rerun}\
          {background}\
@@ -291,6 +292,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         header = req.header,
         draft = req.draft_path.strip_prefix(&req.root).unwrap_or(&req.draft_path).display(),
         scope = SCRIPT_SCOPE_RULES,
+        ng_line = super::lint::NG_LINE_RULE,
         style = super::lint::STYLE_RULE,
         rerun = super::lint::RERUN_RULE,
         background = super::lint::BACKGROUND_RULE,
@@ -456,6 +458,21 @@ mod tests {
         let p = agent_prompt(&req);
         assert!(p.contains("- 4 行目: echo bad"), "{p}");
         assert!(p.contains("チェック s1-c1:"), "{p}");
+    }
+
+    #[test]
+    fn every_prompt_asks_for_the_cause_on_an_ng_line_after_the_script_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path());
+        for purpose in [StrongPurpose::FirstVerify, StrongPurpose::Regenerate, StrongPurpose::Escalated, StrongPurpose::Diagnose] {
+            req.purpose = purpose;
+            let p = agent_prompt(&req);
+            let rules_at = p.lines().position(|l| l.starts_with("スクリプトの決まり")).expect("rules heading");
+            let after: Vec<&str> = p.lines().skip(rules_at + 1).collect();
+            assert!(after.iter().any(|l| l.starts_with("- ") && l.contains("NG:") && l.contains("落ち")), "{p}");
+            assert!(after.iter().any(|l| l.starts_with("- ") && l.contains("通ったときは `NG:` で始まる行を出さない")), "{p}");
+            assert!(after.iter().any(|l| l.starts_with("- 書く場所（リポジトリのルートから）: ")), "{p}");
+        }
     }
 
     #[test]
