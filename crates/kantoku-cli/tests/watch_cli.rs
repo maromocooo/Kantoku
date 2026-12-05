@@ -99,7 +99,7 @@ fn watch_once_runs_without_a_database_and_skips_unchanged_code() {
 
     let (code, out, err) = run_cli(&["watch", "--root", repo_s, "--once"], &deps);
     assert_eq!(code, EXIT_OK, "{out}{err}");
-    assert!(out.contains("合格（mock）: mock: 3/3 scenarios passed"), "{out}");
+    assert!(out.contains("合格: mock: 3/3 scenarios passed"), "{out}");
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
     assert!(repo.join(".kantoku/watch/state.json").is_file());
     assert_eq!(
