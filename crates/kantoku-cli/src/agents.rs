@@ -229,6 +229,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         yes: a.yes,
         max_retries: a.max_retries,
         timeout: timeout(),
+        pending_blocker: pending_blocker(a.no_model),
     };
     // --dry-run は開発役を用意しない（起票だけ）。
     let developer = if a.dry_run {
@@ -256,14 +257,15 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     // 修正ループを始めた時点の自動のチェックの状態を控える（締めの手がかりに使う。判定には使わない）。
     let checks_before = review_hints::ChecksBefore::capture(&before_project);
     drop(before_project);
-    let r = fix::run_fix(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
+    let run = fix::run_fix_full(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
+    let (pending, r) = (run.pending, run.outcome);
     // 担当のシナリオが通ったら、台本全体をモデルなしで見張り直して merge してよいかを決める。
     let recheck_runner = deps.runner(&RunnerConfig {
         no_model: true,
         rehearse: false,
     });
     // --dry-run で落ちたチェックがないときは記録を変えない（見張り直さない）。
-    let merge = if a.dry_run && matches!(r, FixOutcome::NothingFailing { .. }) {
+    let merge = if a.dry_run && matches!(r, FixOutcome::NothingFailing { .. } | FixOutcome::PendingLeft { .. }) {
         None
     } else {
         recheck::judge_merge(&root, &r, &baseline, recheck_runner, &progress)?
@@ -281,6 +283,9 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     });
     if json {
         let mut v = serde_json::to_value(&r).unwrap_or_default();
+        if let (Some(p), Some(obj)) = (&pending, v.as_object_mut()) {
+            obj.insert("pending".into(), serde_json::to_value(p).unwrap_or_default());
+        }
         if let (Some(m), Some(obj)) = (&merge, v.as_object_mut()) {
             if let Some(mo) = serde_json::to_value(m).ok().and_then(|x| x.as_object().cloned()) {
                 obj.extend(mo);
@@ -288,12 +293,34 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         }
         print_json(out, &v);
     } else {
+        if let FixOutcome::PendingLeft { scenario, .. } = &r {
+            // 落ちているチェックが無いことは今までどおり言い、そのあとに確かめられずに残った検証待ちを出す。
+            let _ = writeln!(out, "`{scenario}` に落ちている auto のチェックはありません");
+        }
+        if let Some(p) = &pending {
+            let _ = write!(out, "{}", p.render_text());
+        }
         print_fix(&r, &root, out);
         if let Some(m) = &merge {
             let _ = write!(out, "{}", m.render_text());
         }
     }
     Ok(fix_exit_code(&r, merge.as_ref()))
+}
+
+/// 名指ししたシナリオの検証待ちのチェックを強いモデルで確かめられない理由（確かめられるなら `None`）。
+fn pending_blocker(no_model: bool) -> Option<String> {
+    if no_model {
+        return Some("--no-model なので確かめていない".into());
+    }
+    match kantoku_core::watch::host::strong_choice_from_env() {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!(
+            "強いモデルが設定されていない（{}）ので確かめていない",
+            kantoku_core::watch::host::STRONG_MODEL_ENV
+        )),
+        Err(e) => Some(format!("強いモデルを使えないので確かめていない（{e}）")),
+    }
 }
 
 /// 修正ループの担当のシナリオ（決まっていなければ `None`）。
@@ -303,7 +330,8 @@ fn fix_scenario(r: &FixOutcome) -> Option<String> {
         FixOutcome::Resolved { scenario, .. }
         | FixOutcome::ScriptTouched { scenario, .. }
         | FixOutcome::ScriptReported { scenario, .. }
-        | FixOutcome::GaveUp { scenario, .. } => Some(scenario.clone()),
+        | FixOutcome::GaveUp { scenario, .. }
+        | FixOutcome::PendingLeft { scenario, .. } => Some(scenario.clone()),
         FixOutcome::Planned { task } | FixOutcome::Declined { task } => Some(task.scenario.clone()),
     }
 }
@@ -314,7 +342,7 @@ fn fix_exit_code(r: &FixOutcome, merge: Option<&MergeReport>) -> i32 {
         FixOutcome::Planned { .. } => EXIT_OK,
         FixOutcome::Declined { .. } => EXIT_REFUSED,
         FixOutcome::ScriptTouched { .. } | FixOutcome::GaveUp { .. } | FixOutcome::ScriptReported { .. } => EXIT_FAILED,
-        FixOutcome::NothingFailing { .. } | FixOutcome::Resolved { .. } => match merge {
+        FixOutcome::NothingFailing { .. } | FixOutcome::Resolved { .. } | FixOutcome::PendingLeft { .. } => match merge {
             Some(m) if !m.ok() => EXIT_FAILED,
             _ => EXIT_OK,
         },
@@ -338,7 +366,7 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
         }
     };
     match r {
-        FixOutcome::NothingFailing { message, held, .. } => {
+        FixOutcome::NothingFailing { message, held, pending_scenarios, .. } => {
             if held.is_empty() {
                 let _ = writeln!(out, "{message}");
             } else {
@@ -347,6 +375,19 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                     let _ = writeln!(out, "  - {}: {}", h.scenario(), h.reason_ja());
                 }
             }
+            if !pending_scenarios.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "検証待ちの auto のチェックがあるシナリオ: {}（落ちているチェックが無いので選んでいません。確かめるには kantoku fix --scenario <id>）",
+                    pending_scenarios.join(", ")
+                );
+            }
+        }
+        FixOutcome::PendingLeft { scenario, .. } => {
+            let _ = writeln!(
+                out,
+                "{scenario}: 開発役は呼んでいません（検証待ちを確かめるには、強いモデルを使える打ち方で kantoku fix --scenario {scenario}）"
+            );
         }
         FixOutcome::Planned { task } => {
             let _ = write!(out, "{}", task.render_text());
