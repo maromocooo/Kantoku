@@ -32,6 +32,7 @@ use std::time::Duration;
 use daihon_core::{status_report, worker_context, CheckStatus, Project, Status};
 use serde::Serialize;
 
+use super::git_moves::{GitMove, GitSnapshot};
 use super::script_stop::{self, Hold, ReportedCause};
 use super::stuck_link::{raise_for_fix, raise_for_script_report};
 use super::{
@@ -171,6 +172,9 @@ pub struct FixAttempt {
     /// 開発役が動いているあいだに人が付けた記録で変わった状態のファイル（失格に数えない）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub human_records: Vec<String>,
+    /// 開発役の作業のあいだの git の動き（HEAD・stash・reflog）。JSON では修正ループの結果の `git_moves` にまとめて出す。
+    #[serde(skip)]
+    pub git_moves: Vec<GitMove>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -241,6 +245,22 @@ pub enum FixOutcome {
         #[serde(skip_serializing_if = "Option::is_none")]
         stuck_error: Option<String>,
     },
+}
+
+impl FixOutcome {
+    /// 開発役の作業のあいだの git の動き（試行の順）。開発役を呼んでいなければ空。
+    pub fn git_moves(&self) -> Vec<GitMove> {
+        match self {
+            FixOutcome::Resolved { attempts, .. }
+            | FixOutcome::ScriptTouched { attempts, .. }
+            | FixOutcome::ScriptReported { attempts, .. }
+            | FixOutcome::GaveUp { attempts, .. } => attempts.iter().flat_map(|a| a.git_moves.clone()).collect(),
+            FixOutcome::NothingFailing { .. }
+            | FixOutcome::PendingLeft { .. }
+            | FixOutcome::Planned { .. }
+            | FixOutcome::Declined { .. } => Vec::new(),
+        }
+    }
 }
 
 /// 落ちている auto のチェックを持つシナリオ（`only` があればそれだけ）。
@@ -816,6 +836,8 @@ fn run_fix_inner(
         let prompt = developer_prompt(&project, &task);
         // 開発役が動いているあいだに人が付けた記録を見分けるため、人の記録の控えの長さを控える。
         let human_mark = human_log_mark(root);
+        // 開発役の作業の前と後の git の状態（HEAD・stash・reflog）を控える（知らせるだけ。判定は変えない）。
+        let git_before = GitSnapshot::capture(root);
         let result = run_worker(
             developer,
             &WorkerTask {
@@ -827,6 +849,10 @@ fn run_fix_inner(
                 env: vec![(DEVELOPER_MARK_ENV.to_string(), DEVELOPER_MARK_VALUE.to_string())],
             },
         );
+        let git_moves = git_before.moves(&GitSnapshot::capture(root), n);
+        for m in &git_moves {
+            progress(&m.render_line());
+        }
         let transcript = save_transcript(root, &format!("tasks/{stamp}-{scenario}-attempt{n}.log"), &prompt, &result);
         let changed: Vec<String> = result.changed_files.iter().map(|f| f.path.clone()).collect();
         let mut attempt = FixAttempt {
@@ -843,6 +869,7 @@ fn run_fix_inner(
             transcript,
             repaired_scripts: Vec::new(),
             human_records: Vec::new(),
+            git_moves,
         };
         if let Some(e) = run_failure("開発役", &result) {
             attempt.reason = Some(e.clone());

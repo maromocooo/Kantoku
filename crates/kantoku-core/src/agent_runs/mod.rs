@@ -16,6 +16,7 @@
 //! （[`crate::orchestrator::script_guard`]）。
 
 pub mod fix;
+pub mod git_moves;
 pub mod recheck;
 pub mod rehearse;
 pub mod review_hints;
