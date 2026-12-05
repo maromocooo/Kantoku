@@ -359,6 +359,11 @@ pub struct MergeReport {
     /// （修正ループは commit も push もしないので、次の一手を判定の直前に 1 行で知らせる）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncommitted_changes: bool,
+    /// 読む人への手がかり（着手前から通っていたチェック・初めて通ったチェック・変えた既存の
+    /// 文書とテスト）。判定には使わない。`--json` では `passed_before`・`unchecked_before`・
+    /// `changed_existing` として上の段に並ぶ。
+    #[serde(flatten)]
+    pub review: Option<super::review_hints::ReviewHints>,
 }
 
 impl MergeReport {
@@ -378,6 +383,7 @@ impl MergeReport {
             queue_errors: Vec::new(),
             merged_base_at: None,
             uncommitted_changes: false,
+            review: None,
         }
     }
 
@@ -461,6 +467,10 @@ impl MergeReport {
                     short_at(at)
                 ));
             }
+        }
+        // 判定には使わない手がかりは、判定の行と次の一手の行より前に置く。
+        if let Some(h) = &self.review {
+            o.push_str(&h.render_text());
         }
         if self.merge == Merge::Ok && self.uncommitted_changes {
             o.push_str(UNCOMMITTED_NOTE);
@@ -619,6 +629,7 @@ pub fn judge_merge(
         queue_errors,
         merged_base_at: baseline.merged.as_ref().map(|m| m.at.clone()),
         uncommitted_changes: false,
+        review: None,
     }))
 }
 
