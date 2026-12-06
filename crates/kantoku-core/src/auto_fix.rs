@@ -6,7 +6,13 @@
 //!   `<デーモンの状態のフォルダ>/auto-fix-state.json` に残す。どれもデーモンを起こし直しても続く。
 //! * デーモンの中の [`AutoFixHost`] が、有効なリポジトリの順番待ち（`state/fix-queue.json`）から
 //!   1 本ずつ `kantoku fix` を子のプロセスとして回す。機械の中で同時に回すのは 1 本だけ。
-//! * デーモンは commit も merge も push もせず、ブランチも切り替えない。直しが残ったら次を始めずに待つ。
+//! * 回した 1 本が直しを残したら、作業中のフォルダのブランチが `dev` でサブモジュールが無ければ、
+//!   直しを `dev` から切ったシナリオごとのブランチ `auto-fix/<シナリオ>` に commit して、作業中のフォルダを
+//!   `dev` の先頭に戻す（[`crate::auto_merge`]）。判定が「merge してよい」で締めの一覧が空なら、そのブランチを
+//!   `dev` に早送りでない merge で入れる。締めの一覧に出たものがあれば、オーナーの判断待ち（台本の
+//!   `state/findings/` の `kind: stuck` の発見。選択肢つき）にして、ページで選ばれたら次に見るときに反映する。
+//! * デーモンは push せず、`main` に入れず、ブランチを切り替えず、ブランチを消さない。`dev` でない
+//!   リポジトリとサブモジュールのあるリポジトリでは、今までどおり直しが残ったら次を始めずに待つ。
 //! * 待ち・止まり・入れられずに終わった回は、そのリポジトリの `.kantoku/notifications.jsonl` に
 //!   `kind: auto_fix` で 1 行書く（外部には送らない）。
 //!
@@ -141,8 +147,13 @@ pub struct Stopped {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastRun {
     pub scenario: String,
-    /// `merge_ok`・`merge_blocked`・`run_time`・`worker_failed`・`agent_limit`・`tool_stale`・`interrupted`。
+    /// 直しが残った回は `merged`（dev に入れた）・`kept`（ブランチに残した）・`decision`（オーナーの判断待ち）・
+    /// `left`（作業中のフォルダに残して待つ）。直しが残らなかった回は `merge_ok`・`merge_blocked`・`run_time`・
+    /// `worker_failed`・`agent_limit`・`tool_stale`・`interrupted`。
     pub outcome: String,
+    /// 直しを残したブランチ（無ければ `null`）。
+    #[serde(default)]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// 道具がいまのソースと違ったので、`.kantoku-guard.json` の `rebuild` で作り直して、
@@ -176,9 +187,22 @@ pub struct FixLeft {
     pub files: Vec<String>,
 }
 
+/// オーナーの判断待ち（締めの一覧に出たので dev に入れなかった直し）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub scenario: String,
+    /// 台本の `state/findings/` に置いた発見の id。
+    pub finding: String,
+    /// 直しを残したブランチ。
+    pub branch: String,
+}
+
 /// リポジトリごとの数え。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoMemo {
+    /// オーナーの判断待ち（決まるまで、そのシナリオは回さない）。
+    #[serde(default)]
+    pub decisions: Vec<Decision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<LastRun>,
     #[serde(default)]
@@ -382,6 +406,8 @@ pub struct RepoStatus {
     pub running: Option<RunningInfo>,
     pub last: Option<LastRun>,
     pub scenarios: Vec<ScenarioView>,
+    /// オーナーの判断待ち。
+    pub decisions: Vec<Decision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +456,7 @@ fn build_status(state_dir: &Path, live: &BTreeMap<String, Live>) -> AutoFixStatu
                     .iter()
                     .map(|s| ScenarioView { scenario: s.scenario.clone(), failures: s.failures, stopped: s.stopped })
                     .collect(),
+                decisions: memo.decisions.clone(),
             }
         })
         .collect();
@@ -453,6 +480,12 @@ fn reason_ja(reason: &str) -> &'static str {
         "worker_failed" => "開発役の CLI が 0 でない終了コードで終わった",
         "agent_limit" => "エージェントの使用量の上限",
         "tool_stale" => "道具がいまのソースと違う",
+        "merged" => "直しを dev に入れた",
+        "kept" => "直しをシナリオごとのブランチに残した",
+        "decision" | "owner_decision" => "締めの一覧に出たものがあるので、オーナーの判断を待っている",
+        "left" => "直しを作業中のフォルダに残して待っている",
+        "merge_failed" => "dev に入れられなかった",
+        "requeued" => "修正ループの順番待ちに戻した",
         _ => "",
     }
 }
@@ -507,7 +540,17 @@ impl AutoFixStatus {
                 o.push_str(&format!("      回しているシナリオ: {}（{} から、{} まで）\n", run.scenario, run.started_at, run.ends_by));
             }
             if let Some(l) = &r.last {
-                o.push_str(&format!("      前の回: {}（{}）\n", l.scenario, l.outcome));
+                o.push_str(&format!("      前の回: {}（{}", l.scenario, l.outcome));
+                if let Some(b) = &l.branch {
+                    o.push_str(&format!("、ブランチ {b}"));
+                }
+                o.push_str("）\n");
+            }
+            for d in &r.decisions {
+                o.push_str(&format!(
+                    "      判断待ち: {}（ブランチ {}、発見 {}。ページの「あなたがやること」で選ぶ）\n",
+                    d.scenario, d.branch, d.finding
+                ));
             }
             for s in &r.scenarios {
                 o.push_str(&format!(
@@ -843,6 +886,7 @@ fn tick(s: &Shared) {
     if let Ok(mut g) = s.live.lock() {
         g.retain(|k, _| regs.repos.iter().any(|r| &r.root == k));
     }
+    apply_decisions(s, &regs);
     let mut ready: Vec<Candidate> = Vec::new();
     let daily = update(&s.state_dir, |_, st| {
         for reg in &regs.repos {
@@ -922,6 +966,10 @@ fn tick(s: &Shared) {
             for q in queue {
                 let sm = memo.scenario(&q.scenario);
                 if sm.is_some_and(|m| m.stopped) {
+                    continue;
+                }
+                // オーナーの判断待ちのシナリオは、決まるまで回さない。
+                if memo.decisions.iter().any(|d| d.scenario == q.scenario) {
                     continue;
                 }
                 let ran = sm.and_then(|m| m.last_run_at.clone());
@@ -1006,6 +1054,8 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
     log(&format!("{} の {} を回します（{} まで）", c.root.display(), c.scenario, ends_by_s));
 
     let deadline = Instant::now() + run_time;
+    // 回し始める時点で commit していなかった変更（台本の `state/` の人の記録など）。直しのブランチに入れず、戻しもしない。
+    let before = crate::auto_merge::toplevel(&c.root).map(|t| crate::auto_merge::changed_paths(&t)).unwrap_or_default();
     // 作り直しのコマンドは、開発役を動かす前に読む（開発役が変えた回は失格になるが、念のため）。
     let rebuild_cmd = crate::agent_runs::guard_rebuild(&c.root);
     let mut end = spawn_and_wait(s, c, &started_at, &ends_by_s, deadline, None);
@@ -1052,7 +1102,7 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
     if let Ok(mut g) = s.child.lock() {
         *g = None;
     }
-    finish(s, c, end, rebuild);
+    finish(s, c, end, rebuild, &before);
 }
 
 /// 作り直しのコマンドの終わり方。
@@ -1287,7 +1337,7 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
+fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, before: &std::collections::BTreeSet<String>) {
     let root = &c.root;
     let sc = c.scenario.as_str();
     // 作り直して、開発役を呼ばずに判定を出し直したか。
@@ -1296,6 +1346,8 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
     let mut global: Option<(String, String)> = None;
     let mut counted = false;
     let mut verdict = "merge しない".to_string();
+    // 判定が「merge してよい」だったときの締めの一覧。
+    let mut closing: Option<crate::auto_merge::ClosingList> = None;
     let outcome: String = match end {
         RunEnd::Interrupted => {
             log(&format!("{sc} はデーモンを止めたので途中で止めました（数えません）"));
@@ -1304,6 +1356,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
                 memo.last = Some(LastRun {
                     scenario: sc.into(),
                     outcome: "interrupted".into(),
+                    branch: None,
                     at: Some(now_rfc3339()),
                     rebuilt: false,
                 });
@@ -1372,6 +1425,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
                     ));
                     "tool_stale".into()
                 } else if verdict == "merge してよい" {
+                    closing = Some(crate::auto_merge::ClosingList::from_fix_json(&v));
                     "merge_ok".into()
                 } else {
                     counted = true;
@@ -1384,32 +1438,62 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
     let project = notice::open_project(root).ok();
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
     let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
+    // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
+    let disposal = if dirty.is_empty() {
+        Disposal::Nothing
+    } else if global.is_some() {
+        Disposal::Left(None)
+    } else {
+        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before)
+    };
+    let shown_outcome = match &disposal {
+        Disposal::Nothing => outcome.clone(),
+        Disposal::Left(_) => "left".into(),
+        Disposal::Merged { .. } => "merged".into(),
+        Disposal::Kept { .. } => "kept".into(),
+        Disposal::Decision { .. } => "decision".into(),
+    };
+    let branch = disposal.branch();
     let now = now_rfc3339();
     let mut notices: Vec<(String, String, String, serde_json::Value)> = Vec::new();
     let result = update(&s.state_dir, |_, st| {
         let memo = st.repos.entry(c.reg.root.clone()).or_default();
-        memo.last = Some(LastRun { scenario: sc.into(), outcome: outcome.clone(), at: Some(now.clone()), rebuilt });
+        memo.last = Some(LastRun {
+            scenario: sc.into(),
+            outcome: shown_outcome.clone(),
+            branch: branch.clone(),
+            at: Some(now.clone()),
+            rebuilt,
+        });
         if counted {
             let sm = memo.scenario_mut(sc);
             sm.failures += 1;
             sm.def = def.clone();
             let n = sm.failures;
+            let kept = match &branch {
+                Some(b) => format!("直しはブランチ {b} に残し、作業中のフォルダを dev の先頭に戻しました。"),
+                None => String::new(),
+            };
             let (title, body) = if outcome == "run_time" {
                 (
                     format!("自動の修正ループ: {sc} が時間の上限で終わりました"),
                     format!(
-                        "{sc} の修正ループが 1 本の時間の上限（run_time）を超えたので、開発役と修正ループを止めました。入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                        "{sc} の修正ループが 1 本の時間の上限（run_time）を超えたので、開発役と修正ループを止めました。{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
                     ),
                 )
             } else {
                 (
                     format!("自動の修正ループ: {sc} は「merge しない」でした"),
                     format!(
-                        "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                        "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
                     ),
                 )
             };
-            notices.push((outcome.clone(), title, body, serde_json::json!({ "failures": n })));
+            let mut extra = serde_json::json!({ "failures": n });
+            if let Some(b) = &branch {
+                extra["branch"] = serde_json::Value::String(b.clone());
+            }
+            notices.push((outcome.clone(), title, body, extra));
             if n >= MAX_FAILURES && !sm.stopped {
                 sm.stopped = true;
                 notices.push((
@@ -1435,20 +1519,70 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
             ));
         }
         let memo = st.repos.entry(c.reg.root.clone()).or_default();
-        if !dirty.is_empty() {
-            memo.fix_left = Some(FixLeft { scenario: sc.into(), verdict: verdict.clone(), files: dirty.clone() });
-            memo.notified = Some("fix_left".into());
-            notices.push((
-                "fix_left".into(),
-                format!("自動の修正ループ: {sc} の直しが残っています（判定: {verdict}）"),
-                format!(
-                    "判定: {verdict}\nシナリオ: {sc}\n残っている変更:\n{}\nデーモンは commit も merge もしません。入れる（commit する）か戻すかは人がします。commit されたか戻されたら、次に見るときから自動で続けます。\n",
-                    dirty.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n")
-                ),
-                serde_json::json!({ "verdict": verdict, "files": dirty }),
-            ));
-        } else if let Some((reason, _)) = &global {
-            memo.notified = Some(reason.clone());
+        match &disposal {
+            Disposal::Left(why) => {
+                memo.fix_left = Some(FixLeft { scenario: sc.into(), verdict: verdict.clone(), files: dirty.clone() });
+                memo.notified = Some("fix_left".into());
+                let why_line = why.as_ref().map(|(_, w)| format!("{w}。\n")).unwrap_or_default();
+                let mut extra = serde_json::json!({ "verdict": verdict, "files": dirty });
+                if let Some((code, w)) = why {
+                    extra["not_merged"] = serde_json::Value::String(code.clone());
+                    extra["not_merged_reason"] = serde_json::Value::String(w.clone());
+                }
+                notices.push((
+                    "fix_left".into(),
+                    format!("自動の修正ループ: {sc} の直しが残っています（判定: {verdict}）"),
+                    format!(
+                        "判定: {verdict}\nシナリオ: {sc}\n残っている変更:\n{}\n{why_line}デーモンは commit も merge もしません。入れる（commit する）か戻すかは人がします。commit されたか戻されたら、次に見るときから自動で続けます。\n",
+                        dirty.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n")
+                    ),
+                    extra,
+                ));
+            }
+            Disposal::Merged { branch, merge } => {
+                notices.push((
+                    "merged".into(),
+                    format!("自動の修正ループ: {sc} の直しを dev に入れました"),
+                    format!(
+                        "判定: {verdict}\nシナリオ: {sc}\n締めの一覧に何も出なかったので、直しをブランチ {branch} に commit して、dev に早送りでない merge で入れました（merge の commit: {}）。push も main への merge もしていません。ブランチは消していません。\n",
+                        short(merge)
+                    ),
+                    serde_json::json!({ "verdict": verdict, "branch": branch, "merge_commit": merge }),
+                ));
+            }
+            Disposal::Kept { branch, error: Some(e) } => {
+                let sm = memo.scenario_mut(sc);
+                sm.stopped = true;
+                notices.push((
+                    "merge_failed".into(),
+                    format!("自動の修正ループ: {sc} の直しを dev に入れられませんでした"),
+                    format!(
+                        "判定: {verdict}\nシナリオ: {sc}\n直しはブランチ {branch} に残し、作業中のフォルダを dev の先頭に戻しました。{e}\nこのシナリオは止めました（kantoku auto-fix --release {sc} で外れます）。入れるかどうかは人が決めます。\n"
+                    ),
+                    serde_json::json!({ "verdict": verdict, "branch": branch, "error": e }),
+                ));
+            }
+            Disposal::Kept { .. } | Disposal::Nothing => {
+                if let Some((reason, _)) = &global {
+                    memo.notified = Some(reason.clone());
+                }
+            }
+            Disposal::Decision { branch, finding, items } => {
+                memo.decisions.retain(|d| d.scenario != sc);
+                memo.decisions.push(Decision { scenario: sc.into(), finding: finding.clone(), branch: branch.clone() });
+                notices.push((
+                    "owner_decision".into(),
+                    format!("自動の修正ループ: {sc} の直しは、あなたの判断を待っています"),
+                    format!(
+                        "判定: {verdict}\nシナリオ: {sc}\n締めの一覧に出たものがあるので、dev に入れていません:\n{}\n直しはブランチ {branch} に残し、作業中のフォルダを dev の先頭に戻しました。ページ（daihon view --serve）の「あなたがやること」で、{}・{}・{} のどれかを選んでください（発見 {finding}）。決まるまで、このシナリオは回しません。\n",
+                        items.iter().map(|l| format!("  - {l}")).collect::<Vec<_>>().join("\n"),
+                        crate::auto_merge::CHOICE_MERGE,
+                        crate::auto_merge::CHOICE_REQUEUE,
+                        crate::auto_merge::CHOICE_STOP,
+                    ),
+                    serde_json::json!({ "verdict": verdict, "branch": branch, "finding": finding, "items": items }),
+                ));
+            }
         }
     });
     if let Err(e) = result {
@@ -1470,13 +1604,237 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
     }
     let live = if let Some((reason, _)) = &global {
         waiting(reason)
-    } else if !dirty.is_empty() {
+    } else if matches!(disposal, Disposal::Left(_)) {
         waiting("fix_left")
     } else {
         idle()
     };
     set_live(s, &c.reg.root, live);
-    log(&format!("{sc}: {outcome}"));
+    log(&format!("{sc}: {shown_outcome}{}", branch.map(|b| format!("（{b}）")).unwrap_or_default()));
+}
+
+fn short(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// 直しの行き先。
+enum Disposal {
+    /// 直しが残っていない。
+    Nothing,
+    /// 作業中のフォルダに残して待つ（git を書き換えなかったわけの印と文）。
+    Left(Option<(String, String)>),
+    /// dev に入れた。
+    Merged { branch: String, merge: String },
+    /// ブランチに残した（dev に入れようとして入れられなかったときは、その誤り）。
+    Kept { branch: String, error: Option<String> },
+    /// オーナーの判断待ちにした。
+    Decision { branch: String, finding: String, items: Vec<String> },
+}
+
+impl Disposal {
+    fn branch(&self) -> Option<String> {
+        match self {
+            Disposal::Nothing | Disposal::Left(_) => None,
+            Disposal::Merged { branch, .. } | Disposal::Kept { branch, .. } | Disposal::Decision { branch, .. } => Some(branch.clone()),
+        }
+    }
+}
+
+/// 残った直しをブランチに残し、`merge_ok` で締めの一覧が空なら dev に入れ、出たものがあれば判断待ちにする。
+fn dispose(
+    root: &Path,
+    sc: &str,
+    verdict: &str,
+    merge_ok: bool,
+    closing: Option<&crate::auto_merge::ClosingList>,
+    before: &std::collections::BTreeSet<String>,
+) -> Disposal {
+    use crate::auto_merge as am;
+    let top = match am::eligibility(root) {
+        Ok(t) => t,
+        Err(ne) => return Disposal::Left(Some((ne.code().into(), ne.describe()))),
+    };
+    let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_rel = root_c.strip_prefix(&top).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let keep = am::paths_to_keep(&top, before, &root_rel);
+    let message = format!("auto-fix: {sc}（判定: {verdict}）\n\nkantoku のデーモンが回した修正ループの直し。");
+    let branch = match am::keep_on_branch(&top, sc, &keep, &message) {
+        Ok(b) => b,
+        Err(e) => {
+            log(&format!("{sc} の直しをブランチに残せません: {e}"));
+            return Disposal::Left(Some(("keep_failed".into(), format!("直しをシナリオごとのブランチに残せませんでした（{e}）"))));
+        }
+    };
+    if !merge_ok {
+        return Disposal::Kept { branch, error: None };
+    }
+    let closing = closing.cloned().unwrap_or_default();
+    if closing.is_empty() {
+        return match am::merge_into_dev(&top, &branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}）")) {
+            Ok(merge) => Disposal::Merged { branch, merge },
+            Err(e) => Disposal::Kept { branch, error: Some(e) },
+        };
+    }
+    let items = closing.lines();
+    match place_decision(root, sc, &branch, &items) {
+        Ok(finding) => Disposal::Decision { branch, finding, items },
+        Err(e) => Disposal::Kept { branch, error: Some(format!("判断待ちの発見を置けませんでした: {e}")) },
+    }
+}
+
+/// 判断待ちの発見に付ける目印のキー。
+pub const DECISION_MARK: &str = "kantoku_auto_fix_decision";
+
+/// 判断待ちの発見（`kind: stuck`。選択肢つき）を台本の `state/findings/` に置く。置いた発見の id を返す。
+fn place_decision(root: &Path, sc: &str, branch: &str, items: &[String]) -> Result<String, String> {
+    use crate::redact::RedactedWrites;
+    let mut project = notice::open_project(root)?;
+    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    let fid = notice::stuck::next_finding_id(&project, Some(sc), &today);
+    let mut extra = serde_json::Map::new();
+    extra.insert(crate::agent_runs::script_stop::CHOICES_KEY.into(), crate::auto_merge::decision_choices(branch));
+    extra.insert(DECISION_MARK.into(), serde_json::json!({ "scenario": sc, "branch": branch }));
+    let finding = daihon_core::Finding {
+        daihon: 2,
+        id: fid.clone(),
+        at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        from: daihon_core::FindingFrom::Watcher,
+        kind: "stuck".into(),
+        summary: format!(
+            "判断待ち: {sc} の直しは判定が「merge してよい」でしたが、締めの一覧に出たものがあるので dev に入れていません（{}）。直しはブランチ {branch} に残っています",
+            items.join("。")
+        ),
+        detail: Some(format!(
+            "Kantoku のデーモンが自動で回した修正ループの直しです。判定は「merge してよい」でしたが、締めの一覧に次のものが出たので、自動では dev に入れていません。\n{}\n直しはブランチ {branch} に残し、作業中のフォルダを dev の先頭に戻しました。差分は git diff dev...{branch} で読めます。{}・{}・{} のどれかを選ぶと、デーモンが次に見るときに反映します。決まるまで、このシナリオは回しません。",
+            items.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n"),
+            crate::auto_merge::CHOICE_MERGE,
+            crate::auto_merge::CHOICE_REQUEUE,
+            crate::auto_merge::CHOICE_STOP,
+        )),
+        suggestion: None,
+        scenario: Some(sc.into()),
+        check: None,
+        spike: None,
+        persona: None,
+        rehearsal: None,
+        extra,
+    };
+    project.add_finding_redacted(finding).map_err(|e| e.to_string())?;
+    Ok(fid)
+}
+
+/// オーナーが判断待ちの発見 `finding` に、ページで選んだ選択肢の文（一番新しいもの）。
+fn owner_choice(project: &daihon_core::Project, finding: &str) -> Option<String> {
+    project
+        .script
+        .state
+        .findings
+        .iter()
+        .filter(|f| f.from == daihon_core::FindingFrom::Human)
+        .filter(|f| f.extra.get("answers").and_then(|v| v.as_str()) == Some(finding))
+        .filter_map(|f| f.extra.get("choice").and_then(|v| v.as_str()).map(|c| (f.at.clone(), c.trim().to_string())))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, c)| c)
+}
+
+/// ページで選ばれた判断待ちを反映する（`dev に入れる`・`修正ループの順番待ちに戻す`・`このシナリオを止める`）。
+fn apply_decisions(s: &Shared, regs: &Repos) {
+    use crate::auto_merge as am;
+    let st = load_state(&s.state_dir);
+    for reg in &regs.repos {
+        let Some(memo) = st.repos.get(&reg.root) else { continue };
+        if memo.decisions.is_empty() {
+            continue;
+        }
+        let root = PathBuf::from(&reg.root);
+        let Ok(project) = notice::open_project(&root) else { continue };
+        for d in &memo.decisions {
+            let Some(choice) = owner_choice(&project, &d.finding) else { continue };
+            let sc = d.scenario.as_str();
+            let branch = d.branch.as_str();
+            // (知らせの理由, 題, 本文, data, シナリオを止めるか, 前の回に残す結果)
+            let (reason, title, body, extra, stop, last): (&str, String, String, serde_json::Value, bool, Option<&str>) =
+                match choice.as_str() {
+                    am::CHOICE_MERGE => {
+                        let r = am::eligibility(&root)
+                            .map_err(|ne| ne.describe())
+                            .and_then(|top| am::merge_into_dev(&top, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）")));
+                        match r {
+                            Ok(merge) => (
+                                "merged",
+                                format!("自動の修正ループ: {sc} の直しを dev に入れました（あなたの判断）"),
+                                format!(
+                                    "ページで「{}」が選ばれたので、ブランチ {branch} を dev に早送りでない merge で入れました（merge の commit: {}）。push も main への merge もしていません。ブランチは消していません。\n",
+                                    am::CHOICE_MERGE,
+                                    short(&merge)
+                                ),
+                                serde_json::json!({ "branch": branch, "finding": d.finding, "choice": choice, "merge_commit": merge }),
+                                false,
+                                Some("merged"),
+                            ),
+                            Err(e) => (
+                                "merge_failed",
+                                format!("自動の修正ループ: {sc} の直しを dev に入れられませんでした"),
+                                format!(
+                                    "ページで「{}」が選ばれましたが、ブランチ {branch} を dev に入れられませんでした（{e}）。ブランチは残っています。このシナリオは止めました（kantoku auto-fix --release {sc} で外れます）。\n",
+                                    am::CHOICE_MERGE
+                                ),
+                                serde_json::json!({ "branch": branch, "finding": d.finding, "choice": choice, "error": e }),
+                                true,
+                                None,
+                            ),
+                        }
+                    }
+                    am::CHOICE_REQUEUE => (
+                        "requeued",
+                        format!("自動の修正ループ: {sc} を修正ループの順番待ちに戻しました（あなたの判断）"),
+                        format!(
+                            "ページで「{}」が選ばれたので、{sc} をまた回す対象に戻しました。ブランチ {branch} は残っています。\n",
+                            am::CHOICE_REQUEUE
+                        ),
+                        serde_json::json!({ "branch": branch, "finding": d.finding, "choice": choice }),
+                        false,
+                        None,
+                    ),
+                    am::CHOICE_STOP => (
+                        "scenario_stopped",
+                        format!("自動の修正ループ: {sc} を止めました（あなたの判断）"),
+                        format!(
+                            "ページで「{}」が選ばれたので、{sc} はもう選びません。ブランチ {branch} は残っています。kantoku auto-fix --release {sc} を打つと止めが外れます。\n",
+                            am::CHOICE_STOP
+                        ),
+                        serde_json::json!({ "branch": branch, "finding": d.finding, "choice": choice }),
+                        true,
+                        None,
+                    ),
+                    // 「Sakka と相談する」など、デーモンが反映しない選択肢は、判断待ちのまま残す。
+                    _ => continue,
+                };
+            let finding = d.finding.clone();
+            let r = update(&s.state_dir, |_, st| {
+                let memo = st.repos.entry(reg.root.clone()).or_default();
+                memo.decisions.retain(|x| x.finding != finding);
+                if stop {
+                    memo.scenario_mut(sc).stopped = true;
+                }
+                if let Some(o) = last {
+                    memo.last = Some(LastRun {
+                        scenario: sc.into(),
+                        outcome: o.into(),
+                        branch: Some(branch.into()),
+                        at: Some(now_rfc3339()),
+                        rebuilt: false,
+                    });
+                }
+            });
+            if let Err(e) = r {
+                log(&e);
+                continue;
+            }
+            notify(&root, reason, Some(sc), title, body, extra);
+            log(&format!("{sc}: 判断待ちを反映しました（{choice}）"));
+        }
+    }
 }
 
 #[cfg(test)]
