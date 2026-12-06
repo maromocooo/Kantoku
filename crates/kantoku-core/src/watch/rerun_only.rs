@@ -7,7 +7,8 @@
 //!
 //! チェックごとの結果は、通った・落ちた（理由 1 行）・走らせていない（理由）の 3 つ。
 //! 走らせないのは、人の確認・スクリプトがない・定義が変わってスクリプトが古い・
-//! スクリプトが 77（この環境では実行できない）で終わったもの。
+//! スクリプトが 77（この環境では実行できない）で終わったもの、目印（`DAIHON_AGENT`）を
+//! 外す書き方のスクリプト（走らせる前に調べる）。
 
 use std::path::Path;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use daihon_core::Project;
 use serde::Serialize;
 
+use super::lint::{agent_mark_issues, one_line, AGENT_MARK_VAR};
 use super::verify::{failure_reason_line, reason_line, run_script, EXIT_UNRUNNABLE};
 use crate::agent_runs::fix::{rerun_availability, RerunAvailability};
 
@@ -135,6 +137,19 @@ pub fn rerun_without_record(
                     c.reason = Some(format!("定義が変わってスクリプトが古いので走らせていない（`{p}`。手順を読んで確かめる）"));
                 }
                 RerunAvailability::Script(rel) => {
+                    // 目印（DAIHON_AGENT）を外す書き方のスクリプトは走らせない（script-keep-mark r5・r7）。
+                    let text = std::fs::read_to_string(project.abs(&rel)).unwrap_or_default();
+                    let marks = agent_mark_issues(&text);
+                    if !marks.is_empty() {
+                        c.reason = Some(format!(
+                            "目印 {AGENT_MARK_VAR} を外す書き方なので走らせられない（`{rel}`。見張りが強いモデルに作り直させる）: {}",
+                            one_line(&marks)
+                        ));
+                        progress(&format!("{sid}/{cid}: {}", c.reason.as_deref().unwrap_or_default()));
+                        c.script = Some(rel);
+                        checks.push(c);
+                        continue;
+                    }
                     progress(&format!("{sid}/{cid}: {rel} を走らせます"));
                     let run = run_script(&project.abs(&rel), root, timeout);
                     c.script = Some(rel);
