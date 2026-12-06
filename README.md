@@ -240,6 +240,25 @@ case "$prompt" in
 esac
 ```
 
+### The daemon runs the fix queue (`kantoku auto-fix`)
+
+By default the daemon never runs a fix loop by itself. Enable a repository and the one daemon on the machine runs that repository's fix queue (`state/fix-queue.json`), one fix loop at a time, within the limits the owner sets:
+
+```sh
+kantoku auto-fix --enable [--root REPO] [--worker cmd:<command line>] [--max-retries N]
+kantoku auto-fix --disable [--root REPO]
+kantoku auto-fix --release <SCENARIO> [--root REPO]   # reset its failed runs to 0, choose it again
+kantoku auto-fix --resume                             # lift a stop of the whole daemon
+kantoku daemon status [--json]                        # auto_fix: limits, day, runs_today, stopped, repos
+```
+
+- Without `--root`, the current directory is the target. Without `--worker`, the fix loop uses the daemon's `KANTOKU_WORKER` (else the default developer). The registration lives in the daemon state dir: it works while the daemon is stopped and survives a restart.
+- Limits go in one file per machine, `<daemon state dir>/auto-fix.json`: `runs_per_day` (fix loops started per day, all repositories together), `run_time` (time for one fix loop), `poll` (how often the queue is read; default `5m`) and `agent_limit_patterns` (lines in the developer's output that mean the agent's usage limit). Durations are written as `40s`, `20m` or `1h`. Without the file, or without `runs_per_day` or `run_time`, nothing runs (reason `no_limits`). Edits take effect at the next poll, without a restart.
+- The daemon does not commit, merge, push or switch branches. Before a run it waits while the working tree has uncommitted changes (`dirty`; the script's `state/`, `.kantoku/` and `.daihon/` do not count) and never reverts them. When a run leaves changes behind, whatever the verdict, it waits (`fix_left`) until a person commits or reverts them, then goes on by itself.
+- How it stops: at `runs_per_day` it waits until local midnight (`daily_limit`). A run longer than `run_time` is stopped with its developer (`run_time`). A "do not merge" verdict or `run_time` adds one failed run to that scenario (`merge_blocked`); after 3 the scenario is stopped (`scenario_stopped`) until its check definitions change or `--release` is given. A developer CLI exiting non-zero (`worker_failed`, or `agent_limit` when its output matches `agent_limit_patterns`) or a tool built from different source (`tool_stale`) stops the whole daemon until `--resume`. `kantoku daemon stop` stops the running fix loop and its developer too.
+- Each wait, stop and failed run is written once to `<REPO>/.kantoku/notifications.jsonl` with `kind: auto_fix` and `data.reason` (nothing is sent outside). While a fix loop runs, `<REPO>/.kantoku/auto-fix-running.json` holds its `pid`, `scenario`, `started_at` and `ends_by`.
+- With `DAIHON_AGENT` set, `--enable`, `--disable`, `--release` and `--resume` are refused (an agent does not turn this on for itself).
+
 ## Typical Workflow
 
 1. Add a project in the sidebar (**+**) with its name and local repository path.

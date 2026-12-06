@@ -13,6 +13,7 @@
 //! kantoku rehearse --root REPO SCENARIO [--persona ID] [--force] [--json]
 //! kantoku spike run --root REPO [SPIKE] [--force] [--json]
 //! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--json]
+//! kantoku auto-fix [--root REPO] --enable [--worker KIND] [--max-retries N] | --disable | --release SCENARIO | --resume
 //! kantoku build-info [--json]
 //! ```
 //!
@@ -48,6 +49,7 @@ use kantoku_core::watch::{
 pub use kantoku_core::watch::host::default_runner;
 
 mod agents;
+mod auto_fix_cmd;
 pub mod build_info;
 mod extra;
 mod source_hash;
@@ -410,7 +412,11 @@ fn run_daemon(action: DaemonCommand, out: &mut dyn Write, err: &mut dyn Write) -
         DaemonCommand::Run { paths } => {
             let (db, state_dir) = paths.resolve();
             let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            return match daemon::serve(&db, &state_dir, shutdown) {
+            let mut opts = daemon::DaemonOptions::new(&db, &state_dir);
+            if let Ok(exe) = std::env::current_exe() {
+                opts = opts.with_fix_exe(exe);
+            }
+            return match daemon::serve_with(opts, shutdown) {
                 Ok(()) => EXIT_OK,
                 Err(e) => {
                     let _ = writeln!(err, "kantoku daemon: {e}");
@@ -513,6 +519,9 @@ fn print_daemon_status(s: &DaemonStatus, out: &mut dyn Write) {
     }
     if let Some(e) = &s.last_error {
         let _ = writeln!(out, "  注意: {e}");
+    }
+    if let Some(af) = &s.auto_fix {
+        let _ = write!(out, "{}", af.render_text());
     }
 }
 

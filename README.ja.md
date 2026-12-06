@@ -240,6 +240,25 @@ case "$prompt" in
 esac
 ```
 
+### デーモンが順番待ちを回す（`kantoku auto-fix`）
+
+既定では、デーモンは修正ループを自分では回しません。リポジトリを有効にすると、機械に 1 つのデーモンが、そのリポジトリの順番待ち（`state/fix-queue.json`）を、オーナーが決めた上限の中で 1 本ずつ回します。
+
+```sh
+kantoku auto-fix --enable [--root REPO] [--worker cmd:<コマンド行>] [--max-retries N]
+kantoku auto-fix --disable [--root REPO]
+kantoku auto-fix --release <シナリオ> [--root REPO]   # 入れられずに終わった回を 0 に戻し、また選ぶ
+kantoku auto-fix --resume                             # デーモン全体の止まりを外す
+kantoku daemon status [--json]                        # auto_fix: limits・day・runs_today・stopped・repos
+```
+
+- `--root` を付けなければ今いるフォルダが対象。`--worker` が無ければ、修正ループはデーモンの環境の `KANTOKU_WORKER`（それも無ければ今までの既定）を使います。登録はデーモンの状態のフォルダに残り、デーモンが動いていなくてもでき、起こし直しても続きます。
+- 上限は、機械に 1 つの設定ファイル `<デーモンの状態のフォルダ>/auto-fix.json` に書きます。`runs_per_day`（1 日に始める修正ループの本数。全部のリポジトリを合わせて数える）・`run_time`（1 本あたりの時間）・`poll`（順番待ちを見る間隔。無ければ `5m`）・`agent_limit_patterns`（開発役の出力にあれば、エージェントの使用量の上限とみなす文の一覧）。時間は `40s`・`20m`・`1h` の形。ファイルが無い、または `runs_per_day` か `run_time` が無いときは回しません（理由 `no_limits`）。書き換えは、起こし直さなくても次に見るときから効きます。
+- デーモンは commit も merge も push もせず、ブランチも切り替えません。始める前に、作業中のフォルダに commit していない変更があれば待ち（`dirty`。台本の `state/`・`.kantoku/`・`.daihon/` は数えない）、その変更を戻しません。回した 1 本が変更を残したら、判定によらず、人が commit するか戻すまで待ち（`fix_left`）、そのあと自分で続けます。
+- 止まり方: その日の本数が `runs_per_day` に来たら、手元の時刻の 0 時まで待ちます（`daily_limit`）。`run_time` を超えた回は、開発役ごと止めます（`run_time`）。判定が「merge しない」か `run_time` で終わった回は、そのシナリオの入れられずに終わった回に 1 を足し（`merge_blocked`）、3 回でそのシナリオを止めます（`scenario_stopped`。チェックの定義が変わるか `--release` で外れる）。開発役の CLI が 0 でない終了コードで終わったとき（`worker_failed`。出力が `agent_limit_patterns` に当たれば `agent_limit`）と、道具がいまのソースと違うとき（`tool_stale`）は、`--resume` を打つまでデーモン全体を止めます。`kantoku daemon stop` は、回している修正ループと開発役も止めます。
+- 待ち・止まり・入れられずに終わった回は、それぞれ 1 回だけ `<REPO>/.kantoku/notifications.jsonl` に `kind: auto_fix`・`data.reason` つきで書きます（外部には送らない）。回しているあいだは `<REPO>/.kantoku/auto-fix-running.json` に `pid`・`scenario`・`started_at`・`ends_by` があります。
+- 目印 `DAIHON_AGENT` があるときは、`--enable`・`--disable`・`--release`・`--resume` を断ります（エージェントが自分で有効にしない）。
+
 ## 基本の使い方
 
 1. サイドバーの **+** からプロジェクト名とローカルリポジトリのパスを登録します。
