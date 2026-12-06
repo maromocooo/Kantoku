@@ -590,8 +590,30 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                 let _ = writeln!(out, "  知らせ: {n}");
             }
         }
-        FixOutcome::ScriptReported { scenario, attempts, report, repeat_of, sakka_reason, stuck, stuck_error } => {
+        FixOutcome::ScriptReported {
+            scenario,
+            attempts,
+            report,
+            repeat_of,
+            sakka_reason,
+            checks,
+            different_from,
+            prev_checks,
+            stuck,
+            stuck_error,
+        } => {
+            let list = |c: &[String]| if c.is_empty() { "書かれていない".to_string() } else { c.join(", ") };
             match repeat_of {
+                None if different_from.is_some() => {
+                    let _ = writeln!(
+                        out,
+                        "{scenario}: 開発役が台本の側の食い違い（原因: 台本）と報告したので、残りの試行を回さずに修正ループを止めました（見張り直していません）。\
+                         前に Sakka が台本の側ではないと仕分けた発見 {}（食い違うチェック: {}）とは違う食い違い（食い違うチェック: {}）なので、詰まりとして Sakka に渡します",
+                        different_from.as_deref().unwrap_or_default(),
+                        list(prev_checks),
+                        list(checks)
+                    );
+                }
                 None => {
                     let _ = writeln!(
                         out,
@@ -607,6 +629,9 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                 }
             }
             let _ = writeln!(out, "  開発役の報告（どこがどう食い違うか）: {report}");
+            if !checks.is_empty() {
+                let _ = writeln!(out, "  食い違うチェック: {}", checks.join(", "));
+            }
             attempts_text(attempts, out);
             match stuck {
                 Some(RaiseOutcome::Sent { receipt, finding }) => {

@@ -315,7 +315,11 @@ fn script_report_choices(project: &Project, scenario: &str, repeat: bool) -> Vec
         Choice {
             kind: ChoiceKind::Alternative,
             plan: if repeat {
-                "オーナーが台本の側ではないと決めたら、Sakka が triage.md に [declined] と理由を書き、kantoku fix --scenario で名指しして回す（順番待ちには戻らない）".into()
+                format!(
+                    "オーナーが台本の側ではないと決めたら、ページの判断のカードの「{}」を選ぶ（修正ループの順番待ちに戻る）。\
+                     または Sakka が triage.md に [declined] と理由を書き、kantoku fix --scenario で名指しして回す（順番待ちには戻らない）",
+                    super::script_stop::REQUEUE_LABEL
+                )
             } else {
                 "台本の側ではないなら、Sakka が triage.md に [declined] と理由を書く。修正ループの順番待ちに戻り、開発役が製品を直す".into()
             },
@@ -334,8 +338,9 @@ fn script_report_choices(project: &Project, scenario: &str, repeat: bool) -> Vec
 }
 
 /// 修正ループの開発役が原因を「台本」と報告して止めたときの知らせ。知らせの設定にかかわらず出す。
-/// 発見には目印（[`super::script_stop::StopMark`]）を付ける。`repeat` は、Sakka が前に台本の側では
-/// ないと仕分けた発見の id と Sakka の理由（また「台本」と報告されたとき。オーナーの判断が要る）。
+/// 発見には目印（[`super::script_stop::StopMark`]）を付ける。`checks` は開発役が原因の欄に書いた
+/// 食い違うチェック。`followup` は、Sakka が前に台本の側ではないと仕分けた発見のあとの報告のとき、
+/// 同じ食い違い（オーナーの判断が要る）か違う食い違い（Sakka が仕分ける）か。
 #[allow(clippy::too_many_arguments)]
 pub fn raise_for_script_report(
     root: &Path,
@@ -344,27 +349,49 @@ pub fn raise_for_script_report(
     scenario: &str,
     attempts: Vec<Attempt>,
     report: &str,
+    checks: &[String],
     attempt: u32,
     max: u32,
-    repeat: Option<(String, String)>,
+    followup: Option<super::script_stop::Followup>,
 ) -> Result<RaiseOutcome, String> {
-    use super::script_stop::{ReportedCause, StopMark, FINDING_MARK};
+    use super::script_stop::{Followup, ReportedCause, StopMark, FINDING_MARK};
     use crate::redact::RedactedWrites;
-    let (repeat_of, sakka_reason) = match &repeat {
-        Some((f, r)) => (Some(f.clone()), Some(r.clone())),
-        None => (None, None),
+    let (repeat_of, sakka_reason, different_from, prev_checks) = match &followup {
+        Some(Followup::Same { finding, sakka_reason }) => (Some(finding.clone()), Some(sakka_reason.clone()), None, Vec::new()),
+        Some(Followup::Different { finding, prev_checks }) => (None, None, Some(finding.clone()), prev_checks.clone()),
+        None => (None, None, None, Vec::new()),
     };
+    let repeat = repeat_of.is_some();
+    let checks_text = |c: &[String]| if c.is_empty() { "書かれていない".to_string() } else { c.join(", ") };
     let mut failing_checks = vec![format!("開発役の報告（原因: 台本。どこがどう食い違うか）: {report}")];
-    if let Some((prev, reason)) = &repeat {
+    if !checks.is_empty() {
+        failing_checks.push(format!("食い違うチェック（開発役の報告）: {}", checks.join(", ")));
+    }
+    if let Some(Followup::Same { finding: prev, sakka_reason: reason }) = &followup {
         failing_checks.push(format!("Sakka が前に台本の側ではないと仕分けた発見: {prev}（理由: {reason}）"));
         failing_checks.push("また台本の側と報告されたので、Sakka ではなくオーナーの判断が要る".into());
+    }
+    if let Some(prev) = &different_from {
+        failing_checks.push(format!(
+            "前の発見 {prev} とは違う食い違い（食い違うチェックが今回は {}、前は {} で、1 つも重ならない）なので、Sakka が仕分ける",
+            checks_text(checks),
+            checks_text(&prev_checks)
+        ));
     }
     let mut report_v = StuckReport {
         id: id.to_string(),
         scenario: Some(scenario.to_string()),
         check: None,
         capability: scenario_line(project, scenario).unwrap_or_else(|| scenario.to_string()),
-        trigger: Trigger::DeveloperReportedScript { attempt, max, repeat_of: repeat_of.clone(), sakka_reason: sakka_reason.clone() },
+        trigger: Trigger::DeveloperReportedScript {
+            attempt,
+            max,
+            repeat_of: repeat_of.clone(),
+            sakka_reason: sakka_reason.clone(),
+            checks: checks.to_vec(),
+            different_from: different_from.clone(),
+            prev_checks: prev_checks.clone(),
+        },
         attempts,
         failing_checks,
         diagnosis: Diagnosis {
@@ -372,7 +399,7 @@ pub fn raise_for_script_report(
             confidence: HEURISTIC_CONFIDENCE,
             basis: Some("開発役の報告（KANTOKU_CAUSE: 台本）。Kantoku は確かめていない".into()),
         },
-        choices: script_report_choices(project, scenario, repeat.is_some()),
+        choices: script_report_choices(project, scenario, repeat),
         still_moving: still_moving(project, scenario),
         finding: None,
     };
@@ -386,20 +413,40 @@ pub fn raise_for_script_report(
             let mut finding = report_v.to_finding(&fid);
             // 続けて止まっても、どちらが新しいかを `at` で見分けられるようにミリ秒まで書く。
             finding.at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
-            finding.summary = match &repeat {
+            let checks_part =
+                if checks.is_empty() { String::new() } else { format!("。食い違うチェック: {}", checks.join(", ")) };
+            finding.summary = match &followup {
                 None => format!(
-                    "止まっている: {}（開発役が原因を台本の側と報告した: {}）",
+                    "止まっている: {}（開発役が原因を台本の側と報告した: {}{checks_part}）",
                     one_line(&report_v.capability, 80),
                     one_line(report, 120)
                 ),
-                Some((prev, _)) => format!(
+                Some(Followup::Different { finding: prev, .. }) => format!(
+                    "止まっている: {}（開発役が原因を台本の側と報告した: {}{checks_part}。Sakka が仕分けた前の発見 {prev}（食い違うチェック: {}）とは違う食い違いなので、Sakka の仕分け待ち）",
+                    one_line(&report_v.capability, 80),
+                    one_line(report, 120),
+                    checks_text(&prev_checks)
+                ),
+                Some(Followup::Same { finding: prev, .. }) => format!(
                     "止まっている: {}（Sakka が台本の側ではないと仕分けた {prev} のあと、開発役がまた台本の側と報告した: {}。オーナーの判断が要る）",
                     one_line(&report_v.capability, 80),
                     one_line(report, 120)
                 ),
             };
-            let mark = StopMark { cause: ReportedCause::Script, report: report.to_string(), repeat_of, sakka_reason };
+            let mark = StopMark {
+                cause: ReportedCause::Script,
+                report: report.to_string(),
+                repeat_of,
+                sakka_reason,
+                checks: checks.to_vec(),
+                different_from,
+            };
             finding.extra.insert(FINDING_MARK.to_string(), mark.to_value());
+            if repeat {
+                // オーナーの判断待ち: ページの判断のカードに「修正ループの順番待ちに戻す」を並べる
+                // （daihon-core の発見の `choices`。daihon-core の `choice::CHOICES_KEY`）。
+                finding.extra.insert(super::script_stop::CHOICES_KEY.to_string(), super::script_stop::owner_choices_value());
+            }
             project.add_finding_redacted(finding).map_err(|e| format!("発見を置けません: {e}"))?;
             report_v.finding = Some(fid);
         }

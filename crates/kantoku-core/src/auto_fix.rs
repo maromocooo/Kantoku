@@ -528,10 +528,12 @@ impl AutoFixStatus {
 
 /// 作業中のフォルダの commit していない変更（追跡していないファイルを含む。台本の `state/` と、
 /// `.kantoku/`・`.daihon/` の中は除く）。`root` からの相対パス。
+///
+/// デーモンは待っているあいだ 1 秒おきにでもこれを見るので、git にリポジトリの錠（索引の
+/// `index.lock` など）を取らせない（`--no-optional-locks` と `GIT_OPTIONAL_LOCKS=0`）。
+/// 人が同じリポジトリで打つ `git add`・`git checkout` などが、錠のせいで失敗しないように。
 pub fn dirty_files(root: &Path, script_dir: &str) -> Vec<String> {
-    let top = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let top = git_no_locks(root)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()
@@ -540,9 +542,7 @@ pub fn dirty_files(root: &Path, script_dir: &str) -> Vec<String> {
     let Some(top) = top else { return Vec::new() };
     let top = std::fs::canonicalize(&top).unwrap_or(top);
     let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let out = match Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let out = match git_no_locks(root)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."])
         .output()
     {
@@ -573,6 +573,18 @@ pub fn dirty_files(root: &Path, script_dir: &str) -> Vec<String> {
         files.push(rel);
     }
     files
+}
+
+/// リポジトリの錠を取らない git（`git --no-optional-locks -C <root>`、`GIT_OPTIONAL_LOCKS=0`）。
+fn git_no_locks(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// そのシナリオの詳細のチェックの定義の指紋（Sakka かオーナーが手を入れたら変わる）。
