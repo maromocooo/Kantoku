@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use daihon_core::{QueuedCheck, QueuedScenario};
-use daihon_core::{status_report, CheckStatus, Enqueued, Project, Status};
+use daihon_core::{status_report, CheckStatus, Enqueued, FixReason, Project, Status};
 use serde::Serialize;
 
 use super::fix::{FixOutcome, FAILED_REASON_MAX};
@@ -186,7 +186,9 @@ pub struct QueueItem {
     pub summary: String,
     /// 入った日時（RFC 3339）。Sakka の仕分けで戻ったものは、開発役の報告で止めた日時。
     pub at: String,
-    /// まだ落ちているチェック。
+    /// 入った理由（`build`: 作る、`failing`: 前から落ちていた）。Sakka の仕分けで戻ったものは `failing`。
+    pub reason: FixReason,
+    /// まだ落ちているチェック（「作る」の項目では空のこともある）。
     pub checks: Vec<QueuedCheck>,
     /// Sakka の仕分けで戻った理由（開発役が「台本」と報告して止まったものを、Sakka が仕分けた）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +209,7 @@ pub fn fix_queue(project: &Project) -> Vec<QueueItem> {
             scenario: q.scenario,
             summary: q.summary,
             at: q.at,
+            reason: q.reason,
             checks: q.checks,
         })
         .collect();
@@ -223,7 +226,14 @@ pub fn fix_queue(project: &Project) -> Vec<QueueItem> {
         if checks.is_empty() {
             continue;
         }
-        items.push(QueueItem { scenario: v.id.clone(), summary: v.summary.clone(), at: r.at.clone(), checks, returned: Some(r) });
+        items.push(QueueItem {
+            scenario: v.id.clone(),
+            summary: v.summary.clone(),
+            at: r.at.clone(),
+            reason: FixReason::Failing,
+            checks,
+            returned: Some(r),
+        });
     }
     let key = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok();
     items.sort_by_key(|q| key(&q.at));
@@ -242,7 +252,7 @@ pub fn render_queue(queue: &[QueueItem]) -> String {
     }
     let mut o = format!("修正ループの順番待ち（{} 件。入った順。シナリオを指定しない kantoku fix が上から選ぶ）:\n", queue.len());
     for (i, q) in queue.iter().enumerate() {
-        o.push_str(&format!("  {}. {} — {}\n", i + 1, q.scenario, q.summary));
+        o.push_str(&format!("  {}. {} — {}（入った理由: {}）\n", i + 1, q.scenario, q.summary, q.reason.label()));
         o.push_str(&format!("     入った日時: {}\n", short_at(&q.at)));
         if let Some(r) = &q.returned {
             o.push_str(&format!("     戻った理由: {}\n", r.reason_ja()));

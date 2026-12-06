@@ -7,6 +7,7 @@
 //!   「可・条件つき可・不可」と根拠を `record_spike` に残す。
 //! * [`fix`] — 修正ループ（`daihon fix` の後継）。落ちたチェックからタスクを起票し、
 //!   開発役 → 見張り、を上限回数まで繰り返す。
+//! * [`fix_request`] — 作ってほしいシナリオを修正ループの順番待ちに「作る」として入れる・外す口。
 //! * [`recheck`] — 修正ループの最後の、台本全体のモデルなしの見張り直しと merge の判定。
 //! * [`stuck_link`] — 見張り・修正ループから詰まりの知らせ（`notice::stuck`）へのつなぎ。
 //!
@@ -16,6 +17,7 @@
 //! （[`crate::orchestrator::script_guard`]）。
 
 pub mod fix;
+pub mod fix_request;
 pub mod git_moves;
 pub mod recheck;
 pub mod rehearse;
