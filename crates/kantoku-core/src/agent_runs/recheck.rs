@@ -600,10 +600,17 @@ pub fn judge_merge_with_tools(
         FixOutcome::PendingLeft { scenario, .. } => scenario.clone(),
         // 担当のシナリオに落ちが無い（前の修正ループで通ったなど）ときも、判定は必ず出す。
         FixOutcome::NothingFailing { scenario, .. } => scenario.clone().unwrap_or_default(),
-        FixOutcome::ScriptTouched { scenario, .. } => {
+        FixOutcome::ScriptTouched { scenario, files, .. } => {
+            let guarded: Vec<&str> =
+                files.iter().map(|f| f.as_str()).filter(|f| super::PROTECTED_FILES.contains(f)).collect();
+            let what = if guarded.is_empty() {
+                "開発役が原本の場所か台本の場所を変えた".to_string()
+            } else {
+                format!("開発役が守るファイル（{}）か原本の場所か台本の場所を変えた", guarded.join(", "))
+            };
             return Ok(Some(MergeReport::not_resolved(format!(
-                "担当の {scenario} が通っていない。開発役が原本の場所か台本の場所を変えたので試行を失格にした。台本全体は見張り直していない"
-            ))))
+                "担当の {scenario} が通っていない。{what}ので試行を失格にした。台本全体は見張り直していない"
+            ))));
         }
         FixOutcome::ScriptReported { scenario, repeat_of, .. } => {
             let who = if repeat_of.is_some() {
