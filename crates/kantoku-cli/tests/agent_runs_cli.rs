@@ -584,16 +584,27 @@ fn fix_without_a_model_leaves_the_pending_checks_unverified() {
         let mut args = vec!["fix", "--root", s(&root), "--scenario", "session-start"];
         args.extend_from_slice(extra);
         let (code, out, err) = run_cli(&deps, &args);
-        assert_eq!(code, EXIT_OK, "{extra:?}: {out}\n{err}");
         assert!(has_pending_line(&out, "session-start/s1-c3"), "{extra:?}: {out}");
-        let last = out.trim_end().lines().last().unwrap_or_default();
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        let last = lines.last().copied().unwrap_or_default();
         if extra.contains(&"--dry-run") {
-            // --dry-run は判定を出さない。
+            // --dry-run は判定を出さない。終了コードは 0 のまま。
+            assert_eq!(code, EXIT_OK, "{extra:?}: {out}\n{err}");
             assert!(!out.lines().any(|l| l.starts_with("判定: ")), "{extra:?}: {out}");
         } else {
-            // --no-model は今までどおり判定を出し、その行で検証待ちを確かめていないと言う。
-            assert!(last.starts_with("判定: merge してよい"), "{extra:?}: {out}");
-            assert!(last.contains("検証待ち") && last.contains("確かめていない"), "{extra:?}: {out}");
+            // --no-model は判定を「merge しない」にし、その行で検証待ちを確かめていないと言う。
+            assert_eq!(code, EXIT_FAILED, "{extra:?}: {out}\n{err}");
+            assert!(last.starts_with("判定: merge しない"), "{extra:?}: {out}");
+            assert!(
+                last.contains("検証待ち") && last.contains("確かめていない") && last.contains("session-start/s1-c3"),
+                "{extra:?}: {out}"
+            );
+            // 開発役を呼んでいないので、いま落ちるチェックは「落ちるようになった」に数えない。
+            assert!(!last.contains("落ちるようになった"), "{extra:?}: {out}");
+            assert!(out.contains("修正ループのあいだに落ちるようになったチェック: 無し"), "{extra:?}: {out}");
+            // 直前の行は、強いモデルを使える打ち方で打ち直す次の一手。
+            let prev = lines[lines.len() - 2];
+            assert!(prev.contains("kantoku fix --scenario session-start --yes") && !prev.contains("--no-model"), "{extra:?}: {out}");
         }
         assert_eq!(model.calls(), 0, "{extra:?}");
         assert!(agents.mock.calls().is_empty(), "{extra:?}");

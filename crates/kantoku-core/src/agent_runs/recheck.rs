@@ -483,8 +483,9 @@ impl MergeReport {
                 o.push_str("  前から落ちていたチェック: 無し\n");
             } else {
                 o.push_str(&format!(
-                    "  前から落ちていたチェック（{} 件。この直しのせいではないので merge を止めない）:\n",
-                    self.already_failed.len()
+                    "  前から落ちていたチェック（{} 件: {}。この直しのせいではないので merge を止めない）:\n",
+                    self.already_failed.len(),
+                    self.already_failed.join(", ")
                 ));
                 for id in &self.already_failed {
                     o.push_str(&format!("    - {id}: {}\n", self.reason_of(id)));
@@ -585,7 +586,7 @@ pub fn judge_merge_with_tools(
         // 起票だけ・断られたときは、判定を出さない。
         FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => return Ok(None),
         // 名指ししたシナリオの検証待ちが確かめられないまま残った（`--no-model`・強いモデルが無い）ときも、
-        // 今までどおり台本全体をモデルなしで見張り直して判定を出す（判定の行で確かめていないことを言う）。
+        // 今までどおり台本全体をモデルなしで見張り直す。判定は「merge しない」にし、その行で確かめていないことを言う。
         FixOutcome::PendingLeft { scenario, .. } => scenario.clone(),
         // 担当のシナリオに落ちが無い（前の修正ループで通ったなど）ときも、判定は必ず出す。
         FixOutcome::NothingFailing { scenario, .. } => scenario.clone().unwrap_or_default(),
@@ -648,12 +649,23 @@ pub fn judge_merge_with_tools(
     let mut already: Vec<String> = Vec::new();
     let mut human: Vec<String> = Vec::new();
     let mut failures: Vec<RecheckFailure> = Vec::new();
+    // 名指ししたシナリオの検証待ちが残った（PendingLeft）ときは、開発役を呼んでおらず、修正ループは
+    // 何も変えていない。前の記録が「通った」でも、いま落ちるものはこの修正ループのせいではないので、
+    // 「前から落ちていた」に数える（merge していない変更が前からあるときは、最後に merge した時点の控えには従う）。
+    let untouched = matches!(outcome, FixOutcome::PendingLeft { .. });
+    let failed_before = |id: &str| {
+        if untouched {
+            baseline.merged.as_ref().is_none_or(|m| m.failed.contains_key(id))
+        } else {
+            baseline.failed_before(id)
+        }
+    };
     // 記録の上で落ちているもの。
     for (id, f) in &now {
         if f.by_human && !baseline.same_record(id, &f.at) {
             // 修正ループのあいだに人が記録した（前は落ちていなかった・付け直された）。
             human.push(id.clone());
-        } else if baseline.failed_before(id) {
+        } else if failed_before(id) {
             already.push(id.clone());
         } else {
             newly.push(id.clone());
@@ -667,7 +679,7 @@ pub fn judge_merge_with_tools(
             continue;
         }
         let reason = one_line(c.summary.as_deref().unwrap_or("見張りで誤りが出た"), FAILED_REASON_MAX);
-        if baseline.failed_before(&id) {
+        if failed_before(&id) {
             already.push(id.clone());
         } else {
             newly.push(id.clone());
@@ -726,11 +738,20 @@ pub fn judge_merge_with_tools(
     } else {
         (Merge::Blocked, format!("修正ループのあいだに落ちるようになったチェックがある: {}", newly.join(", ")))
     };
-    let mut merge_reason = merge_reason;
+    let (mut merge, mut merge_reason) = (merge, merge_reason);
+    let mut next_step = None;
     if let FixOutcome::PendingLeft { pending, .. } = outcome {
-        merge_reason.push_str(&format!(
-            "。名指しした {scenario} の検証待ち（{}）は確かめていない",
-            pending.iter().map(|c| format!("{scenario}/{c}")).collect::<Vec<_>>().join(", ")
+        let ids = pending.iter().map(|c| format!("{scenario}/{c}")).collect::<Vec<_>>().join(", ");
+        // 名指ししたシナリオの検証待ちが確かめられないまま残ったら、merge しない（判定の頭は 2 つのまま）。
+        // 台本全体の見張り直しと、前から落ちていたチェックを順番待ちに入れることは今までどおり行う。
+        if merge == Merge::Ok {
+            merge = Merge::Blocked;
+            merge_reason = format!("名指しした {scenario} の検証待ち（{ids}）が残っていて、確かめていない。{merge_reason}");
+        } else {
+            merge_reason.push_str(&format!("。名指しした {scenario} の検証待ち（{ids}）は確かめていない"));
+        }
+        next_step = Some(format!(
+            "次の一手: 強いモデルを使える打ち方で kantoku fix --scenario {scenario} --yes を打ち直して、検証待ちを確かめる"
         ));
     }
     // 前から落ちていた自動のチェックは、merge してよいかに関わらず順番待ちに入れる。
@@ -752,7 +773,7 @@ pub fn judge_merge_with_tools(
         uncommitted_changes: false,
         review: None,
         tools,
-        next_step: None,
+        next_step,
     }))
 }
 
