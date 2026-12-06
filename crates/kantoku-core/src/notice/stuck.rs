@@ -85,6 +85,16 @@ pub enum Trigger {
         repeat_of: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sakka_reason: Option<String>,
+        /// 開発役が原因の欄に書いた、食い違うチェックの id。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<String>,
+        /// Sakka が前に台本の側ではないと仕分けた発見のうち、食い違うチェックが 1 つも重ならなかったもの
+        /// （違う食い違いなので、オーナーではなく Sakka が仕分ける）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        different_from: Option<String>,
+        /// `different_from` の発見の食い違うチェック。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prev_checks: Vec<String>,
     },
 }
 
@@ -101,16 +111,35 @@ impl Trigger {
             Trigger::ScriptRewritesExhausted { rewrites, failed } => format!(
                 "強いモデルが書いた再実行用スクリプトが、同じ見張りの中で {rewrites} 回書き直させても{failed}（スクリプトは置かず、通ったにしていない。書き直しはこの見張りで打ち切った）"
             ),
-            Trigger::DeveloperReportedScript { attempt, max, repeat_of: None, .. } => format!(
+            Trigger::DeveloperReportedScript { attempt, max, repeat_of: None, checks, different_from: None, .. } => format!(
                 "修正ループの開発役が、原因を台本の側（チェックの定義・再実行用スクリプト・試験台の原本と製品の食い違い）と報告したので、\
-                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない）。台本の側かどうかを Sakka が仕分ける"
+                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない{}）。台本の側かどうかを Sakka が仕分ける",
+                checks_note(checks)
             ),
-            Trigger::DeveloperReportedScript { attempt, max, repeat_of: Some(prev), sakka_reason } => format!(
+            Trigger::DeveloperReportedScript { attempt, max, repeat_of: None, checks, different_from: Some(prev), prev_checks, .. } => {
+                format!(
+                    "修正ループの開発役が、原因を台本の側と報告したので、残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない{}）。\
+                     Sakka が前に台本の側ではないと仕分けた発見 {prev}（食い違うチェック: {}）とは違う食い違いなので、台本の側かどうかを Sakka が仕分ける",
+                    checks_note(checks),
+                    if prev_checks.is_empty() { "記録なし".to_string() } else { prev_checks.join(", ") }
+                )
+            }
+            Trigger::DeveloperReportedScript { attempt, max, repeat_of: Some(prev), sakka_reason, checks, .. } => format!(
                 "Sakka が前に台本の側ではないと仕分けた（発見 {prev}、理由: {}）のに、修正ループの開発役がまた原因を台本の側と報告したので、\
-                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない）。オーナーの判断が要る",
-                sakka_reason.as_deref().filter(|s| !s.is_empty()).unwrap_or("記録なし")
+                 残りの試行を回さずに止めた（試行 {attempt}/{max}。見張り直していない{}）。オーナーの判断が要る",
+                sakka_reason.as_deref().filter(|s| !s.is_empty()).unwrap_or("記録なし"),
+                checks_note(checks)
             ),
         }
+    }
+}
+
+/// 食い違うチェックの添え書き（`。食い違うチェック: s2-c1`。書かれていなければ空）。
+fn checks_note(checks: &[String]) -> String {
+    if checks.is_empty() {
+        String::new()
+    } else {
+        format!("。食い違うチェック: {}", checks.join(", "))
     }
 }
 

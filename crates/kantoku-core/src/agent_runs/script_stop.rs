@@ -12,7 +12,14 @@
 //! 4. `[declined]` で戻ったあと、そのシナリオが通る前にまた「台本」と報告されたら、止めたうえで
 //!    オーナーの判断待ちにする（[`Hold::AwaitingOwner`]。目印の `repeat_of` に前の発見）。
 //!    この発見は `[declined]` と仕分けても順番待ちに戻らない（`[applied]` なら戻る）。
+//!    ただし、原因の欄に書かれた食い違うチェック（[`parse_cause_checks`]）が前の発見のものと
+//!    1 つも重ならなければ、違う食い違いとして Sakka の仕分け待ちにする（目印の `different_from` に
+//!    前の発見。[`classify_followup`]）。どちらかに食い違うチェックが書かれていなければ、同じ食い違いとして扱う。
 //! 5. どの「待ち」も、`--scenario` で名指しすれば止めずに回す。
+//! 6. オーナーの判断待ちの発見には、ページ（`daihon view --serve`）の判断のカードの選択肢
+//!    「修正ループの順番待ちに戻す」（[`REQUEUE_LABEL`]）を持たせる（発見の `choices`）。オーナーがそれを選ぶと、
+//!    選んだことを表す発見（`from: human`、`choice` がその文、`answers` が元の発見）が置かれ、
+//!    そのシナリオは修正ループの順番待ちに戻る（[`returned`] の `requeued_by_owner`）。
 //!
 //! シナリオが一度通ったら（自動のチェックがどれも、止めた日時より後に「通った」と記録されたら）、
 //! それより前に止めた記録は数えない。
@@ -26,6 +33,22 @@ use serde::{Deserialize, Serialize};
 pub const CAUSE_MARKER: &str = "KANTOKU_CAUSE:";
 /// 発見に付ける目印のキー（発見の JSON の独自のキー）。
 pub const FINDING_MARK: &str = "kantoku_fix_stop";
+/// オーナーの判断待ちの発見の、ページの判断のカードの選択肢の文。
+pub const REQUEUE_LABEL: &str = "修正ループの順番待ちに戻す";
+/// [`REQUEUE_LABEL`] の、選ぶとどうなるかの 1 行。
+pub const REQUEUE_HINT: &str =
+    "台本の側ではないと決めて、このシナリオを修正ループの順番待ちに戻す（台本は変わらない。次の kantoku fix が開発役に製品を直させる）";
+/// [`REQUEUE_LABEL`] を選んだことを表す発見の `suggestion`。
+const REQUEUE_SUGGESTION: &str =
+    "Kantoku が修正ループの順番待ちに戻す（台本は書き換えない。Sakka が台本に書くことは無い）";
+
+/// 発見が持つ、ページの判断のカードに足す選択肢のキー（daihon-core の `choice::CHOICES_KEY` と同じ）。
+pub const CHOICES_KEY: &str = "choices";
+
+/// オーナーの判断待ちの発見に持たせる、判断のカードの選択肢（daihon-core の発見の `choices`）。
+pub fn owner_choices_value() -> serde_json::Value {
+    serde_json::json!([{ "label": REQUEUE_LABEL, "hint": REQUEUE_HINT, "suggestion": REQUEUE_SUGGESTION }])
+}
 
 /// 開発役が報告した原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +89,55 @@ pub fn parse_cause(stdout: &str) -> Option<ReportedCause> {
     super::marker_value(stdout, CAUSE_MARKER).map(|v| ReportedCause::parse(&v).unwrap_or(ReportedCause::Unknown))
 }
 
+/// 原因の欄に書く、食い違うチェックの目印（`KANTOKU_CAUSE: 台本（食い違うチェック: s2-c1, s2-c2）`）。
+pub const CHECKS_LABEL: &str = "食い違うチェック";
+/// 英語の目印（`KANTOKU_CAUSE: script (checks: s2-c1)`）。
+const CHECKS_LABEL_EN: &str = "checks";
+
+/// 原因の欄（最後の行）に書かれた、食い違うチェックの id（書かれた順、重なりなし）。
+/// 書き方は `KANTOKU_CAUSE: 台本（食い違うチェック: s2-c1, s2-c2）`。書かれていなければ空。
+pub fn parse_cause_checks(stdout: &str) -> Vec<String> {
+    let Some(v) = super::marker_value(stdout, CAUSE_MARKER) else { return Vec::new() };
+    let rest = match (v.find(CHECKS_LABEL), v.to_ascii_lowercase().find(CHECKS_LABEL_EN)) {
+        (Some(i), _) => &v[i + CHECKS_LABEL.len()..],
+        // ASCII だけを小文字にするので、位置は変わらない。
+        (None, Some(i)) => &v[i + CHECKS_LABEL_EN.len()..],
+        _ => return Vec::new(),
+    };
+    let rest = rest.trim_start_matches([' ', ':', '：', '　']);
+    let body: String = rest.chars().take_while(|c| !matches!(c, '）' | ')' | '。' | ';' | '；')).collect();
+    let mut out: Vec<String> = Vec::new();
+    for t in body.split([',', '、', ' ', '　', '/', '・', '`']) {
+        let t = t.trim();
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')) {
+            continue;
+        }
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// 「台本」の報告が、前の止まりのあとでどう扱われるか（[`classify_followup`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Followup {
+    /// 同じ食い違いの繰り返し（食い違うチェックが重なる、またはどちらかに書かれていない）。オーナーの判断待ち。
+    Same { finding: String, sakka_reason: String },
+    /// 前の発見とは食い違うチェックが 1 つも重ならない、違う食い違い。Sakka の仕分け待ち。
+    Different { finding: String, prev_checks: Vec<String> },
+}
+
+/// `[declined]` で戻ったあと（またはオーナーの判断待ちのあと）にまた「台本」と報告されたときの扱い。
+/// 前の止まりがそれにあたらなければ `None`（ふつうの「台本」の報告として Sakka に渡す）。
+pub fn classify_followup(project: &Project, scenario: &str, checks: &[String]) -> Option<Followup> {
+    let (finding, sakka_reason) = escalate_from(project, scenario)?;
+    let prev_checks = latest(project, scenario).map(|s| s.mark.checks).unwrap_or_default();
+    let disjoint =
+        !checks.is_empty() && !prev_checks.is_empty() && !checks.iter().any(|c| prev_checks.iter().any(|p| p == c));
+    Some(if disjoint { Followup::Different { finding, prev_checks } } else { Followup::Same { finding, sakka_reason } })
+}
+
 /// 発見に付ける目印（[`FINDING_MARK`] の値）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopMark {
@@ -79,6 +151,13 @@ pub struct StopMark {
     /// そのときの Sakka の理由。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sakka_reason: Option<String>,
+    /// 開発役が原因の欄に書いた、食い違うチェックの id。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// Sakka が前に台本の側ではないと仕分けた発見のうち、食い違うチェックが 1 つも重ならなかったもの
+    /// （違う食い違いなので Sakka の仕分け待ち。オーナーの判断待ちにはしない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub different_from: Option<String>,
 }
 
 impl StopMark {
@@ -154,11 +233,17 @@ impl Hold {
     }
 }
 
-/// Sakka の仕分けで修正ループの順番待ちに戻った理由。
+/// Sakka の仕分け（またはオーナーのページの選択）で修正ループの順番待ちに戻った理由。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Returned {
+    /// 止めたときの発見（オーナーが戻したときは、オーナーの判断待ちだった発見）。
     pub finding: String,
-    pub disposition: Disposition,
+    /// Sakka の仕分け（オーナーがページで戻したときは `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<Disposition>,
+    /// オーナーがページの判断のカードで「修正ループの順番待ちに戻す」を選んだ発見（`from: human`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requeued_by_owner: Option<String>,
     /// `triage.md` のその行の説明。
     pub note: String,
     /// 止めたときの開発役の報告の文。
@@ -169,11 +254,15 @@ pub struct Returned {
 
 impl Returned {
     pub fn reason_ja(&self) -> String {
+        if let Some(h) = &self.requeued_by_owner {
+            return format!(
+                "オーナーがページで順番待ちに戻した（判断のカードの「{REQUEUE_LABEL}」を選んだ発見 {h}。オーナーの判断待ちだった発見 {}）",
+                self.finding
+            );
+        }
         match self.disposition {
-            Disposition::Declined => {
-                format!("Sakka が台本の側ではないと仕分けた（発見 {}）: {}", self.finding, self.note)
-            }
-            Disposition::Applied => format!("Sakka が台本を直した（発見 {}）: {}", self.finding, self.note),
+            Some(Disposition::Applied) => format!("Sakka が台本を直した（発見 {}）: {}", self.finding, self.note),
+            _ => format!("Sakka が台本の側ではないと仕分けた（発見 {}）: {}", self.finding, self.note),
         }
     }
 }
@@ -235,6 +324,21 @@ pub fn latest(project: &Project, scenario: &str) -> Option<ScriptStop> {
     stops(project, scenario).pop()
 }
 
+/// オーナーが、オーナーの判断待ちの発見 `finding` に、ページの判断のカードで「修正ループの順番待ちに戻す」を
+/// 選んだ発見（id と日時）。
+fn owner_requeue(project: &Project, finding: &str) -> Option<(String, String)> {
+    project
+        .script
+        .state
+        .findings
+        .iter()
+        .filter(|f| f.from == daihon_core::FindingFrom::Human)
+        .filter(|f| f.extra.get("answers").and_then(|v| v.as_str()) == Some(finding))
+        .filter(|f| f.extra.get("choice").and_then(|v| v.as_str()).map(str::trim) == Some(REQUEUE_LABEL))
+        .max_by_key(|f| parse_at(&f.at))
+        .map(|f| (f.id.clone(), f.at.clone()))
+}
+
 /// `--scenario` を付けない修正ループに選ばれない理由（選んでよければ `None`）。
 pub fn hold(project: &Project, scenario: &str) -> Option<Hold> {
     let s = latest(project, scenario)?;
@@ -243,19 +347,35 @@ pub fn hold(project: &Project, scenario: &str) -> Option<Hold> {
     match (s.is_repeat(), s.disposition()) {
         (_, Some(Disposition::Applied)) => None,
         (false, Some(Disposition::Declined)) => None,
+        (true, _) if owner_requeue(project, &finding).is_some() => None,
         (true, _) => Some(Hold::AwaitingOwner { scenario, finding }),
         (false, None) => Some(Hold::AwaitingSakka { scenario, finding }),
     }
 }
 
-/// Sakka の仕分けで修正ループの順番待ちに戻っているか（戻っていればその理由）。
+/// Sakka の仕分け（またはオーナーのページの選択）で修正ループの順番待ちに戻っているか（戻っていればその理由）。
 pub fn returned(project: &Project, scenario: &str) -> Option<Returned> {
     let s = latest(project, scenario)?;
-    let t = s.triage.clone()?;
-    if s.is_repeat() && t.disposition == Disposition::Declined {
-        return None;
+    if s.is_repeat() && s.disposition() != Some(Disposition::Applied) {
+        let (human, at) = owner_requeue(project, &s.finding)?;
+        return Some(Returned {
+            finding: s.finding,
+            disposition: None,
+            requeued_by_owner: Some(human),
+            note: String::new(),
+            report: s.mark.report,
+            at,
+        });
     }
-    Some(Returned { finding: s.finding, disposition: t.disposition, note: t.note, report: s.mark.report, at: s.at })
+    let t = s.triage.clone()?;
+    Some(Returned {
+        finding: s.finding,
+        disposition: Some(t.disposition),
+        requeued_by_owner: None,
+        note: t.note,
+        report: s.mark.report,
+        at: s.at,
+    })
 }
 
 /// 開発役がまた「台本」と報告したらオーナーの判断に回すときの、前の止まり（発見の id と Sakka の理由）。
@@ -284,7 +404,11 @@ pub fn cause_section() -> String {
          - `台本`: チェックの定義・再実行用スクリプト・試験台の原本と製品が食い違っていて、\
          製品を直しても通らない。\n  \
          このときは、どこがどう食い違うかを `KANTOKU_SUMMARY` に書いてください。修正ループは残りの試行を回さずに止まり、\
-         詰まりとして Sakka に渡ります（台本の側かどうかは Sakka がオーナーと仕分けます）。\n\
+         詰まりとして Sakka に渡ります（台本の側かどうかは Sakka がオーナーと仕分けます）。\n  \
+         食い違うチェックの id は、原因の欄に `{CAUSE_MARKER} 台本（{CHECKS_LABEL}: s2-c1, s2-c2）` のように書いてください\
+         （複数なら `,` か `、` で区切る）。書いたチェックは、詰まりの知らせと発見に出ます。\
+         Sakka が台本の側ではないと仕分けて戻ったあとにまた「台本」と報告したとき、食い違うチェックが前の報告と 1 つも重ならなければ\
+         違う食い違いとして Sakka に、重なるか、どちらかに書かれていなければ同じ食い違いとしてオーナーに回ります。\n\
          - `分からない`: どちらか決められない。原因の欄が無い報告も、これと同じに扱います（見張り直して、落ちていれば次の試行に進みます）。\n"
     )
 }
@@ -300,6 +424,14 @@ pub fn previous_stop_section(project: &Project, scenario: &str) -> String {
         super::recheck::short_at(&s.at),
         s.mark.report
     );
+    if !s.mark.checks.is_empty() {
+        o.push_str(&format!("- そのとき開発役が書いた{CHECKS_LABEL}: {}\n", s.mark.checks.join(", ")));
+    }
+    if let Some(prev) = &s.mark.different_from {
+        o.push_str(&format!(
+            "- これは、Sakka が前に台本の側ではないと仕分けた発見 `{prev}` とは違う食い違い（{CHECKS_LABEL}が重ならない）として、Sakka の仕分け待ちになったものです。\n"
+        ));
+    }
     if let (Some(prev), Some(reason)) = (&s.mark.repeat_of, &s.mark.sakka_reason) {
         o.push_str(&format!(
             "- これは、Sakka が前に台本の側ではないと仕分けた（発見 `{prev}`、理由: {reason}）あとに、また台本の側と報告されたものです（オーナーの判断待ち）。\n"
@@ -310,16 +442,21 @@ pub fn previous_stop_section(project: &Project, scenario: &str) -> String {
             o.push_str(&format!("- Sakka の仕分け: 台本の側ではない（`[declined]`）。理由: {note}\n"));
             o.push_str(
                 "- 台本は変わっていません。Sakka の理由を読んで、製品を直して通してください。\
-                 ここでまた原因を「台本」と報告すると、修正ループは止まり、Sakka ではなくオーナーの判断待ちになります。\n",
+                 ここでまた原因を「台本」と報告すると、修正ループは止まります。食い違うチェックが前の報告と 1 つでも重なるか、\
+                 書かれていなければ、Sakka ではなくオーナーの判断待ちになります（1 つも重ならない違う食い違いなら Sakka の仕分け待ち）。\n",
             );
         }
         Some(StopTriage { disposition: Disposition::Applied, note }) => {
             o.push_str(&format!("- Sakka の仕分け: 台本を直した（`[applied]`）。どう直したか: {note}\n"));
             o.push_str("- 直った台本（チェックの定義・手順）に合わせて、製品を直して通してください。\n");
         }
-        None if s.is_repeat() => {
-            o.push_str("- まだオーナーの判断待ちですが、`--scenario` で名指しされたので回しています。\n");
-        }
+        None if s.is_repeat() => match owner_requeue(project, &s.finding) {
+            Some((human, _)) => o.push_str(&format!(
+                "- オーナーがページで順番待ちに戻しました（判断のカードの「{REQUEUE_LABEL}」を選んだ発見 `{human}`）。\
+                 台本は変わっていません。台本の側ではないとして、製品を直して通してください。\n"
+            )),
+            None => o.push_str("- まだオーナーの判断待ちですが、`--scenario` で名指しされたので回しています。\n"),
+        },
         None => {
             o.push_str("- Sakka はまだ仕分けていませんが、`--scenario` で名指しされたので回しています。\n");
         }
@@ -342,6 +479,18 @@ mod tests {
         assert_eq!(parse_cause("KANTOKU_SUMMARY: x"), None);
         // 最後の行を使う。
         assert_eq!(parse_cause("KANTOKU_CAUSE: 台本\nKANTOKU_CAUSE: 製品"), Some(ReportedCause::Product));
+        assert_eq!(parse_cause("KANTOKU_CAUSE: 台本（食い違うチェック: s1-c2）"), Some(ReportedCause::Script));
+    }
+
+    #[test]
+    fn reads_the_mismatched_checks() {
+        assert_eq!(parse_cause_checks("KANTOKU_CAUSE: 台本（食い違うチェック: s1-c2）"), vec!["s1-c2"]);
+        assert_eq!(parse_cause_checks("KANTOKU_CAUSE: 台本（食い違うチェック：s1-c2、s2-c1, s1-c2）"), vec!["s1-c2", "s2-c1"]);
+        assert_eq!(parse_cause_checks("- `KANTOKU_CAUSE: 台本（食い違うチェック: `s3-c1`）`"), vec!["s3-c1"]);
+        assert_eq!(parse_cause_checks("KANTOKU_CAUSE: script (checks: s2-c1 s2-c2)"), vec!["s2-c1", "s2-c2"]);
+        assert!(parse_cause_checks("KANTOKU_CAUSE: 台本").is_empty());
+        assert!(parse_cause_checks("KANTOKU_CAUSE: 台本（s2-c1 の期待が違う）").is_empty());
+        assert!(parse_cause_checks("KANTOKU_SUMMARY: 食い違うチェック: s1-c1").is_empty());
     }
 
     #[test]
@@ -349,7 +498,8 @@ mod tests {
         let s = cause_section();
         assert!(s.contains("必ず"));
         assert!(s.contains("`KANTOKU_CAUSE: 台本`"));
-        for v in ["製品", "台本", "分からない", "チェックの定義", "再実行用スクリプト", "原本", "直しても通らない"] {
+        assert!(s.contains("`KANTOKU_CAUSE: 台本（食い違うチェック: s2-c1, s2-c2）`"), "{s}");
+        for v in ["製品", "台本", "分からない", "チェックの定義", "再実行用スクリプト", "原本", "直しても通らない", "重ならなければ"] {
             assert!(s.contains(v), "{v}");
         }
     }

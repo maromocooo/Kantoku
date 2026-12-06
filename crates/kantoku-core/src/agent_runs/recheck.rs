@@ -612,11 +612,13 @@ pub fn judge_merge_with_tools(
                 "担当の {scenario} が通っていない。{what}ので試行を失格にした。台本全体は見張り直していない"
             ))));
         }
-        FixOutcome::ScriptReported { scenario, repeat_of, .. } => {
-            let who = if repeat_of.is_some() {
-                "Sakka が台本の側ではないと仕分けたのに、開発役がまた原因を台本の側と報告したので止めた（オーナーの判断待ち）"
-            } else {
-                "開発役が原因を台本の側と報告したので止めた（Sakka の仕分け待ち）"
+        FixOutcome::ScriptReported { scenario, repeat_of, different_from, .. } => {
+            let who = match (repeat_of, different_from) {
+                (Some(_), _) => "Sakka が台本の側ではないと仕分けたのに、開発役がまた原因を台本の側と報告したので止めた（オーナーの判断待ち）".to_string(),
+                (None, Some(prev)) => format!(
+                    "開発役が原因を台本の側と報告したので止めた（前の発見 {prev} とは違う食い違いなので、Sakka の仕分け待ち）"
+                ),
+                (None, None) => "開発役が原因を台本の側と報告したので止めた（Sakka の仕分け待ち）".to_string(),
             };
             return Ok(Some(MergeReport::not_resolved(format!("担当の {scenario} が通っていない。{who}。台本全体は見張り直していない"))));
         }

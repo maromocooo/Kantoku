@@ -837,6 +837,87 @@ fn a_declined_stop_returns_to_the_queue_and_a_second_script_report_waits_for_the
     assert!(hold.reason_ja().contains("オーナーの判断待ち") && hold.finding() == second, "{hold:?}");
 }
 
+fn script_cause_agents_with(checks: &str) -> Agents {
+    let line = format!("KANTOKU_SUMMARY: {checks} の期待が試験台と食い違う\nKANTOKU_CAUSE: 台本（食い違うチェック: {checks}）\n");
+    Agents::new(move |_, _| MockResponse { stdout: line.clone(), ..Default::default() })
+}
+
+#[test]
+fn a_different_mismatch_after_declined_goes_to_sakka_and_an_overlapping_one_to_the_owner() {
+    let (_d, root) = failing_repo();
+    run_cli(&fix_deps(&script_cause_agents_with("s1-c3")), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    let f = stuck_findings(&root);
+    let first = f[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(f[0]["kantoku_fix_stop"]["checks"], serde_json::json!(["s1-c3"]));
+    assert!(f[0]["summary"].as_str().unwrap().contains("食い違うチェック: s1-c3"), "{}", f[0]);
+    triage(&root, &format!("- `{first}` [declined]: 台本の側ではない"));
+
+    // No overlap → a different mismatch: Sakka, not the owner.
+    let (code, out, err) =
+        run_cli(&fix_deps(&script_cause_agents_with("s1-c2")), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert!(out.contains("違う食い違い") && out.contains("Sakka に渡します") && out.contains(&first), "{out}");
+    assert!(!out.contains("オーナーの判断"), "{out}");
+    let f = stuck_findings(&root);
+    assert_eq!(f.len(), 2);
+    let second = f[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(f[1]["kantoku_fix_stop"]["different_from"], first.as_str());
+    assert!(f[1]["kantoku_fix_stop"].get("repeat_of").is_none());
+    let text = format!("{} {}", f[1]["summary"].as_str().unwrap(), f[1]["detail"].as_str().unwrap_or(""));
+    assert!(text.contains("s1-c2") && text.contains("違う食い違い") && text.contains(&first) && !text.contains("オーナーの判断"), "{text}");
+    assert!(f[1].get("choices").is_none(), "Sakka の仕分け待ちには順番待ちに戻す選択肢を出さない");
+    let hold = script_stop::hold(&Project::open(&root).unwrap(), "session-start").unwrap();
+    assert!(hold.reason_ja().contains("Sakka の仕分け待ち") && hold.finding() == second, "{hold:?}");
+
+    // Declined again, then an overlapping report → the owner.
+    triage(&root, &format!("- `{second}` [declined]: 台本の側ではない"));
+    let (code, out, err) =
+        run_cli(&fix_deps(&script_cause_agents_with("s1-c2, s1-c3")), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    assert!(out.contains("オーナーの判断待ち"), "{out}");
+    let f = stuck_findings(&root);
+    assert_eq!(f[2]["kantoku_fix_stop"]["repeat_of"], second.as_str());
+    let hold = script_stop::hold(&Project::open(&root).unwrap(), "session-start").unwrap();
+    assert!(hold.reason_ja().contains("オーナーの判断待ち"), "{hold:?}");
+}
+
+#[test]
+fn the_owner_can_return_an_owner_wait_to_the_queue_from_the_page() {
+    let (_d, root) = failing_repo();
+    run_cli(&fix_deps(&script_cause_agents()), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    let first = stuck_findings(&root)[0]["id"].as_str().unwrap().to_string();
+    triage(&root, &format!("- `{first}` [declined]: 台本の側ではない"));
+    // The first report wrote no checks → the same mismatch: the owner.
+    run_cli(&fix_deps(&script_cause_agents_with("s1-c3")), &["fix", "--root", s(&root), "--worker", "claude", "--yes"]);
+    let f = stuck_findings(&root);
+    let owner = f[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(f[1]["kantoku_fix_stop"]["repeat_of"], first.as_str());
+    // The card offers the choice (daihon-core's `choices`).
+    assert_eq!(f[1]["choices"][0]["label"], script_stop::REQUEUE_LABEL);
+    assert!(!f[1]["choices"][0]["hint"].as_str().unwrap().is_empty());
+    let none = CliDeps::with_runner(script_watch()).with_agents(no_agents());
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(!q.contains("session-start"), "{q}");
+
+    // What the page's button places (a test fixture standing in for the owner's press).
+    let human = serde_json::json!({
+        "daihon": 2, "id": "f-20990101-session-start-9", "at": "2099-01-01T00:00:00+09:00", "from": "human",
+        "kind": "other", "summary": format!("詰まりの知らせ {owner} の判断: {}", script_stop::REQUEUE_LABEL),
+        "scenario": "session-start", "choice": script_stop::REQUEUE_LABEL, "answers": owner
+    });
+    std::fs::write(root.join("daihon/state/findings/f-20990101-session-start-9.json"), human.to_string()).unwrap();
+    assert!(script_stop::hold(&Project::open(&root).unwrap(), "session-start").is_none());
+    let (_, q, _) = run_cli(&none, &["fix", "--root", s(&root), "--queue"]);
+    assert!(q.contains("session-start") && q.contains("オーナーがページで順番待ちに戻した") && q.contains("f-20990101-session-start-9"), "{q}");
+    let (code, out, err) = run_cli(&none, &["fix", "--root", s(&root), "--dry-run"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    assert!(out.contains("順番待ちから session-start を選びました"), "{out}");
+    let mut tasks: Vec<PathBuf> = std::fs::read_dir(root.join(".kantoku/tasks")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
+    tasks.sort();
+    let body = std::fs::read_to_string(tasks.last().unwrap()).unwrap();
+    assert!(body.contains("オーナーがページで順番待ちに戻し") && body.contains("f-20990101-session-start-9"), "{body}");
+}
+
 #[test]
 fn an_applied_stop_returns_to_the_queue() {
     let (_d, root) = failing_repo();

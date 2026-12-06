@@ -33,7 +33,7 @@ use daihon_core::{status_report, worker_context, CheckStatus, FixReason, Project
 use serde::Serialize;
 
 use super::git_moves::{GitMove, GitSnapshot};
-use super::script_stop::{self, Hold, ReportedCause};
+use super::script_stop::{self, Followup, Hold, ReportedCause};
 use super::stuck_link::{raise_for_fix, raise_for_script_report};
 use super::{
     human_log_mark, human_recorded, one_line, original_changes, original_dirs, run_failure, save_transcript, script_changes,
@@ -234,6 +234,16 @@ pub enum FixOutcome {
         repeat_of: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sakka_reason: Option<String>,
+        /// 開発役が原因の欄に書いた、食い違うチェックの id。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<String>,
+        /// Sakka が前に台本の側ではないと仕分けた発見のうち、食い違うチェックが 1 つも重ならなかったもの
+        /// （違う食い違いなので Sakka の仕分け待ち）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        different_from: Option<String>,
+        /// `different_from` の発見の食い違うチェック。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prev_checks: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stuck: Option<RaiseOutcome>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,14 +963,22 @@ fn run_fix_inner(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "（開発役は、どこがどう食い違うかを書いていない）".into());
-            let repeat = script_stop::escalate_from(&project, &scenario);
+            let checks = script_stop::parse_cause_checks(&result.stdout);
+            let followup = script_stop::classify_followup(&project, &scenario, &checks);
             attempt.reason = Some(format!("開発役が原因を台本の側と報告した: {}", one_line(&report, 200)));
             attempts.push(attempt);
-            progress(&match &repeat {
+            let checks_part =
+                if checks.is_empty() { String::new() } else { format!("（食い違うチェック: {}）", checks.join(", ")) };
+            progress(&match &followup {
                 None => format!(
-                    "試行 {n}/{max}: 開発役が台本の側の食い違いと報告したので、残りの試行を回さずに修正ループを止めます（見張り直しません）"
+                    "試行 {n}/{max}: 開発役が台本の側の食い違いと報告した{checks_part}ので、残りの試行を回さずに修正ループを止めます（見張り直しません）"
                 ),
-                Some((prev, _)) => format!(
+                Some(Followup::Different { finding: prev, prev_checks }) => format!(
+                    "試行 {n}/{max}: 開発役が台本の側の食い違いと報告した{checks_part}ので、残りの試行を回さずに修正ループを止めます（見張り直しません）。\
+                     Sakka が前に台本の側ではないと仕分けた発見 {prev}（食い違うチェック: {}）とは違う食い違いなので、Sakka に渡します",
+                    prev_checks.join(", ")
+                ),
+                Some(Followup::Same { finding: prev, .. }) => format!(
                     "試行 {n}/{max}: Sakka が台本の側ではないと仕分けた（発見 {prev}）のに、開発役がまた台本の側と報告したので、残りの試行を回さずに修正ループを止めます（オーナーの判断待ち）"
                 ),
             });
@@ -976,18 +994,31 @@ fn run_fix_inner(
                 &scenario,
                 tried_attempts(&attempts),
                 &report,
+                &checks,
                 n,
                 max,
-                repeat.clone(),
+                followup.clone(),
             ) {
                 Ok(r) => (Some(r), None),
                 Err(e) => (None, Some(e)),
             };
-            let (repeat_of, sakka_reason) = match repeat {
-                Some((f, r)) => (Some(f), Some(r)),
-                None => (None, None),
+            let (repeat_of, sakka_reason, different_from, prev_checks) = match followup {
+                Some(Followup::Same { finding, sakka_reason }) => (Some(finding), Some(sakka_reason), None, Vec::new()),
+                Some(Followup::Different { finding, prev_checks }) => (None, None, Some(finding), prev_checks),
+                None => (None, None, None, Vec::new()),
             };
-            return Ok(FixOutcome::ScriptReported { scenario, attempts, report, repeat_of, sakka_reason, stuck, stuck_error });
+            return Ok(FixOutcome::ScriptReported {
+                scenario,
+                attempts,
+                report,
+                repeat_of,
+                sakka_reason,
+                checks,
+                different_from,
+                prev_checks,
+                stuck,
+                stuck_error,
+            });
         }
         progress(&format!("試行 {n}/{max}: 見張りで {scenario} を確かめ直します"));
         // 担当のシナリオは、依存（ほかのシナリオ）が満たされていなくても確かめる。
