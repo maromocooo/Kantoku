@@ -28,6 +28,11 @@ struct Entry {
 pub struct WorkspaceSnapshot {
     entries: BTreeMap<String, Entry>,
     git: bool,
+    /// HEAD of every git repository in the snapshot: the root (`""`) and each
+    /// checked-out submodule (`"tool/"`, nested ones too). Used by [`diff`] to
+    /// see changes the run committed (a committed file is clean before and
+    /// after, so the dirty sets alone miss it).
+    heads: BTreeMap<String, String>,
 }
 
 impl WorkspaceSnapshot {
@@ -64,20 +69,26 @@ pub fn is_git_repo(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn git_status(dir: &Path) -> Option<Vec<(String, String)>> {
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let path = crate::process::runtime_path();
     let git = crate::process::resolve_program("git", path);
     let out = Command::new(git)
         .env("PATH", path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .arg("-C")
         .arg(dir)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_status(dir: &Path) -> Option<Vec<(String, String)>> {
+    let text = git_out(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
     let mut items = Vec::new();
     let mut parts = text.split('\0').filter(|s| !s.is_empty());
     while let Some(rec) = parts.next() {
@@ -150,23 +161,89 @@ fn git_entries(dir: &Path, prefix: &str, depth: usize, out: &mut BTreeMap<String
     Some(())
 }
 
+/// HEAD of the git repository `dir` (key `prefix`) and of every checked-out
+/// submodule below it (gitlinks, mode 160000, whose folder is a repository).
+fn git_heads(dir: &Path, prefix: &str, depth: usize, out: &mut BTreeMap<String, String>) {
+    let Some(head) = git_out(dir, &["rev-parse", "--verify", "-q", "HEAD"]) else { return };
+    let head = head.trim();
+    if head.is_empty() {
+        return;
+    }
+    out.insert(prefix.to_string(), head.to_string());
+    if depth >= MAX_SUBMODULE_DEPTH {
+        return;
+    }
+    let Some(listing) = git_out(dir, &["ls-files", "-s", "-z"]) else { return };
+    for rec in listing.split('\0').filter(|r| r.starts_with("160000 ")) {
+        let Some((_, p)) = rec.split_once('\t') else { continue };
+        let sub = dir.join(p);
+        if sub.join(".git").exists() {
+            git_heads(&sub, &format!("{prefix}{p}/"), depth + 1, out);
+        }
+    }
+}
+
+/// Tracked files of the repository `dir` whose working-tree content differs
+/// from the commit `head` (status letter and path relative to `dir`).
+/// Submodules are left to their own entry in [`WorkspaceSnapshot::heads`].
+fn changed_since_head(dir: &Path, head: &str) -> Option<Vec<(char, String)>> {
+    let text = git_out(dir, &["diff", "--name-status", "-z", "--no-renames", "--ignore-submodules=all", head, "--"])?;
+    let mut out = Vec::new();
+    let mut parts = text.split('\0').filter(|s| !s.is_empty());
+    while let (Some(st), Some(p)) = (parts.next(), parts.next()) {
+        out.push((st.chars().next().unwrap_or('M'), p.to_string()));
+    }
+    Some(out)
+}
+
 /// Capture the current state of `dir`.
 pub fn capture(dir: &Path) -> WorkspaceSnapshot {
     if is_git_repo(dir) {
         let mut entries = BTreeMap::new();
         if git_entries(dir, "", 0, &mut entries).is_some() {
-            return WorkspaceSnapshot { entries, git: true };
+            let mut heads = BTreeMap::new();
+            git_heads(dir, "", 0, &mut heads);
+            return WorkspaceSnapshot { entries, git: true, heads };
         }
     }
     let mut entries = BTreeMap::new();
     walk(dir, "", &mut entries);
-    WorkspaceSnapshot { entries, git: false }
+    WorkspaceSnapshot { entries, git: false, heads: BTreeMap::new() }
 }
 
 /// Files changed between two snapshots of the same directory.
+///
+/// For git repositories the result compares the content of each file at the
+/// time of `before` (its HEAD plus the uncommitted changes then, for the root
+/// and each submodule) with the content now, so a file the run changed and
+/// committed is listed too, and a change that was already uncommitted before
+/// the run and left as it was is not.
 pub fn diff(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot, dir: &Path) -> Vec<ChangedFile> {
     let mut out = Vec::new();
+    // Changes committed during the run: tracked files whose content now differs
+    // from the HEAD they had before the run (per repository).
+    let mut seen_repos: Vec<&str> = Vec::new();
+    let mut committed: BTreeMap<String, char> = BTreeMap::new();
+    if before.git && after.git {
+        for (prefix, head) in &before.heads {
+            let repo = dir.join(prefix.trim_end_matches('/'));
+            let Some(items) = changed_since_head(&repo, head) else { continue };
+            seen_repos.push(prefix.as_str());
+            for (st, p) in items {
+                let full = format!("{prefix}{p}");
+                if !ignored(&full) {
+                    committed.insert(full, st);
+                }
+            }
+        }
+    }
+    // A submodule whose inner files were compared shows up as a folder entry
+    // (`tool`) when only its recorded commit moved; the inner files cover it.
+    let is_seen_repo = |path: &str| !path.is_empty() && seen_repos.iter().any(|p| p.trim_end_matches('/') == path);
     for (path, a) in &after.entries {
+        if is_seen_repo(path) {
+            continue;
+        }
         match before.entries.get(path) {
             Some(b) if b.hash == a.hash => {}
             Some(b) => out.push(ChangedFile {
@@ -190,13 +267,16 @@ pub fn diff(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot, dir: &Path) -
         }
     }
     for (path, b) in &before.entries {
-        if after.entries.contains_key(path) {
+        if after.entries.contains_key(path) || is_seen_repo(path) {
             continue;
         }
         // Dropped out of the dirty set (git) or vanished (walk).
         let exists = dir.join(path).is_file();
         if exists && !after.git {
             continue;
+        }
+        if exists && b.hash.is_some() && hash_file(&dir.join(path)) == b.hash {
+            continue; // committed as it was before the run (not this run's change)
         }
         let change = if exists {
             FileChange::Modified // reverted to HEAD
@@ -209,6 +289,29 @@ pub fn diff(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot, dir: &Path) -
             path: path.clone(),
             change,
         });
+    }
+    for (path, st) in committed {
+        if out.iter().any(|c| c.path == path) || after.entries.contains_key(&path) {
+            continue; // already decided from the dirty sets
+        }
+        let now = hash_file(&dir.join(&path));
+        let change = match before.entries.get(&path) {
+            // Dirty before the run: compare with its content then.
+            Some(b) if b.hash == now => continue,
+            Some(b) => match (b.hash, now) {
+                (None, Some(_)) => FileChange::Added,
+                (_, None) => FileChange::Deleted,
+                _ => FileChange::Modified,
+            },
+            // Clean before the run: its content then was the old HEAD's.
+            None => match st {
+                'A' => FileChange::Added,
+                'D' => FileChange::Deleted,
+                _ if now.is_none() => FileChange::Deleted,
+                _ => FileChange::Modified,
+            },
+        };
+        out.push(ChangedFile { path, change });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
@@ -356,5 +459,78 @@ mod tests {
             got,
             [("tool/examples/new.txt", FileChange::Added), ("tool/examples/sample-cli", FileChange::Modified)]
         );
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "protocol.file.allow=always"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{:?}", String::from_utf8_lossy(&ok.stderr));
+    }
+
+    #[test]
+    fn git_diff_sees_files_the_run_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-q"]);
+        for f in ["a.txt", "b.txt", "c.txt", "gone.txt"] {
+            std::fs::write(root.join(f), "1").unwrap();
+        }
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-qm", "init"]);
+        std::fs::write(root.join("c.txt"), "dirty before").unwrap(); // 人の作業中の変更
+        let before = capture(root);
+        std::fs::write(root.join("a.txt"), "2").unwrap();
+        std::fs::write(root.join("new.txt"), "n").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        git_in(root, &["add", "a.txt", "new.txt", "gone.txt"]);
+        git_in(root, &["commit", "-qm", "x"]);
+        let after = capture(root);
+        let got: Vec<_> = diff(&before, &after, root).into_iter().map(|c| (c.path, c.change)).collect();
+        assert_eq!(
+            got,
+            [
+                ("a.txt".to_string(), FileChange::Modified),
+                ("gone.txt".to_string(), FileChange::Deleted),
+                ("new.txt".to_string(), FileChange::Added)
+            ],
+            "commit した変更は出て、前からの c.txt は出ない"
+        );
+        // 前からの変更を、そのまま commit しただけなら数えない。中身を変えて commit すれば数える。
+        let before = capture(root);
+        git_in(root, &["commit", "-qam", "y"]);
+        assert!(diff(&before, &capture(root), root).is_empty());
+        std::fs::write(root.join("b.txt"), "dirty").unwrap();
+        let before = capture(root);
+        std::fs::write(root.join("b.txt"), "dirty and more").unwrap();
+        git_in(root, &["commit", "-qam", "z"]);
+        let got: Vec<_> = diff(&before, &capture(root), root).into_iter().map(|c| (c.path, c.change)).collect();
+        assert_eq!(got, [("b.txt".to_string(), FileChange::Modified)]);
+    }
+
+    #[test]
+    fn git_diff_sees_files_committed_inside_a_submodule() {
+        let base = tempfile::tempdir().unwrap();
+        let tool = base.path().join("tool-src");
+        let repo = base.path().join("repo");
+        std::fs::create_dir_all(tool.join("examples")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(tool.join("examples/sample.txt"), "base\n").unwrap();
+        git_in(&tool, &["init", "-q"]);
+        git_in(&tool, &["add", "-A"]);
+        git_in(&tool, &["commit", "-qm", "base"]);
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["submodule", "add", "-q", tool.to_str().unwrap(), "tool"]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        let before = capture(&repo);
+        std::fs::write(repo.join("tool/examples/sample.txt"), "base\nmore\n").unwrap();
+        git_in(&repo.join("tool"), &["commit", "-qam", "x"]);
+        let after = capture(&repo);
+        let got: Vec<_> = diff(&before, &after, &repo).into_iter().map(|c| (c.path, c.change)).collect();
+        assert_eq!(got, [("tool/examples/sample.txt".to_string(), FileChange::Modified)]);
     }
 }
