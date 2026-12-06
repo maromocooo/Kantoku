@@ -276,6 +276,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          {rerun}\
          {background}\
          {real_model}\
+         {agent_mark}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
@@ -297,6 +298,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         rerun = super::lint::RERUN_RULE,
         background = super::lint::BACKGROUND_RULE,
         real_model = super::lint::real_model_rule(),
+        agent_mark = super::lint::AGENT_MARK_RULE,
         answer = if diagnose {
             format!(
                 "結果は最後に次の 3 行で答える:\n\
@@ -452,6 +454,10 @@ mod tests {
             let p = agent_prompt(&req);
             assert!(p.contains("${code}") && p.contains("波かっこ") && p.contains("必ず囲む"), "{p}");
             assert!(p.contains("同じ結果") && p.contains("一時フォルダ") && p.contains("残りに頼らない"), "{p}");
+            assert!(
+                p.lines().any(|l| l.contains("DAIHON_AGENT") && l.contains("unset") && l.contains("env -i") && l.contains("77")),
+                "the agent mark rule: {p}"
+            );
         }
         req.purpose = StrongPurpose::FirstVerify;
         req.lint_feedback = Some("検査に引っかかった行:\n- 4 行目: echo bad\n".into());

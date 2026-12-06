@@ -899,3 +899,114 @@ fn a_first_pass_of_a_script_marked_as_calling_a_real_model_runs_once() {
     assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
     assert!(tmp.path().join("once").is_dir());
 }
+
+// ---------------------------------------------------------------------------
+// script-keep-mark: a script that drops the agent mark DAIHON_AGENT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_draft_that_drops_the_agent_mark_is_rewritten_before_it_is_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = bodies_mock(vec![
+        "set -euo pipefail\nunset DAIHON_AGENT\necho ok".into(),
+        "set -euo pipefail\necho ok".into(),
+    ]);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("目印 DAIHON_AGENT を外す書き方") && summary.contains("書き直させた"), "{summary}");
+    let s1: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(s1.len(), 2);
+    let first = kantoku_core::watch::strong::agent_prompt(&s1[0]);
+    assert!(first.lines().any(|l| l.contains("DAIHON_AGENT") && l.contains("77")), "{first}");
+    let fb = s1[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("unset DAIHON_AGENT") && fb.lines().any(|l| l.contains("DAIHON_AGENT") && l.contains("77")), "{fb}");
+    let body = s1c1(&root);
+    assert!(!body.contains("unset"), "{body}");
+}
+
+#[test]
+fn a_draft_that_sets_or_reads_the_mark_is_placed_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = bodies_mock(vec![
+        "set -euo pipefail\nDAIHON_AGENT=outer-test true\n[ -n \"${DAIHON_AGENT:-}\" ] || true\necho ok".into(),
+    ]);
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c1").count(), 1, "no rewrite");
+    assert!(s1c1(&root).contains("DAIHON_AGENT=outer-test"));
+}
+
+/// The placed s1-c1 script drops the mark (and would leave `ran` behind).
+fn placed_mark_repo(parent: &Path) -> (PathBuf, PathBuf) {
+    let root = v2_repo(parent);
+    let ran = parent.join("ran");
+    put_script(&root, "s1-c1", &format!("env -u DAIHON_AGENT true\ntouch '{}'\necho ok", ran.display()));
+    put_script(&root, "s2-c1", "DAIHON_AGENT=outer-test true\necho ok");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "scripts"]);
+    (root, ran)
+}
+
+#[test]
+fn a_placed_script_that_drops_the_mark_is_not_run_without_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ran) = placed_mark_repo(dir.path());
+    let s = tick(&root, CoreWatchRunner::new().no_model(true));
+    assert!(!ran.exists(), "the script that drops the mark never ran");
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::NeedsModel, "{c:?}");
+    let summary = c.summary.as_deref().unwrap();
+    assert!(summary.contains("目印 DAIHON_AGENT を外す書き方") && summary.contains("走らせなかった"), "{summary}");
+    assert!(summary.contains("env -u DAIHON_AGENT true"), "{summary}");
+    assert_eq!(result_of(&s, "s2-c1"), CheckResult::Passed, "a non-empty value runs");
+    assert!(record(&root, "s1-c1").is_null(), "the record is left alone");
+
+    // `--no-record` does not run it either.
+    let r = kantoku_core::watch::rerun_only::rerun_without_record(
+        &root,
+        Some("hello"),
+        kantoku_core::watch::rerun_only::DEFAULT_SCRIPT_TIMEOUT,
+        &|_| {},
+    )
+    .unwrap();
+    assert!(!ran.exists());
+    let c = r.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, kantoku_core::watch::rerun_only::RerunResult::NotRun);
+    let reason = c.reason.as_deref().unwrap();
+    assert!(reason.contains("目印 DAIHON_AGENT を外す書き方") && reason.contains("env -u DAIHON_AGENT"), "{reason}");
+    let c2 = r.checks.iter().find(|c| c.check == "s2-c1").unwrap();
+    assert_eq!(c2.result, kantoku_core::watch::rerun_only::RerunResult::Passed);
+}
+
+#[test]
+fn a_placed_script_that_drops_the_mark_is_rebuilt_by_the_strong_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ran) = placed_mark_repo(dir.path());
+    let mock = Arc::new(MockStrongModel::new(|req| {
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: format!("{} を確かめた", req.check),
+            script: Some("#!/usr/bin/env bash\nset -euo pipefail\necho ok\n".into()),
+            cause: None,
+        })
+    }));
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    assert!(!ran.exists(), "the script that drops the mark never ran");
+    let c = s.checks.iter().find(|c| c.check == "s1-c1").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    assert!(c.summary.as_deref().unwrap().contains("目印 DAIHON_AGENT を外す書き方"), "{c:?}");
+    let seen: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c1").collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].purpose, StrongPurpose::Regenerate);
+    let fb = seen[0].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("env -u DAIHON_AGENT true") && fb.lines().any(|l| l.contains("DAIHON_AGENT") && l.contains("77")), "{fb}");
+    assert!(!s1c1(&root).contains("env -u"), "replaced");
+    let backups = root.join(".kantoku/watch/replaced-scripts/hello");
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "the old script was moved away");
+    assert_eq!(record(&root, "s1-c1")["state"], "passed");
+}

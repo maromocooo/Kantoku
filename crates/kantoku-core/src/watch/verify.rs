@@ -769,6 +769,12 @@ impl Run<'_> {
             self.repairs.observe(&repair::key(sid, &check.id), &check.def_hash, window);
         }
         let script = self.script_abs(project, rel);
+        // r5: a placed script that drops the agent mark is never run.
+        let text = std::fs::read_to_string(&script).unwrap_or_default();
+        let marks = lint::agent_mark_issues(&text);
+        if !marks.is_empty() {
+            return self.placed_drops_mark(project, sid, step_title, check, context, rel, text, &marks);
+        }
         let mut run = run_script(&script, self.work, self.limits.per_script);
         let mut o = self.outcome(sid, check, CheckResult::Error, "script");
         o.script = Some(rel.to_string());
@@ -1302,6 +1308,54 @@ impl Run<'_> {
         Ok(o)
     }
 
+    /// A placed re-run script drops the agent mark (r5): it is not run. With
+    /// the strong model, the model writes it again within this watch, with the
+    /// offending lines and the rule (r6; the request counts as one of the
+    /// [`LINT_REWRITE_LIMIT`] rewrites). Without it, the record is left as it
+    /// is and the check needs the model (r7).
+    #[allow(clippy::too_many_arguments)]
+    fn placed_drops_mark(
+        &mut self,
+        project: &mut Project,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        rel: &str,
+        text: String,
+        marks: &[lint::LintIssue],
+    ) -> CheckOutcome {
+        let shown = lint::one_line(marks);
+        let mark = lint::AGENT_MARK_VAR;
+        match self.runner.strong_allowed().cloned() {
+            None => {
+                self.note(&format!(
+                    "{sid}/{}: 置いてある再実行用スクリプトが目印 {mark} を外す書き方なので走らせませんでした（記録は変えない。作り直しに強いモデルが要る）: {shown}",
+                    check.id
+                ));
+                let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "none");
+                o.script = Some(rel.to_string());
+                o.summary = Some(format!(
+                    "再実行用スクリプトが目印 {mark} を外す書き方なので走らせなかった（記録は変えない。作り直しに強いモデルが要る）: {shown}"
+                ));
+                o
+            }
+            Some(m) => {
+                self.note(&format!(
+                    "{sid}/{}: 置いてある再実行用スクリプトが目印 {mark} を外す書き方なので走らせず、強いモデル（{}）に作り直させています: {shown}",
+                    check.id,
+                    m.name()
+                ));
+                let prior = Prior {
+                    feedback: lint::placed_mark_request(marks),
+                    previous_script: Some(text),
+                    counted: vec![format!("置いてあった再実行用スクリプトが目印 {mark} を外す書き方だった（走らせなかった）: {shown}")],
+                };
+                self.ask_strong_with(project, &m, StrongPurpose::Regenerate, sid, step_title, check, context, Some(prior))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn strong_request(
         &self,
@@ -1396,7 +1450,11 @@ impl Run<'_> {
             } else {
                 (RewriteReason::Lint, lint::one_line(&issues), lint::rewrite_request(&issues))
             };
+            let drops_mark = reason == RewriteReason::Lint && !lint::mark_issues(&issues).is_empty();
             let what = match reason {
+                RewriteReason::Lint if drops_mark => {
+                    format!("目印 {} を外す書き方だった（検査に引っかかった）: {shown}", lint::AGENT_MARK_VAR)
+                }
                 RewriteReason::Lint => format!("検査に引っかかった: {shown}"),
                 RewriteReason::Rerun => format!("続けて 2 回走らせた結果が違った: {shown}"),
                 RewriteReason::Slow => format!("時間が上限を超えた: {shown}"),
@@ -1424,6 +1482,7 @@ impl Run<'_> {
             }
             rewrites.push(what);
             let why = match reason {
+                RewriteReason::Lint if drops_mark => "目印 DAIHON_AGENT を外す書き方だった（検査に引っかかった）",
                 RewriteReason::Lint => "検査に引っかかった",
                 RewriteReason::Rerun => "続けて 2 回走らせた結果が違った",
                 RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた",
@@ -1486,12 +1545,39 @@ impl Run<'_> {
         check: &Check,
         context: &str,
     ) -> CheckOutcome {
-        let req = self.strong_request(project, purpose, sid, step_title, check, context, None);
+        self.ask_strong_with(project, model, purpose, sid, step_title, check, context, None)
+    }
+
+    /// [`Self::ask_strong`], with what went wrong with the placed script
+    /// (`prior`): it goes into the first request, and the placed script is
+    /// moved under `.kantoku/` before the new one replaces it.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_strong_with(
+        &mut self,
+        project: &mut Project,
+        model: &Arc<dyn StrongModel>,
+        purpose: StrongPurpose,
+        sid: &str,
+        step_title: &str,
+        check: &Check,
+        context: &str,
+        prior: Option<Prior>,
+    ) -> CheckOutcome {
+        let mut req = self.strong_request(project, purpose, sid, step_title, check, context, None);
+        let replaces = prior.is_some();
+        let counted = match prior {
+            Some(p) => {
+                req.lint_feedback = Some(p.feedback);
+                req.previous_script = p.previous_script;
+                p.counted
+            }
+            None => Vec::new(),
+        };
         self.summary.strong_calls += 1;
         self.summary.model_calls += 1;
         self.note(&format!("{sid}/{}: 強いモデル（{}）に確かめさせています", check.id, model.name()));
         let mut o = self.outcome(sid, check, CheckResult::Error, "model");
-        let linted = match self.ask_linted(project, model, req, sid, check, Vec::new()) {
+        let linted = match self.ask_linted(project, model, req, sid, check, counted) {
             Ok(r) => r,
             Err(e) => {
                 o.summary = Some(format!("強いモデルで確かめられませんでした: {e}"));
@@ -1521,6 +1607,21 @@ impl Run<'_> {
             }
             let rel = project.script_path(sid, &check.id);
             let abs = project.abs(&rel);
+            if replaces && abs.is_file() {
+                // Move the placed script away (never delete it).
+                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+                let backup =
+                    self.state_dir.join("watch").join("replaced-scripts").join(sid).join(format!("{}-{stamp}.sh", check.id));
+                let moved = backup
+                    .parent()
+                    .map(std::fs::create_dir_all)
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| std::fs::copy(&abs, &backup).map(|_| ()));
+                if let Err(e) = moved {
+                    o.summary = Some(format!("置いてあった再実行用スクリプトを退避できなかったため、置き換えなかった: {e}{lint_note}"));
+                    return o;
+                }
+            }
             if let Err(e) = write_script(&abs, &with_header(body, sid, &check.id, &check.def_hash)) {
                 o.summary = Some(format!("再実行用スクリプトを書けませんでした: {e}"));
                 return o;
@@ -1593,6 +1694,17 @@ impl Run<'_> {
             }
         }
     }
+}
+
+/// What went wrong with a placed script, for the first request to the strong
+/// model ([`Run::ask_strong_with`]).
+struct Prior {
+    /// Added to the prompt (`lint_feedback`).
+    feedback: String,
+    /// The placed script, shown to the model.
+    previous_script: Option<String>,
+    /// Counted as rewrites already asked for (the request itself is one).
+    counted: Vec<String>,
 }
 
 /// The strong model's reply after the model-free check of its script.

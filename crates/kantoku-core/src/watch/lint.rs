@@ -8,6 +8,9 @@
 //!    macOS ships bash 3.2, which reads such a variable name wrongly
 //!    (the multibyte bytes become part of the name) and the script fails with
 //!    `unbound variable` although the product is fine.
+//! 3. Dropping the agent mark `DAIHON_AGENT` ([`agent_mark_issues`]). This
+//!    one is also run on a placed script before it runs (the other two only
+//!    before placing).
 //!
 //! The check itself does not tell languages apart (an awk or jq program
 //! inside the script is checked the same way); the advice given back to the
@@ -26,6 +29,9 @@ pub enum LintKind {
     Syntax,
     /// `$name` is immediately followed by a non-ASCII character.
     NonAsciiAfterVar,
+    /// The script drops the agent mark (`DAIHON_AGENT`): `unset`, `env -u`,
+    /// an empty value, or `env -i` (script-keep-mark r1).
+    DropsAgentMark,
 }
 
 /// One finding of the check.
@@ -47,8 +53,169 @@ impl LintIssue {
             LintKind::NonAsciiAfterVar => {
                 format!("{at}（変数のすぐ後ろに ASCII でない文字が続く書き方）: {}", self.text)
             }
+            LintKind::DropsAgentMark => {
+                format!("{at}（目印 {AGENT_MARK_VAR} を外す書き方）: {}", self.text)
+            }
         }
     }
+}
+
+/// The environment variable that marks a process started by a work agent
+/// (Sakka's agents, the developer of the fix loop). People's checks and
+/// approvals are refused where it is set, so a re-run script must not drop it.
+pub const AGENT_MARK_VAR: &str = "DAIHON_AGENT";
+
+/// The rule about the agent mark, given to the strong model whenever it
+/// writes a script (script-keep-mark r4) and with a rewrite request for a
+/// script that dropped the mark (r3).
+pub const AGENT_MARK_RULE: &str = "- 目印 `DAIHON_AGENT` を外したり空にしたりしない（`unset`・`env -u`・空の値・`env -i` を書かない）。目印の無いシェルが要るチェックは、目印があれば（`[ -n \"${DAIHON_AGENT:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
+目印を外す書き方のスクリプトは使われず（置かれず、置いてあっても走らせない）、書き直しを頼まれる。空でない値を付ける書き方（`DAIHON_AGENT=outer-test …`）と、目印を調べるだけの書き方はかまわない。\n";
+
+/// The findings that drop the agent mark.
+pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
+    issues.iter().filter(|i| i.kind == LintKind::DropsAgentMark).cloned().collect()
+}
+
+/// Lines that drop the agent mark `DAIHON_AGENT` (r1): `unset DAIHON_AGENT`,
+/// `env -u DAIHON_AGENT` (`--unset`), an empty value (`DAIHON_AGENT=`,
+/// `DAIHON_AGENT=""`, `DAIHON_AGENT=''`, before a command, alone, or after
+/// `export`), and `env -i` (`--ignore-environment`, `env -`). A non-empty
+/// value (`DAIHON_AGENT=outer-test …`) and only reading the mark
+/// (`[ -n "${DAIHON_AGENT:-}" ]`) are fine (r2). Whole-line comments and what
+/// follows a `#` word are skipped. This is the only check run on a script
+/// that is already placed, before it runs (r5).
+pub fn agent_mark_issues(text: &str) -> Vec<LintIssue> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        if drops_agent_mark(line) {
+            out.push(LintIssue { kind: LintKind::DropsAgentMark, line: Some(i + 1), text: line.trim().to_string() });
+        }
+    }
+    out
+}
+
+/// One word of a shell line, or the end of a command (`;`, `&`, `|`, `(`,
+/// `)`, a backquote).
+#[derive(Debug, PartialEq, Eq)]
+enum Tok {
+    Word(String),
+    End,
+}
+
+/// Split a line into words and command ends. Quotes stay in the words (the
+/// split ignores them, so a quoted command is looked at too).
+fn shell_tokens(line: &str) -> Vec<Tok> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, toks: &mut Vec<Tok>| {
+        if !cur.is_empty() {
+            toks.push(Tok::Word(std::mem::take(cur)));
+        }
+    };
+    for c in line.chars() {
+        match c {
+            c if c.is_whitespace() => flush(&mut cur, &mut toks),
+            ';' | '&' | '|' | '(' | ')' | '`' => {
+                flush(&mut cur, &mut toks);
+                toks.push(Tok::End);
+            }
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut toks);
+    // A word starting with `#` begins a comment.
+    if let Some(at) = toks.iter().position(|t| matches!(t, Tok::Word(w) if w.starts_with('#'))) {
+        toks.truncate(at);
+    }
+    toks
+}
+
+fn unquoted(w: &str) -> &str {
+    w.trim_matches(['"', '\'', '\\'])
+}
+
+fn drops_agent_mark(line: &str) -> bool {
+    if !line.contains(AGENT_MARK_VAR) && !line.contains("env") {
+        return false;
+    }
+    let toks = shell_tokens(line);
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    let empty_assignment = |w: &str| {
+        let w = w.trim_start_matches(['"', '\'']);
+        w.strip_prefix(AGENT_MARK_VAR)
+            .and_then(|rest| rest.strip_prefix('='))
+            .is_some_and(|v| v.is_empty() || v == "\"\"" || v == "''")
+    };
+    for i in 0..toks.len() {
+        let Some(w) = word(i) else { continue };
+        if empty_assignment(w) {
+            return true;
+        }
+        let cmd = unquoted(w);
+        let cmd = cmd.rsplit('/').next().unwrap_or(cmd);
+        if cmd == "unset" {
+            let mut j = i + 1;
+            while let Some(arg) = word(j) {
+                if unquoted(arg) == AGENT_MARK_VAR {
+                    return true;
+                }
+                j += 1;
+            }
+        } else if cmd == "env" {
+            // The options and assignments before the command env runs.
+            let mut j = i + 1;
+            while let Some(arg) = word(j) {
+                let a = unquoted(arg);
+                if a == "-" || a == "-i" || a == "--ignore-environment" {
+                    return true;
+                }
+                if a == "-u" || a == "--unset" {
+                    if word(j + 1).map(unquoted) == Some(AGENT_MARK_VAR) {
+                        return true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if a == format!("--unset={AGENT_MARK_VAR}") {
+                    return true;
+                }
+                if let Some(short) = a.strip_prefix('-').filter(|s| !s.starts_with('-') && !s.is_empty()) {
+                    // A cluster of short options (`-iv`, `-uDAIHON_AGENT`).
+                    for (k, c) in short.char_indices() {
+                        match c {
+                            'i' => return true,
+                            'u' => {
+                                let rest = &short[k + 1..];
+                                if rest == AGENT_MARK_VAR {
+                                    return true;
+                                }
+                                if rest.is_empty() && word(j + 1).map(unquoted) == Some(AGENT_MARK_VAR) {
+                                    return true;
+                                }
+                                break;
+                            }
+                            c if c.is_ascii_alphanumeric() => {}
+                            _ => break,
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                if a.starts_with("--") || (a.contains('=') && !a.starts_with('=')) {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// How to fix the findings, split by language (given to the strong model).
@@ -61,7 +228,7 @@ pub const FIX_ADVICE: &str = "直し方:\n\
 /// The rule given to the strong model whenever it writes a script.
 pub const STYLE_RULE: &str = "- 変数は `${code}` のように波かっこで囲んで書く。とくに変数のすぐ後ろに日本語などの文字（全角のかっこ・かぎかっこなど）が続くときは必ず囲む\
 （macOS の bash 3.2 は囲んでいない変数名を読み違えて落ちる）。awk や jq の中では、変数と日本語のあいだを区切る書き方にする。\n\
-- 書いたスクリプトは、置く前にモデルなしの検査（`bash -n` の文法の検査と、`$名前` のすぐ後ろに ASCII でない文字が続く書き方の検査）を通す。引っかかったスクリプトは使われず、書き直しを頼まれる。\n";
+- 書いたスクリプトは、置く前にモデルなしの検査（`bash -n` の文法の検査と、`$名前` のすぐ後ろに ASCII でない文字が続く書き方の検査と、目印 `DAIHON_AGENT` を外す書き方の検査）を通す。引っかかったスクリプトは使われず、書き直しを頼まれる。\n";
 
 /// The rule that a script gives the same result however many times it is run
 /// in a row (given to the strong model whenever it writes a script).
@@ -224,6 +391,7 @@ pub fn leftover_request(runs: &[DraftRun], private_path: bool) -> String {
 pub fn lint_script(text: &str, scratch: &Path) -> Vec<LintIssue> {
     let mut issues = syntax_issues(text, scratch);
     issues.extend(non_ascii_after_var(text));
+    issues.extend(agent_mark_issues(text));
     issues
 }
 
@@ -323,7 +491,31 @@ pub fn rewrite_request(issues: &[LintIssue]) -> String {
         s.push('\n');
     }
     s.push('\n');
-    s.push_str(FIX_ADVICE);
+    if issues.iter().any(|i| i.kind != LintKind::DropsAgentMark) {
+        s.push_str(FIX_ADVICE);
+    }
+    if issues.iter().any(|i| i.kind == LintKind::DropsAgentMark) {
+        s.push_str("目印を外す書き方の決まり:\n");
+        s.push_str(AGENT_MARK_RULE);
+    }
+    s
+}
+
+/// The section added to the prompt when a script already placed drops the
+/// agent mark (r5, r6): it was not run; the model is asked to write it again.
+pub fn placed_mark_request(issues: &[LintIssue]) -> String {
+    let mut s = String::from(
+        "このチェックの今の再実行用スクリプトは、走らせる前の検査で、目印 `DAIHON_AGENT` を外す書き方だと分かったため、走らせていません。\
+         目印を外さずに確かめる再実行用スクリプトを、上の場所に書き直してください（手順は実際に踏んで確かめる）。\n\n\
+         検査に引っかかった行:\n",
+    );
+    for issue in issues {
+        s.push_str("- ");
+        s.push_str(&issue.render());
+        s.push('\n');
+    }
+    s.push_str("\n目印を外す書き方の決まり:\n");
+    s.push_str(AGENT_MARK_RULE);
     s
 }
 
@@ -372,6 +564,74 @@ mod tests {
         for w in ["bash", "Perl", "${名前}", "awk", "jq", "区切"] {
             assert!(r.contains(w), "{w}: {r}");
         }
+    }
+
+    #[test]
+    fn finds_scripts_that_drop_the_agent_mark() {
+        let m = AGENT_MARK_VAR;
+        let d = '$';
+        let bad = [
+            format!("unset {m}"),
+            format!("unset -v FOO {m}; echo ok"),
+            format!("env -u {m} true"),
+            format!("env -u{m} true"),
+            format!("env --unset={m} true"),
+            format!("env --unset {m} true"),
+            format!("/usr/bin/env -u {m} sakka write"),
+            format!("{m}= true"),
+            format!("{m}=\"\" true"),
+            format!("{m}='' true"),
+            format!("{m}="),
+            format!("export {m}="),
+            format!("export {m}=\"\""),
+            format!("FOO=1 {m}= sakka write x"),
+            format!("env -i PATH=\"{d}{{PATH}}\" true"),
+            "env --ignore-environment true".to_string(),
+            "env - PATH=/bin true".to_string(),
+            "env -iv true".to_string(),
+            format!("out=\"{d}(env -i true)\""),
+            format!("bash -c \"unset {m}; echo\""),
+        ];
+        for b in &bad {
+            assert!(drops_agent_mark(b), "should be found: {b}");
+        }
+        let good = [
+            format!("{m}=outer-test true"),
+            format!("{m}=outer-test sakka write x"),
+            format!("export {m}=outer-test"),
+            format!("[ -n \"{d}{{{m}:-}}\" ] || true"),
+            format!("if [ -n \"{d}{{{m}:-}}\" ]; then echo \"目印がある\"; exit 77; fi"),
+            format!("echo \"{d}{m}\""),
+            format!("[ \"{d}{{{m}:-}}\" = \"\" ]"),
+            "unset FOO".to_string(),
+            "env FOO=1 true".to_string(),
+            "env -u FOO true".to_string(),
+            "printenv -0".to_string(),
+            format!("u=\"un\"\"set {m}\""),
+            format!("echo ok # unset {m}"),
+        ];
+        for g in &good {
+            assert!(!drops_agent_mark(g), "should pass: {g}");
+        }
+        let text = format!("#!/usr/bin/env bash\n# unset {m} in a comment\nset -euo pipefail\nunset {m}\necho ok\n");
+        let issues = agent_mark_issues(&text);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].line, Some(4));
+        assert!(issues[0].render().contains("目印"), "{}", issues[0].render());
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(mark_issues(&lint_script(&text, dir.path())).len(), 1);
+    }
+
+    #[test]
+    fn mark_requests_carry_the_lines_and_the_rule() {
+        let m = AGENT_MARK_VAR;
+        let issues = agent_mark_issues(&format!("set -euo pipefail\nunset {m}\necho ok\n"));
+        for r in [rewrite_request(&issues), placed_mark_request(&issues)] {
+            assert!(r.contains(&format!("unset {m}")), "{r}");
+            assert!(r.lines().any(|l| l.contains(m) && l.contains("77")), "{r}");
+            assert!(!r.contains("awk"), "the brace advice is only for the other findings: {r}");
+        }
+        assert!(AGENT_MARK_RULE.lines().next().is_some_and(|l| l.contains("unset") && l.contains("env -i") && l.contains("77")));
     }
 
     #[test]
