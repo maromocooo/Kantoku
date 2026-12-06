@@ -23,6 +23,7 @@ pub mod active_agents;
 pub mod agent_runs;
 pub mod app_state;
 pub mod attachments;
+pub mod auto_fix;
 pub mod daemon;
 pub mod daihon;
 pub mod graph;

@@ -50,6 +50,8 @@ pub enum NoticeKind {
     SpikeResult,
     /// 開発役が台本の場所か原本の場所を変えたので、試行を失格にした（修正ループ）。
     ScriptGuard,
+    /// デーモンの自動の修正ループの待ち・止まり・入れられずに終わった回（daemon-auto-fix）。
+    AutoFix,
 }
 
 impl NoticeKind {
@@ -60,6 +62,7 @@ impl NoticeKind {
             NoticeKind::SpikeOverdue => "spike_overdue",
             NoticeKind::SpikeResult => "spike_result",
             NoticeKind::ScriptGuard => "script_guard",
+            NoticeKind::AutoFix => "auto_fix",
         }
     }
 }

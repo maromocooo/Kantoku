@@ -43,6 +43,9 @@ pub(crate) enum ExtraCommand {
     /// The fix loop: file a task from the failing checks, let the developer
     /// agent work on it, re-run the watch, up to --max-retries times.
     Fix(crate::agents::FixArgs),
+    /// Let the daemon run the fix queue automatically, one at a time, within
+    /// the limits in <daemon state dir>/auto-fix.json (off by default).
+    AutoFix(crate::auto_fix_cmd::AutoFixArgs),
 }
 
 #[derive(Debug, Args)]
@@ -124,6 +127,7 @@ pub(crate) fn run(cmd: ExtraCommand, deps: &crate::CliDeps, out: &mut dyn Write,
     let result = match cmd {
         ExtraCommand::Rehearse(a) => crate::agents::run_rehearse(&a, deps, out, err),
         ExtraCommand::Fix(a) => crate::agents::run_fix(&a, deps, out, err),
+        ExtraCommand::AutoFix(a) => crate::auto_fix_cmd::run(&a, out, err),
         ExtraCommand::Spike {
             action: SpikeCommand::Run(a),
         } => crate::agents::run_spike(&a, deps, out, err),

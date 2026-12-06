@@ -68,6 +68,11 @@ pub struct DaemonStatus {
     /// Periodic watches hosted by the running daemon.
     #[serde(default)]
     pub watches: Vec<HostedWatchInfo>,
+    /// The automatic fix loop (daemon-auto-fix): limits, today's runs, stops
+    /// and the enabled repositories. Read from the daemon when it runs,
+    /// otherwise from the files in the state dir.
+    #[serde(default)]
+    pub auto_fix: Option<crate::auto_fix::AutoFixStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +100,8 @@ pub enum DaemonRequest {
         scenario: Option<String>,
     },
     WatchList,
+    /// The automatic fix loop's status (see [`crate::auto_fix`]).
+    AutoFixStatus,
     Shutdown,
 }
 
@@ -135,6 +142,9 @@ pub enum DaemonResponse {
     },
     WatchRemoved {
         removed: bool,
+    },
+    AutoFix {
+        status: crate::auto_fix::AutoFixStatus,
     },
     Ack,
     Error {
@@ -455,6 +465,9 @@ pub struct DaemonOptions {
     /// Builds the runner of each hosted periodic watch. Default: the
     /// daihon-core runner ([`crate::watch::CoreWatchRunner`]).
     pub watch_runner: Option<RunnerFactory>,
+    /// Executable that understands `fix` (the `kantoku` CLI), used by the
+    /// automatic fix loop. Default: `kantoku` on `PATH`.
+    pub fix_exe: Option<PathBuf>,
 }
 
 impl DaemonOptions {
@@ -463,7 +476,13 @@ impl DaemonOptions {
             db_path: db_path.into(),
             state_dir: state_dir.into(),
             watch_runner: None,
+            fix_exe: None,
         }
+    }
+
+    pub fn with_fix_exe(mut self, exe: impl Into<PathBuf>) -> Self {
+        self.fix_exe = Some(exe.into());
+        self
     }
 
     pub fn with_watch_runner(mut self, factory: RunnerFactory) -> Self {
@@ -572,6 +591,10 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
     for (spec, e) in watches.restore() {
         eprintln!("[kantokud] could not resume watch {}: {e}", spec.id());
     }
+    let auto_fix = crate::auto_fix::AutoFixHost::start(
+        state_dir,
+        opts.fix_exe.clone().unwrap_or_else(|| PathBuf::from("kantoku")),
+    );
 
     let db_str = db_path.to_string_lossy().into_owned();
     let started_binary_mtime = current_binary_mtime_secs();
@@ -642,8 +665,13 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
             Ok(DaemonRequest::WatchList) => DaemonResponse::Watches {
                 watches: watches.list(),
             },
+            Ok(DaemonRequest::AutoFixStatus) => DaemonResponse::AutoFix {
+                status: auto_fix.status(),
+            },
             Ok(DaemonRequest::Shutdown) => {
                 shutdown.store(true, Ordering::SeqCst);
+                // Stop the running fix loop and its developer (no children left behind).
+                auto_fix.request_stop();
                 if !state.running_plans().is_empty() {
                     process::kill_all_active_children();
                 }
@@ -672,6 +700,7 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
 
     // Stop accepting first so clients see the daemon gone immediately, then
     // give hosted watch loops a moment to finish before killing children.
+    auto_fix.shutdown(Duration::from_secs(3));
     drop(listener);
     let _ = std::fs::remove_file(&sock);
     let watch_busy = watches.shutdown(Duration::from_secs(2));
@@ -846,6 +875,14 @@ impl DaemonClient {
     pub fn watch_list(&self) -> Result<Vec<HostedWatchInfo>, String> {
         match self.send(&DaemonRequest::WatchList)? {
             DaemonResponse::Watches { watches } => Ok(watches),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected daemon response: {other:?}")),
+        }
+    }
+
+    pub fn auto_fix_status(&self) -> Result<crate::auto_fix::AutoFixStatus, String> {
+        match self.send(&DaemonRequest::AutoFixStatus)? {
+            DaemonResponse::AutoFix { status } => Ok(status),
             DaemonResponse::Error { message } => Err(message),
             other => Err(format!("unexpected daemon response: {other:?}")),
         }
@@ -1191,6 +1228,13 @@ pub fn inspect_status_with(state_dir: &Path, execution_mode: ExecutionMode, laun
         daemon_binary_path,
         // Older daemons answer `WatchList` with an error: treat as none.
         watches: if running { client.watch_list().unwrap_or_default() } else { Vec::new() },
+        auto_fix: Some(if running {
+            client
+                .auto_fix_status()
+                .unwrap_or_else(|_| crate::auto_fix::offline_status(state_dir))
+        } else {
+            crate::auto_fix::offline_status(state_dir)
+        }),
     }
 }
 
