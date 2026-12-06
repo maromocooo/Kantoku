@@ -412,7 +412,8 @@ fn run_daemon(action: DaemonCommand, out: &mut dyn Write, err: &mut dyn Write) -
         DaemonCommand::Run { paths } => {
             let (db, state_dir) = paths.resolve();
             let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut opts = daemon::DaemonOptions::new(&db, &state_dir);
+            // 実行ファイルが新しくなったら、修正ループを回していない合間に新しい実行ファイルで起き直す。
+            let mut opts = daemon::DaemonOptions::new(&db, &state_dir).with_restart_on_new_binary(true);
             if let Ok(exe) = std::env::current_exe() {
                 opts = opts.with_fix_exe(exe);
             }

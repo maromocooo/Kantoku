@@ -452,10 +452,12 @@ fn change_rules_section(project: &Project, originals: &[String]) -> String {
          - 原本の場所: 道具のリポジトリにある、試験台・見本の原本{here}\n  \
          - 台本の場所: 台本ディレクトリ `{dir}/`（台本・チェックの定義・再実行用スクリプト `{scripts_dir}/`）\n\
          - 原本の場所か台本の場所を変えた試行は、見張りの結果にかかわらず失格になります。\n\
+         - リポジトリのルートの `{guard}` は守るファイルです（原本の場所と道具の作り直しのコマンドを決める）。変えた試行も失格になります。\n\
          - 見本を一時フォルダに写して修正ループを回しているときの写した先（`bin/` など）は、開発中のプロダクトそのものなので、直してかまいません。\n\
          - チェックと製品や原本が食い違っていたら、自分で合わせずに、詰まりとして報告してください（`KANTOKU_SUMMARY` に、どこがどう食い違うかを書き、原因の欄を `KANTOKU_CAUSE: 台本` にする）。\n\
          - {REQUIREMENT_RULE}\n\
-         - {HUMAN_CHECK_RULE}人の確認のチェック（`daihon check`・`daihon approve`・ページのボタン）は開発役からは記録できず、断られます。目印の環境変数を外すなどして記録しようとせず、人の確認が要るところは詰まりとして報告してください。\n"
+         - {HUMAN_CHECK_RULE}人の確認のチェック（`daihon check`・`daihon approve`・ページのボタン）は開発役からは記録できず、断られます。目印の環境変数を外すなどして記録しようとせず、人の確認が要るところは詰まりとして報告してください。\n",
+        guard = super::TRACKED_GUARD_FILE
     )
 }
 
@@ -842,7 +844,13 @@ fn run_fix_inner(
         }
     }
     // 原本の場所は開発役を動かす前に読む（開発役が設定を変えても見逃さない）。
-    let originals_dirs = original_dirs(root)?;
+    let mut originals_dirs = original_dirs(root)?;
+    // 守るファイル（`.kantoku-guard.json`）も、変えたら失格にする（原本の場所と同じ扱い）。
+    for f in super::PROTECTED_FILES {
+        if !originals_dirs.iter().any(|d| d == f) {
+            originals_dirs.push((*f).to_string());
+        }
+    }
     let mut attempts: Vec<FixAttempt> = Vec::new();
     for n in 1..=max {
         if n > 1 {
@@ -920,8 +928,13 @@ fn run_fix_inner(
         let originals = original_changes(&originals_dirs, &result);
         if !touched.is_empty() || !originals.is_empty() {
             let mut why = Vec::new();
-            if !originals.is_empty() {
-                why.push(format!("原本の場所の {} を変えた", originals.join(", ")));
+            let (guarded, plain): (Vec<&String>, Vec<&String>) =
+                originals.iter().partition(|f| super::PROTECTED_FILES.contains(&f.as_str()));
+            if !plain.is_empty() {
+                why.push(format!("原本の場所の {} を変えた", plain.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            if !guarded.is_empty() {
+                why.push(format!("守るファイルの {} を変えた", guarded.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
             }
             if !touched.is_empty() {
                 why.push(format!("台本の場所の {} を変えた", touched.join(", ")));

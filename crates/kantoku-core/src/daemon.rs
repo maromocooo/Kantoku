@@ -468,6 +468,9 @@ pub struct DaemonOptions {
     /// Executable that understands `fix` (the `kantoku` CLI), used by the
     /// automatic fix loop. Default: `kantoku` on `PATH`.
     pub fix_exe: Option<PathBuf>,
+    /// When the daemon's own executable changes on disk, restart from the new
+    /// executable between fix loops (never in the middle of one).
+    pub restart_on_new_binary: bool,
 }
 
 impl DaemonOptions {
@@ -477,7 +480,13 @@ impl DaemonOptions {
             state_dir: state_dir.into(),
             watch_runner: None,
             fix_exe: None,
+            restart_on_new_binary: false,
         }
+    }
+
+    pub fn with_restart_on_new_binary(mut self, on: bool) -> Self {
+        self.restart_on_new_binary = on;
+        self
     }
 
     pub fn with_fix_exe(mut self, exe: impl Into<PathBuf>) -> Self {
@@ -688,6 +697,12 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
         }
     };
 
+    let mut binary_watch = opts
+        .restart_on_new_binary
+        .then(|| std::env::current_exe().ok())
+        .flatten()
+        .map(BinaryWatch::new);
+    let mut restart = false;
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => handle_conn(stream),
@@ -695,6 +710,17 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
                 std::thread::sleep(Duration::from_millis(40));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+        // A newer executable: restart from it between fix loops (and plans).
+        if let Some(w) = binary_watch.as_mut() {
+            if w.changed_and_settled() && state.running_plans().is_empty() && auto_fix.stop_if_idle() {
+                eprintln!(
+                    "[kantokud] the executable changed ({}); restarting from the new one",
+                    w.path.display()
+                );
+                restart = true;
+                break;
+            }
         }
     }
 
@@ -709,7 +735,85 @@ pub fn serve_with(opts: DaemonOptions, shutdown: Arc<AtomicBool>) -> Result<(), 
     }
     let _ = std::fs::remove_file(&pid_file);
     eprintln!("[kantokud] stopped pid={}", std::process::id());
+    if restart {
+        if let Some(w) = &binary_watch {
+            restart_from(&w.path, state_dir);
+        }
+    }
     Ok(())
+}
+
+/// Watches the daemon's own executable for a newer build.
+#[cfg(unix)]
+struct BinaryWatch {
+    path: PathBuf,
+    started: Option<std::time::SystemTime>,
+    /// The changed modification time last seen, and when it was first seen
+    /// (restart only once it has stayed the same for a moment, so a build
+    /// still being written is not started).
+    seen: Option<(Option<std::time::SystemTime>, Instant)>,
+    next_check: Instant,
+}
+
+#[cfg(unix)]
+impl BinaryWatch {
+    const INTERVAL: Duration = Duration::from_millis(500);
+    const SETTLE: Duration = Duration::from_millis(1500);
+
+    fn new(path: PathBuf) -> Self {
+        let started = Self::mtime(&path);
+        Self { path, started, seen: None, next_check: Instant::now() + Self::INTERVAL }
+    }
+
+    fn mtime(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).ok()?.modified().ok()
+    }
+
+    fn changed_and_settled(&mut self) -> bool {
+        let now = Instant::now();
+        if now < self.next_check {
+            return false;
+        }
+        self.next_check = now + Self::INTERVAL;
+        let cur = Self::mtime(&self.path);
+        // Missing (being replaced) or unchanged: nothing to do yet.
+        if cur.is_none() || cur == self.started {
+            self.seen = None;
+            return false;
+        }
+        match self.seen {
+            Some((m, since)) if m == cur => now.duration_since(since) >= Self::SETTLE,
+            _ => {
+                self.seen = Some((cur, now));
+                false
+            }
+        }
+    }
+}
+
+/// Start the daemon again from `exe` with the same arguments and environment,
+/// detached (own process group), logging to `<state_dir>/kantokud.log`. Under
+/// `launchd` (an agent installed for this state dir), leave the restart to it.
+#[cfg(unix)]
+fn restart_from(exe: &Path, state_dir: &Path) {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("XPC_SERVICE_NAME").is_some_and(|v| v != "0")
+        && LaunchdConfig::from_env().plist_for(state_dir).is_some()
+    {
+        eprintln!("[kantokud] leaving the restart to launchd");
+        return;
+    }
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(log_path(state_dir));
+    let (out, err) = match log.and_then(|f| f.try_clone().map(|g| (f, g))) {
+        Ok((f, g)) => (Stdio::from(f), Stdio::from(g)),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(std::env::args_os().skip(1)).stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
+    match cmd.spawn() {
+        Ok(child) => eprintln!("[kantokud] restarted as pid={}", child.id()),
+        Err(e) => eprintln!("[kantokud] could not restart from {}: {e}", exe.display()),
+    }
 }
 
 #[cfg(not(unix))]

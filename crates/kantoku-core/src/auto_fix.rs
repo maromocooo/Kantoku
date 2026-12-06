@@ -145,6 +145,10 @@ pub struct LastRun {
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// 道具がいまのソースと違ったので、`.kantoku-guard.json` の `rebuild` で作り直して、
+    /// 開発役を呼ばずに判定を出し直したか。
+    #[serde(default)]
+    pub rebuilt: bool,
 }
 
 /// シナリオごとの数え。
@@ -650,8 +654,10 @@ struct Shared {
     fix_exe: PathBuf,
     stop: AtomicBool,
     live: Mutex<BTreeMap<String, Live>>,
-    /// 回している `kantoku fix` のプロセス番号。
+    /// 回している `kantoku fix`（と作り直しのコマンド）のプロセス番号。
     child: Mutex<Option<u32>>,
+    /// 1 本を回しているあいだ持つ鍵（デーモンが起き直すのは、これが空いている合間だけ）。
+    gate: Mutex<()>,
 }
 
 /// デーモンの中で順番待ちを回すもの。
@@ -681,6 +687,7 @@ impl AutoFixHost {
             stop: AtomicBool::new(false),
             live: Mutex::new(BTreeMap::new()),
             child: Mutex::new(None),
+            gate: Mutex::new(()),
         });
         let s = shared.clone();
         let handle = std::thread::Builder::new()
@@ -701,6 +708,18 @@ impl AutoFixHost {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(pid) = self.shared.child.lock().ok().and_then(|g| *g) {
             kill_tree(pid);
+        }
+    }
+
+    /// 修正ループを回していなければ、次を始めないように止めて `true` を返す
+    /// （回していれば何もせずに `false`）。デーモンが新しい実行ファイルで起き直す前に使う。
+    pub fn stop_if_idle(&self) -> bool {
+        match self.shared.gate.try_lock() {
+            Ok(_g) => {
+                self.shared.stop.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -947,6 +966,10 @@ fn tick(s: &Shared) {
     for other in &ready {
         set_live(s, &other.reg.root, idle());
     }
+    let _gate = s.gate.lock();
+    if s.stop.load(Ordering::SeqCst) {
+        return;
+    }
     run_one(s, &c, &limits);
 }
 
@@ -970,15 +993,206 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
     set_live(s, &root_key, Live { state: "running", reason: None, running: Some(running) });
     log(&format!("{} の {} を回します（{} まで）", c.root.display(), c.scenario, ends_by_s));
 
-    let end = spawn_and_wait(s, c, &started_at, &ends_by_s, run_time);
+    let deadline = Instant::now() + run_time;
+    // 作り直しのコマンドは、開発役を動かす前に読む（開発役が変えた回は失格になるが、念のため）。
+    let rebuild_cmd = crate::agent_runs::guard_rebuild(&c.root);
+    let mut end = spawn_and_wait(s, c, &started_at, &ends_by_s, deadline, None);
+    let mut rebuild: Option<Rebuild> = None;
+    if let RunEnd::Finished { stdout, .. } = &end {
+        if needs_rebuild(stdout) {
+            let r = match &rebuild_cmd {
+                Ok(Some(cmd)) => {
+                    log(&format!("{} の道具がいまのソースと違うので、作り直します: {cmd}", c.scenario));
+                    let (status, output) = run_rebuild(s, c, cmd, deadline);
+                    Rebuild { command: Some(cmd.clone()), status, output, rejudged: false, error: None }
+                }
+                Ok(None) => Rebuild { command: None, status: RebuildStatus::NotRun, output: String::new(), rejudged: false, error: None },
+                Err(e) => Rebuild {
+                    command: None,
+                    status: RebuildStatus::NotRun,
+                    output: String::new(),
+                    rejudged: false,
+                    error: Some(e.clone()),
+                },
+            };
+            rebuild = Some(r);
+        }
+    }
+    if let Some(r) = rebuild.as_mut() {
+        match r.status {
+            RebuildStatus::Interrupted => end = RunEnd::Interrupted,
+            RebuildStatus::Exited(Some(0)) => {
+                // 前の判定を残してから、開発役を呼ばずに判定だけを出し直す。
+                let run_dir = c.root.join(RUN_DIR);
+                let prev = run_dir.join("fix-before-rebuild.json");
+                if std::fs::copy(run_dir.join("fix.json"), &prev).is_ok() {
+                    log(&format!("{} の判定を、開発役を呼ばずに出し直します", c.scenario));
+                    end = spawn_and_wait(s, c, &started_at, &ends_by_s, deadline, Some(&prev));
+                    r.rejudged = true;
+                } else {
+                    r.error = Some(format!("{} を残せないので、判定を出し直していません", prev.display()));
+                }
+            }
+            _ => {}
+        }
+    }
     let _ = std::fs::remove_file(c.root.join(RUNNING_FILE));
     if let Ok(mut g) = s.child.lock() {
         *g = None;
     }
-    finish(s, c, end);
+    finish(s, c, end, rebuild);
 }
 
-fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, run_time: Duration) -> RunEnd {
+/// 作り直しのコマンドの終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildStatus {
+    /// 作り直しのコマンドが無い（読めない）ので走らせていない。
+    NotRun,
+    /// 終わった（終了コード。シグナルで終わったときは `None`）。
+    Exited(Option<i32>),
+    /// 1 本の時間の上限を超えたので止めた。
+    TimedOut,
+    /// 起動できなかった。
+    SpawnFailed,
+    /// デーモンを止めたので途中で止めた。
+    Interrupted,
+}
+
+/// 道具がいまのソースと違ったときの、作り直しの様子。
+#[derive(Debug, Clone)]
+struct Rebuild {
+    command: Option<String>,
+    status: RebuildStatus,
+    /// 作り直しのコマンドの出力（標準出力と標準エラー）。
+    output: String,
+    /// 作り直したあと、判定を出し直したか。
+    rejudged: bool,
+    /// 設定が読めない・前の判定を残せないなどの誤り。
+    error: Option<String>,
+}
+
+impl Rebuild {
+    /// `stopped.detail` と知らせに足す文（作り直しを試したか、出力の最後の数行）。
+    fn describe(&self) -> String {
+        let tail = tail_lines(&self.output, 8);
+        let out = if tail.is_empty() { "（出力なし）".to_string() } else { tail };
+        let cmd = self.command.as_deref().unwrap_or_default();
+        let mut o = match self.status {
+            RebuildStatus::NotRun => match &self.error {
+                Some(e) => format!("作り直しは試していません（{e}）。"),
+                None => format!(
+                    "作り直しは試していません（{} に rebuild が無い）。",
+                    crate::agent_runs::TRACKED_GUARD_FILE
+                ),
+            },
+            RebuildStatus::Exited(Some(0)) if self.rejudged => format!(
+                "作り直しのコマンド（{cmd}）を試して（終了コード 0）判定を出し直しましたが、道具はまだいまのソースと違います。作り直しの出力の最後:\n{out}"
+            ),
+            RebuildStatus::Exited(code) => format!(
+                "作り直しのコマンド（{cmd}）を試しましたが、終了コード {} で終わりました。作り直しの出力の最後:\n{out}",
+                code.map(|c| c.to_string()).unwrap_or_else(|| "なし（シグナル）".into())
+            ),
+            RebuildStatus::TimedOut => format!(
+                "作り直しのコマンド（{cmd}）を試しましたが、1 本の時間の上限（run_time）を超えたので止めました。作り直しの出力の最後:\n{out}"
+            ),
+            RebuildStatus::SpawnFailed => format!("作り直しのコマンド（{cmd}）を起動できませんでした: {out}"),
+            RebuildStatus::Interrupted => format!("作り直しのコマンド（{cmd}）は、デーモンを止めたので途中で止めました。"),
+        };
+        if let (Some(e), RebuildStatus::Exited(Some(0))) = (&self.error, self.status) {
+            o.push_str(&format!("（{e}）"));
+        }
+        o
+    }
+}
+
+/// 回した 1 本が、道具がいまのソースと違うことで、台本全体を見張り直さずに終わったか
+/// （`rechecked` が `false` で、`tools` に `different` がある。開発役の CLI が 0 でない終了コードで
+/// 終わった回は除く）。
+fn needs_rebuild(stdout: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else { return false };
+    let rechecked = v.get("rechecked").and_then(|r| r.as_bool()).unwrap_or(true);
+    let failed_worker = v
+        .get("attempts")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| a.iter().any(|x| x.get("worker_exit_code").and_then(|c| c.as_i64()).is_some_and(|c| c != 0)));
+    !rechecked && !failed_worker && !stale_tools(&v).is_empty()
+}
+
+/// `kantoku fix --json` の `tools` のうち、いまのソースと違う道具の名前。
+fn stale_tools(v: &serde_json::Value) -> Vec<String> {
+    v.get("tools")
+        .and_then(|t| t.as_array())
+        .map(|t| {
+            t.iter()
+                .filter(|x| x.get("source_check").and_then(|c| c.as_str()) == Some("different"))
+                .filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 作り直しのコマンドを、リポジトリのルートで `sh -c` で 1 回だけ走らせる（出力は
+/// `.kantoku/auto-fix/rebuild.log` にも残す）。
+fn run_rebuild(s: &Shared, c: &Candidate, cmd: &str, deadline: Instant) -> (RebuildStatus, String) {
+    let run_dir = c.root.join(RUN_DIR);
+    let _ = std::fs::create_dir_all(&run_dir);
+    let log_path = run_dir.join("rebuild.log");
+    let read_log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+    let f = match std::fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => return (RebuildStatus::SpawnFailed, format!("{} に書けません: {e}", log_path.display())),
+    };
+    let f2 = match f.try_clone() {
+        Ok(f2) => f2,
+        Err(e) => return (RebuildStatus::SpawnFailed, format!("{} に書けません: {e}", log_path.display())),
+    };
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd).current_dir(&c.root).stdin(Stdio::null()).stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if s.stop.load(Ordering::SeqCst) {
+        return (RebuildStatus::Interrupted, String::new());
+    }
+    let mut child = match command.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return (RebuildStatus::SpawnFailed, format!("sh を起動できません: {e}")),
+    };
+    let pid = child.id();
+    if let Ok(mut g) = s.child.lock() {
+        *g = Some(pid);
+    }
+    let status = loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            break if s.stop.load(Ordering::SeqCst) && st.code().is_none() {
+                RebuildStatus::Interrupted
+            } else {
+                RebuildStatus::Exited(st.code())
+            };
+        }
+        if s.stop.load(Ordering::SeqCst) {
+            kill_tree(pid);
+            let _ = child.wait();
+            break RebuildStatus::Interrupted;
+        }
+        if Instant::now() >= deadline {
+            kill_tree(pid);
+            let _ = child.wait();
+            break RebuildStatus::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Ok(mut g) = s.child.lock() {
+        *g = None;
+    }
+    (status, read_log())
+}
+
+/// `kantoku fix` を子のプロセスとして回して待つ。`rejudge` があれば、開発役を呼ばずに、
+/// その前の判定（`kantoku fix --json` の出力）の判定だけを出し直す（`kantoku fix --rejudge`）。
+fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, deadline: Instant, rejudge: Option<&Path>) -> RunEnd {
     let _ = crate::watch::ensure_state_dir(&crate::watch::state_dir_for(&c.root));
     let run_dir = c.root.join(RUN_DIR);
     let _ = std::fs::create_dir_all(&run_dir);
@@ -990,11 +1204,15 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, ru
     };
     let mut cmd = Command::new(&s.fix_exe);
     cmd.arg("fix").arg("--root").arg(&c.root).arg("--scenario").arg(&c.scenario).arg("--yes").arg("--json");
-    if let Some(w) = &c.reg.worker {
-        cmd.arg("--worker").arg(w);
-    }
-    if let Some(n) = c.reg.max_retries {
-        cmd.arg("--max-retries").arg(n.to_string());
+    if let Some(prev) = rejudge {
+        cmd.arg("--rejudge").arg(prev);
+    } else {
+        if let Some(w) = &c.reg.worker {
+            cmd.arg("--worker").arg(w);
+        }
+        if let Some(n) = c.reg.max_retries {
+            cmd.arg("--max-retries").arg(n.to_string());
+        }
     }
     cmd.current_dir(&c.root).stdin(Stdio::null()).stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
     #[cfg(unix)]
@@ -1015,7 +1233,6 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, ru
     }
     let mark = serde_json::json!({ "pid": pid, "scenario": c.scenario, "started_at": started_at, "ends_by": ends_by });
     let _ = write_json(&c.root.join(RUNNING_FILE), &mark);
-    let deadline = Instant::now() + run_time;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1058,9 +1275,11 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
+fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>) {
     let root = &c.root;
     let sc = c.scenario.as_str();
+    // 作り直して、開発役を呼ばずに判定を出し直したか。
+    let rebuilt = rebuild.as_ref().is_some_and(|r| r.rejudged);
     // (結果, 入れられずに終わった回に数えるか, デーモン全体を止める理由と詳しく, 判定の文)
     let mut global: Option<(String, String)> = None;
     let mut counted = false;
@@ -1070,7 +1289,12 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
             log(&format!("{sc} はデーモンを止めたので途中で止めました（数えません）"));
             let _ = update(&s.state_dir, |_, st| {
                 let memo = st.repos.entry(c.reg.root.clone()).or_default();
-                memo.last = Some(LastRun { scenario: sc.into(), outcome: "interrupted".into(), at: Some(now_rfc3339()) });
+                memo.last = Some(LastRun {
+                    scenario: sc.into(),
+                    outcome: "interrupted".into(),
+                    at: Some(now_rfc3339()),
+                    rebuilt: false,
+                });
             });
             return;
         }
@@ -1100,16 +1324,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
                 let failed_worker = attempts.iter().find(|a| {
                     a.get("worker_exit_code").and_then(|c| c.as_i64()).is_some_and(|c| c != 0)
                 });
-                let stale: Vec<String> = v
-                    .get("tools")
-                    .and_then(|t| t.as_array())
-                    .map(|t| {
-                        t.iter()
-                            .filter(|x| x.get("source_check").and_then(|c| c.as_str()) == Some("different"))
-                            .filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let stale = stale_tools(&v);
                 if let Some(a) = failed_worker {
                     let output = worker_output(root, a.get("transcript").and_then(|t| t.as_str()));
                     let code = a.get("worker_exit_code").and_then(|c| c.as_i64()).unwrap_or_default();
@@ -1135,9 +1350,13 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
                         }
                     }
                 } else if !stale.is_empty() {
+                    let tried = rebuild.as_ref().map(|r| r.describe()).unwrap_or_default();
                     global = Some((
                         "tool_stale".into(),
-                        format!("道具がいまのソースと違います: {}（作り直してから kantoku auto-fix --resume）", stale.join(", ")),
+                        format!(
+                            "道具がいまのソースと違います: {}。{tried}\n作り直してから kantoku auto-fix --resume を打ちます。",
+                            stale.join(", ")
+                        ),
                     ));
                     "tool_stale".into()
                 } else if verdict == "merge してよい" {
@@ -1157,7 +1376,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
     let mut notices: Vec<(String, String, String, serde_json::Value)> = Vec::new();
     let result = update(&s.state_dir, |_, st| {
         let memo = st.repos.entry(c.reg.root.clone()).or_default();
-        memo.last = Some(LastRun { scenario: sc.into(), outcome: outcome.clone(), at: Some(now.clone()) });
+        memo.last = Some(LastRun { scenario: sc.into(), outcome: outcome.clone(), at: Some(now.clone()), rebuilt });
         if counted {
             let sm = memo.scenario_mut(sc);
             sm.failures += 1;
@@ -1223,7 +1442,18 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
     if let Err(e) = result {
         log(&e);
     }
-    for (reason, title, body, extra) in notices {
+    for (reason, title, body, mut extra) in notices {
+        if let Some(o) = extra.as_object_mut() {
+            o.insert("rebuilt".into(), serde_json::Value::Bool(rebuilt));
+        }
+        let body = if rebuilt {
+            format!(
+                "道具がいまのソースと違ったので、{} の rebuild で 1 回だけ作り直して、開発役を呼ばずに判定を出し直しました。\n{body}",
+                crate::agent_runs::TRACKED_GUARD_FILE
+            )
+        } else {
+            body
+        };
         notify(root, &reason, Some(sc), title, body, extra);
     }
     let live = if let Some((reason, _)) = &global {
@@ -1240,6 +1470,44 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_only_when_a_tool_differs_and_nothing_was_rechecked() {
+        let stale = r#"{"merge":"blocked","rechecked":false,"attempts":[{"worker_exit_code":0}],"tools":[{"name":"daihon","source_check":"different"}]}"#;
+        assert!(needs_rebuild(stale));
+        let rechecked = r#"{"merge":"blocked","rechecked":true,"tools":[{"name":"daihon","source_check":"different"}]}"#;
+        assert!(!needs_rebuild(rechecked), "見張り直した回は作り直さない");
+        let same = r#"{"merge":"blocked","rechecked":false,"tools":[{"name":"daihon","source_check":"same"}]}"#;
+        assert!(!needs_rebuild(same));
+        let worker = r#"{"rechecked":false,"attempts":[{"worker_exit_code":3}],"tools":[{"name":"daihon","source_check":"different"}]}"#;
+        assert!(!needs_rebuild(worker), "開発役の CLI が落ちた回は worker_failed を先にする");
+        assert!(!needs_rebuild("not json"));
+    }
+
+    #[test]
+    fn rebuild_description_says_whether_it_was_tried_and_shows_the_output_tail() {
+        let none = Rebuild { command: None, status: RebuildStatus::NotRun, output: String::new(), rejudged: false, error: None };
+        assert!(none.describe().contains("試していません"));
+        assert!(none.describe().contains(".kantoku-guard.json"));
+        let failed = Rebuild {
+            command: Some("make".into()),
+            status: RebuildStatus::Exited(Some(4)),
+            output: "a\nboom\n".into(),
+            rejudged: false,
+            error: None,
+        };
+        let d = failed.describe();
+        assert!(d.contains("終了コード 4") && d.contains("boom"), "{d}");
+        let still = Rebuild {
+            command: Some("make".into()),
+            status: RebuildStatus::Exited(Some(0)),
+            output: "built".into(),
+            rejudged: true,
+            error: None,
+        };
+        assert!(still.describe().contains("まだいまのソースと違います"));
+        assert!(still.describe().contains("built"));
+    }
 
     #[test]
     fn durations_use_s_m_h() {

@@ -87,6 +87,27 @@ pub const GUARD_FILE: &str = "guard.json";
 struct GuardConfig {
     #[serde(default)]
     original_dirs: Vec<String>,
+    /// 道具を作り直すコマンド（リポジトリのルートで `sh -c` で実行する）。
+    #[serde(default)]
+    rebuild: Option<String>,
+}
+
+/// 守るファイル（リポジトリのルートからの相対パス）。開発役が変えた試行は、原本の場所や
+/// 台本の場所を変えたときと同じく失格になる。`.kantoku-guard.json` は、原本の場所と
+/// 道具の作り直しのコマンドを決めるので、開発役には変えさせない。
+pub const PROTECTED_FILES: &[&str] = &[TRACKED_GUARD_FILE];
+
+/// 道具を作り直すコマンド（リポジトリのルートの `.kantoku-guard.json` の `rebuild`）。
+/// ファイルが無い・`rebuild` が無い・空のときは `Ok(None)`。読めないときは `Err`。
+pub fn guard_rebuild(root: &Path) -> Result<Option<String>, String> {
+    let text = match std::fs::read_to_string(root.join(TRACKED_GUARD_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{TRACKED_GUARD_FILE} を読めません: {e}")),
+    };
+    let cfg: GuardConfig =
+        serde_json::from_str(&text).map_err(|e| format!("{TRACKED_GUARD_FILE} が読めません: {e}"))?;
+    Ok(cfg.rebuild.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()))
 }
 
 /// 原本の場所（ルートからの相対パス。`./` と末尾の `/` は外す）。
@@ -283,6 +304,21 @@ mod tests {
         assert_eq!(original_paths_in(&dirs, &changed), vec!["testbed/sample-cli", "examples/a.sh"]);
         std::fs::write(dir.path().join(".kantoku/guard.json"), "{").unwrap();
         assert!(original_dirs(dir.path()).is_err(), "読めない設定は黙って見逃さない");
+    }
+
+    #[test]
+    fn rebuild_comes_from_the_tracked_guard_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(guard_rebuild(dir.path()).unwrap(), None, "ファイルが無ければ作り直しのコマンドは無い");
+        std::fs::write(dir.path().join(".kantoku-guard.json"), r#"{"original_dirs": ["x"]}"#).unwrap();
+        assert_eq!(guard_rebuild(dir.path()).unwrap(), None);
+        std::fs::write(dir.path().join(".kantoku-guard.json"), r#"{"original_dirs": [], "rebuild": "  "}"#).unwrap();
+        assert_eq!(guard_rebuild(dir.path()).unwrap(), None, "空のコマンドは無いのと同じ");
+        std::fs::write(dir.path().join(".kantoku-guard.json"), r#"{"original_dirs": [], "rebuild": "make tools"}"#).unwrap();
+        assert_eq!(guard_rebuild(dir.path()).unwrap(), Some("make tools".into()));
+        assert_eq!(original_dirs(dir.path()).unwrap(), Vec::<String>::new(), "rebuild があっても original_dirs は今までどおり読める");
+        std::fs::write(dir.path().join(".kantoku-guard.json"), "[").unwrap();
+        assert!(guard_rebuild(dir.path()).is_err());
     }
 
     #[test]

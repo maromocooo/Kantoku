@@ -99,6 +99,10 @@ pub(crate) struct FixArgs {
     /// Re-verify with scripts only (no judge model, no strong model).
     #[arg(long)]
     no_model: bool,
+    /// Give the verdict again for the run whose `kantoku fix --json` output is FILE, without calling the
+    /// developer agent (used by the daemon after rebuilding a stale tool). Needs --scenario.
+    #[arg(long, value_name = "FILE", requires = "scenario", conflicts_with_all = ["queue", "enqueue", "dequeue", "dry_run"])]
+    rejudge: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -256,6 +260,9 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
             fix_request::DequeueResult::Refused { .. } => EXIT_REFUSED,
         });
     }
+    if let Some(prev) = &a.rejudge {
+        return run_rejudge(a, &root, prev, deps, out);
+    }
     let opts = FixOptions {
         scenario: a.scenario.clone(),
         dry_run: a.dry_run,
@@ -359,6 +366,111 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     Ok(fix_exit_code(&r, merge.as_ref()))
 }
 
+/// 前の `kantoku fix --json` の出力から、判定を出し直すための結果を組み立てる。
+/// 判定を出し直せるのは、道具がいまのソースと違うことで見張り直さずに終わる形（通った・
+/// 落ちているチェックが無い・検証待ちが残った）だけ。担当のシナリオにいま落ちている自動の
+/// チェックがあれば、通っていない（開発役は呼ばない）として出し直す。
+fn rejudge_outcome(prev: &serde_json::Value, scenario: &str, root: &std::path::Path) -> Result<FixOutcome, Failure> {
+    let kind = prev.get("outcome").and_then(|o| o.as_str()).unwrap_or_default();
+    let prev_scenario = prev.get("scenario").and_then(|s| s.as_str());
+    if prev_scenario.is_some_and(|s| s != scenario) {
+        return Err(Failure::Usage(format!(
+            "--rejudge の出力は {} の修正ループのもので、--scenario {scenario} と合いません",
+            prev_scenario.unwrap_or_default()
+        )));
+    }
+    let project = kantoku_core::notice::open_project(root)?;
+    if project.script.scenario(scenario).is_none() {
+        return Err(Failure::Usage(format!("シナリオ {scenario} がありません")));
+    }
+    let failing = fix::select_failing(&project, Some(scenario)).is_some();
+    drop(project);
+    if failing && matches!(kind, "resolved" | "nothing_failing" | "pending_left") {
+        return Ok(FixOutcome::GaveUp { scenario: scenario.into(), attempts: Vec::new(), stuck: None, stuck_error: None });
+    }
+    match kind {
+        "resolved" => Ok(FixOutcome::Resolved { scenario: scenario.into(), attempts: Vec::new() }),
+        "nothing_failing" => Ok(FixOutcome::NothingFailing {
+            message: prev.get("message").and_then(|m| m.as_str()).unwrap_or_default().to_string(),
+            scenario: Some(scenario.into()),
+            held: Vec::new(),
+            pending_scenarios: Vec::new(),
+        }),
+        "pending_left" => {
+            // `--json` では上の段の `pending` が検証待ちの報告（`unverified`）で上書きされている。
+            let list = |v: &serde_json::Value| -> Vec<String> {
+                v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+            };
+            let pending = match prev.get("pending") {
+                Some(p) if p.is_array() => list(p),
+                Some(p) => p.get("unverified").map(list).unwrap_or_default(),
+                None => Vec::new(),
+            };
+            Ok(FixOutcome::PendingLeft {
+                scenario: scenario.into(),
+                pending,
+                reason: prev.get("reason").and_then(|m| m.as_str()).unwrap_or_default().to_string(),
+            })
+        }
+        other => Err(Failure::Usage(format!(
+            "--rejudge で出し直せるのは、通った・落ちているチェックが無い・検証待ちが残った修正ループの判定だけです（{}）",
+            if other.is_empty() { "結果の形が分かりません" } else { other }
+        ))),
+    }
+}
+
+/// `kantoku fix --rejudge <FILE>`: 開発役を呼ばずに、同じシナリオの判定だけを出し直す
+/// （道具をいまのソースと比べ直し、台本全体をモデルなしで見張り直す）。
+fn run_rejudge(
+    a: &FixArgs,
+    root: &std::path::Path,
+    prev_path: &std::path::Path,
+    deps: &CliDeps,
+    out: &mut dyn Write,
+) -> CmdResult {
+    let scenario = a.scenario.clone().unwrap_or_default();
+    let text = std::fs::read_to_string(prev_path)
+        .map_err(|e| Failure::Usage(format!("--rejudge の {} を読めません: {e}", prev_path.display())))?;
+    let prev: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|e| Failure::Usage(format!("--rejudge の {} が読めません: {e}", prev_path.display())))?;
+    let r = rejudge_outcome(&prev, &scenario, root)?;
+    let project = kantoku_core::notice::open_project(root)?;
+    let merged_at = review_hints::read_merged_at(root);
+    let baseline = Baseline::capture_for_fix(root, &project);
+    let checks_before = review_hints::ChecksBefore::capture_with_merged_at(&project, merged_at.as_deref());
+    let loop_start = review_hints::LoopStart::capture(root, &project.script.dir);
+    drop(project);
+    progress(&format!("{scenario} の判定を、開発役を呼ばずに出し直します"));
+    let recheck_runner = deps.runner(&RunnerConfig { no_model: true, rehearse: false });
+    let merge = recheck::judge_merge_with_tools(root, &r, &baseline, recheck_runner, &progress, &|| {
+        crate::build_info::tool_checks(root)
+    })?;
+    let merge = merge.map(|mut m| {
+        m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(root);
+        if let Ok(p) = kantoku_core::notice::open_project(root) {
+            m.review = Some(review_hints::ReviewHints::build(root, &p, &scenario, &checks_before, &loop_start));
+        }
+        m
+    });
+    if a.json {
+        let mut v = serde_json::to_value(&r).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("rejudged".into(), serde_json::Value::Bool(true));
+            obj.insert("git_moves".into(), serde_json::json!([]));
+            if let Some(mo) = merge.as_ref().and_then(|m| serde_json::to_value(m).ok()).and_then(|x| x.as_object().cloned()) {
+                obj.extend(mo);
+            }
+        }
+        print_json(out, &v);
+    } else {
+        let _ = writeln!(out, "{scenario}: 開発役を呼ばずに判定を出し直しました");
+        if let Some(m) = &merge {
+            let _ = write!(out, "{}", m.render_text());
+        }
+    }
+    Ok(fix_exit_code(&r, merge.as_ref()))
+}
+
 /// 名指ししたシナリオの検証待ちのチェックを強いモデルで確かめられない理由（確かめられるなら `None`）。
 fn pending_blocker(no_model: bool) -> Option<String> {
     if no_model {
@@ -454,8 +566,13 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
         FixOutcome::ScriptTouched { scenario, attempts, files, originals, notice } => {
             let scripts: Vec<&String> = files.iter().filter(|f| !originals.contains(f)).collect();
             let mut why = Vec::new();
-            if !originals.is_empty() {
-                why.push(format!("原本の場所の {} を変えた", originals.join(", ")));
+            let (guarded, plain): (Vec<&String>, Vec<&String>) =
+                originals.iter().partition(|f| kantoku_core::agent_runs::PROTECTED_FILES.contains(&f.as_str()));
+            if !plain.is_empty() {
+                why.push(format!("原本の場所の {} を変えた", plain.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            if !guarded.is_empty() {
+                why.push(format!("守るファイルの {} を変えた", guarded.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
             }
             if !scripts.is_empty() {
                 why.push(format!(
