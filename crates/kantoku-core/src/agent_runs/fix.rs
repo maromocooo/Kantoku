@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use daihon_core::{status_report, worker_context, CheckStatus, Project, Status};
+use daihon_core::{status_report, worker_context, CheckStatus, FixReason, Project, Status};
 use serde::Serialize;
 
 use super::git_moves::{GitMove, GitSnapshot};
@@ -140,6 +140,9 @@ pub struct FixTask {
     /// 順番待ちに戻った理由（Sakka の仕分けで戻ったとき）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_reason: Option<String>,
+    /// 修正ループの順番待ちから選んだときの、入った理由（`build`: 作る、`failing`: 前から落ちていた）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_as: Option<FixReason>,
     /// タスクの本文（Markdown）。
     #[serde(skip)]
     pub body: String,
@@ -361,6 +364,15 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
             body.push_str(&format!("- 見張りの再実行用スクリプト（読むだけ）: `{s}`\n"));
         }
     }
+    if failed.is_empty() {
+        let pending = pending_checks(project, scenario);
+        if !pending.is_empty() {
+            body.push_str(&format!(
+                "\n落ちたチェックはありません。まだ確かめていない自動のチェック（{}）が通るように作ります。\n",
+                pending.join(", ")
+            ));
+        }
+    }
     body.push_str(&script_stop::previous_stop_section(project, scenario));
     body.push_str(&change_rules_section(project, &original_dirs(root).unwrap_or_default()));
     body.push_str(&script_stop::cause_section());
@@ -380,6 +392,7 @@ pub fn write_task(root: &Path, project: &Project, scenario: &str, stamp: &str, s
         failed,
         from_queue: None,
         queue_reason: None,
+        queued_as: None,
         body,
     })
 }
@@ -750,16 +763,20 @@ fn run_fix_inner(
     if let Some(h) = opts.scenario.as_deref().and_then(|id| script_stop::hold(&project, id)) {
         progress(&format!("{}: {}。--scenario で名指しされたので回します", h.scenario(), h.reason_ja()));
     }
-    // シナリオを指定しないときは、修正ループの順番待ちの一番古いもの（まだ落ちているもの）を先に選ぶ。
+    // シナリオを指定しないときは、修正ループの順番待ちの一番古いものを先に選ぶ
+    // （「前から落ちていた」はまだ落ちているもの、「作る」は作り終わっていないもの。順番待ちに残っているものがそれ）。
     let from_queue = if opts.scenario.is_none() {
-        super::recheck::fix_queue(&project).into_iter().find(|q| select_failing(&project, Some(&q.scenario)).is_some())
+        super::recheck::fix_queue(&project)
+            .into_iter()
+            .find(|q| q.reason == FixReason::Build || select_failing(&project, Some(&q.scenario)).is_some())
     } else {
         None
     };
     if let Some(q) = &from_queue {
         progress(&format!(
-            "修正ループの順番待ちから {} を選びました（入った日時: {}{}）",
+            "修正ループの順番待ちから {} を選びました（入った理由: {}、入った日時: {}{}）",
             q.scenario,
+            q.reason.label(),
             super::recheck::short_at(&q.at),
             q.returned.as_ref().map(|r| format!("。戻った理由: {}", r.reason_ja())).unwrap_or_default()
         ));
@@ -794,7 +811,8 @@ fn run_fix_inner(
         .as_ref()
         .map(|q| {
             format!(
-                "。修正ループの順番待ちから選んだ（入った日時: {}{}）",
+                "。修正ループの順番待ちから選んだ（入った理由: {}、入った日時: {}{}）",
+                q.reason.label(),
                 super::recheck::short_at(&q.at),
                 queue_reason.as_deref().map(|r| format!("。戻った理由: {r}")).unwrap_or_default()
             )
@@ -804,6 +822,7 @@ fn run_fix_inner(
     let mut task = write_task(root, &project, &scenario, &stamp, "", Some(&format!("試行の上限: {max} 回{queue_note}")))?;
     task.from_queue = queued_at.clone();
     task.queue_reason = queue_reason.clone();
+    task.queued_as = from_queue.as_ref().map(|q| q.reason);
     if opts.dry_run {
         return Ok(FixOutcome::Planned { task });
     }
@@ -813,7 +832,15 @@ fn run_fix_inner(
     // 修正ループが動いている印（開発役が動いていて見張りのロックを持っていないあいだも含めて、終えるまで持つ）。
     // Daihon は人の記録を付けた時点でこの印を見て、ページの「前回見たときからの変更」に印を付ける。
     let _running = FixRunningMark::hold(root);
-    let targets: Vec<String> = task.failed.iter().map(|f| f.id.clone()).collect();
+    // 「作る」で順番待ちから選んだシナリオは、落ちたチェックに加えて、まだ確かめていない自動のチェックも通す。
+    let mut targets: Vec<String> = task.failed.iter().map(|f| f.id.clone()).collect();
+    if from_queue.as_ref().is_some_and(|q| q.reason == FixReason::Build) {
+        for id in pending_checks(&project, &scenario) {
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
+    }
     // 原本の場所は開発役を動かす前に読む（開発役が設定を変えても見逃さない）。
     let originals_dirs = original_dirs(root)?;
     let mut attempts: Vec<FixAttempt> = Vec::new();
@@ -831,6 +858,7 @@ fn run_fix_inner(
             )?;
             task.from_queue = queued_at.clone();
             task.queue_reason = queue_reason.clone();
+            task.queued_as = from_queue.as_ref().map(|q| q.reason);
         }
         progress(&format!("試行 {n}/{max}: 開発役（{}）に {} を渡します", developer.name(), task.path));
         let prompt = developer_prompt(&project, &task);
@@ -1059,7 +1087,8 @@ impl FixTask {
     pub fn render_text(&self) -> String {
         let mut o = format!("タスクを起票しました: {}\n  シナリオ: {} — {}\n", self.path, self.scenario, self.summary);
         if let Some(at) = &self.from_queue {
-            o.push_str(&format!("  修正ループの順番待ちから {} を選びました（入った日時: {}）\n", self.scenario, super::recheck::short_at(at)));
+            let why = self.queued_as.map(|r| format!("入った理由: {}、", r.label())).unwrap_or_default();
+            o.push_str(&format!("  修正ループの順番待ちから {} を選びました（{why}入った日時: {}）\n", self.scenario, super::recheck::short_at(at)));
             if let Some(r) = &self.queue_reason {
                 o.push_str(&format!("    戻った理由: {r}\n"));
             }

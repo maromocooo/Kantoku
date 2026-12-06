@@ -8,6 +8,8 @@
 //! kantoku spike run --root REPO [SPIKE] [--force] [--json]
 //! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--no-model] [--json]
 //! kantoku fix --root REPO --queue [--json]
+//! kantoku fix --root REPO --enqueue SCENARIO [--json]
+//! kantoku fix --root REPO --dequeue SCENARIO [--json]
 //! ```
 
 use std::io::Write;
@@ -15,6 +17,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use kantoku_core::agent_runs::fix::{self, FixOptions, FixOutcome};
+use kantoku_core::agent_runs::fix_request;
 use kantoku_core::agent_runs::recheck::{self, Baseline, MergeReport};
 use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
 use kantoku_core::agent_runs::review_hints;
@@ -70,9 +73,17 @@ pub(crate) struct FixArgs {
     /// Scenario to fix (default: the oldest scenario in the fix queue, else the first scenario with a failing auto check).
     #[arg(long, value_name = "ID")]
     scenario: Option<String>,
-    /// Show the fix queue (scenarios whose checks were already failing before a fix loop) and stop.
-    #[arg(long, conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model"])]
+    /// Show the fix queue (each entry with why it is there: to build, or already failing before a fix loop) and stop.
+    #[arg(long, conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model", "enqueue", "dequeue"])]
     queue: bool,
+    /// Put a scenario on the fix queue as one to build (reason: build) and stop. Refused when it has no
+    /// detail, unmet dependencies or an unapproved persona, is declined or already done, or when
+    /// DAIHON_AGENT is set (an agent cannot add work for itself).
+    #[arg(long, value_name = "ID", conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model", "dequeue"])]
+    enqueue: Option<String>,
+    /// Take a scenario off the fix queue (whatever the reason) and stop. Refused when DAIHON_AGENT is set.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model"])]
+    dequeue: Option<String>,
     /// File the task under <ROOT>/.kantoku/tasks/ and stop.
     #[arg(long)]
     dry_run: bool,
@@ -222,6 +233,28 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
             let _ = write!(out, "{}", recheck::render_queue(&queue));
         }
         return Ok(EXIT_OK);
+    }
+    if let Some(id) = &a.enqueue {
+        let r = fix_request::enqueue(&root, id)?;
+        if a.json {
+            print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+        } else {
+            let _ = write!(out, "{}", r.render_text());
+        }
+        return Ok(if r.ok() { EXIT_OK } else { EXIT_REFUSED });
+    }
+    if let Some(id) = &a.dequeue {
+        let r = fix_request::dequeue(&root, id)?;
+        if a.json {
+            print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+        } else {
+            let _ = write!(out, "{}", r.render_text());
+        }
+        return Ok(match r {
+            fix_request::DequeueResult::Removed { .. } => EXIT_OK,
+            fix_request::DequeueResult::NotQueued { .. } => EXIT_FAILED,
+            fix_request::DequeueResult::Refused { .. } => EXIT_REFUSED,
+        });
     }
     let opts = FixOptions {
         scenario: a.scenario.clone(),
