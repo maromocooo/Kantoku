@@ -269,6 +269,10 @@ cargo test --workspace                      # Rust unit / integration / E2E test
 cargo clippy --workspace --all-targets
 ```
 
+### Pinned Daihon version
+
+`daihon-core` is pinned to one Daihon commit with `rev = "<40-hex commit>"` in `crates/kantoku-core/Cargo.toml` (no `branch` or `tag`), so every way of installing — a clone with `Cargo.lock`, or `cargo install --git` without it — builds the same combination. Kantoku, Sakka and that Daihon commit share one version number. To move to a newer Daihon, change that single `rev` line to the new commit on Daihon's `dev` and run `cargo update -p daihon-core` to update `Cargo.lock`, then commit both.
+
 ### Repository Layout
 
 - `src/api.ts`: typed wrappers for all 41 Tauri IPC commands and the `kantoku://orchestrator` event stream
