@@ -8,9 +8,13 @@
 //!   見張りで初めて通った自動のチェック。
 //!   通っていたもののうち、今回足した・変えたチェック（いまの定義での最初の記録が、最後に
 //!   merge した時点の控えより新しい）には印を付ける。
-//! * 作業中のフォルダの commit していない変更のうち、前からあった文書とテストのファイル
-//!   （名前と場所で見分ける）と、ソースの中のテストの行を消した・変えたファイル（見当。
-//!   Rust の `#[cfg(test)]` の `mod`・`#[test]` の関数の中の行と、どの言語でも `assert` を含む行）。
+//! * 修正ループを始めた時点の中身（HEAD と commit していない変更。リポジトリのルートと
+//!   サブモジュールごと）と比べて変わった、前からあった文書とテストのファイル（名前と場所で
+//!   見分ける）と、ソースの中のテストの行を消した・変えたファイル（見当。Rust の `#[cfg(test)]` の
+//!   `mod`・`#[test]` の関数の中の行と、どの言語でも `assert` を含む行）。開発役が commit した
+//!   書き換えも出る（[`LoopStart`]）。
+//! * 修正ループを始めた時点で commit していない変更があった、前からあった文書とテスト
+//!   （そのときの HEAD と比べた行数。開発役の変更ではないので別の欄に分ける）。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -144,13 +148,96 @@ pub struct ReviewHints {
     pub passed_before_new: Vec<String>,
     /// 修正ループを始めた時点で確かめていなかったのに、作業のあとの見張りで初めて通ったもの。
     pub unchecked_before: Vec<String>,
-    /// 開発役が変えた（commit していない変更のある）前からあった文書とテスト。
+    /// 開発役が変えた前からあった文書とテスト（修正ループを始めた時点の中身と比べる。
+    /// commit した書き換えも含む）。
     pub changed_existing: Vec<ChangedFile>,
+    /// 修正ループを始めた時点で commit していない変更があった前からあった文書とテスト
+    /// （そのときの HEAD と比べた行数）。無ければ空。
+    pub changed_before_loop: Vec<ChangedFile>,
+}
+
+/// 修正ループを始めた時点の控え（締めの「開発役が変えた前からある文書とテスト」の比べる元）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoopStart {
+    /// リポジトリ（親のルートからの場所。ルートは空）ごとの、始めた時点の中身の tree
+    /// （HEAD に、追跡しているファイルの commit していない変更を足したもの）。
+    trees: Vec<(PathBuf, String)>,
+    /// 始めた時点で commit していない変更があった前からあった文書とテスト（HEAD と比べた行数）。
+    pub before_loop: Vec<ChangedFile>,
+}
+
+impl LoopStart {
+    /// いまの作業中のフォルダ（サブモジュールの中も）の中身を控える。git の管理下になければ空
+    /// （そのときの締めの一覧も空）。ブランチ・index・作業中のフォルダは変えない（一時の index で
+    /// tree を書くだけ）。
+    pub fn capture(root: &Path, script_dir: &str) -> Self {
+        let mut trees = Vec::new();
+        collect_trees(root, Path::new(""), &mut trees, 0);
+        Self { trees, before_loop: changed_existing(root, script_dir) }
+    }
+
+    fn base_for(&self, rel: &Path) -> Option<String> {
+        self.trees.iter().find(|(p, _)| p == rel).map(|(_, t)| t.clone())
+    }
+}
+
+/// `dir` のリポジトリの、いまの中身の tree（HEAD に、追跡しているファイルの commit していない
+/// 変更を足したもの）を、一時の index で書く。
+fn worktree_tree(dir: &Path) -> Option<String> {
+    let git_dir = git(dir, &["rev-parse", "--absolute-git-dir"])?;
+    let index = PathBuf::from(git_dir.trim()).join(format!("kantoku-loop-start-{}.index", std::process::id()));
+    let _ = std::fs::remove_file(&index);
+    let with_index = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_INDEX_FILE", &index)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let tree = with_index(&["read-tree", "HEAD"])
+        .and_then(|_| with_index(&["add", "-u", "--", "."]))
+        .and_then(|_| with_index(&["write-tree"]));
+    let _ = std::fs::remove_file(&index);
+    tree.filter(|t| !t.is_empty())
+}
+
+fn collect_trees(dir: &Path, at: &Path, out: &mut Vec<(PathBuf, String)>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Some(tree) = worktree_tree(dir) else { return };
+    out.push((at.to_path_buf(), tree));
+    for p in submodules(dir) {
+        let sub = dir.join(&p);
+        if sub.join(".git").exists() {
+            collect_trees(&sub, &at.join(&p), out, depth + 1);
+        }
+    }
+}
+
+/// `dir` のリポジトリのサブモジュール（ls-files のモード 160000）の場所。
+fn submodules(dir: &Path) -> Vec<String> {
+    let Some(listing) = git(dir, &["ls-files", "-s", "-z", "--", "."]) else { return Vec::new() };
+    listing
+        .split('\0')
+        .filter(|s| s.starts_with("160000 "))
+        .filter_map(|rec| rec.split_once('\t').map(|(_, p)| p.to_string()))
+        .collect()
 }
 
 /// 一覧に載せるものの説明（端末で使う）。
 pub const NAME_RULE_NOTE: &str =
     "名前と場所で見分けた文書とテストと、ソースの中のテストの行（#[cfg(test)] の mod・#[test] の関数の中、assert を含む行）を消した・変えたもの。ソースの中のテストは見当";
+
+/// 開発役が変えた前からある文書とテストの、比べる元の説明（端末で使う）。
+pub const CHANGED_RULE_NOTE: &str = "修正ループを始めた時点の中身と比べた変更。commit したものも含む";
 
 /// 今回足した・変えたチェックの印。
 pub const NEW_MARK: &str = "（今回足した・変えた）";
@@ -160,7 +247,7 @@ pub const NEW_NOTE: &str = "  「今回足した・変えた」の印の付い�
 
 impl ReviewHints {
     /// 修正ループのあと（作業のあとの見張りの記録が入ったあと）に組み立てる。
-    pub fn build(root: &Path, project: &Project, scenario: &str, before: &ChecksBefore) -> Self {
+    pub fn build(root: &Path, project: &Project, scenario: &str, before: &ChecksBefore, start: &LoopStart) -> Self {
         let prefix = format!("{scenario}/");
         let passed_before: Vec<String> = before.passed.iter().filter(|id| id.starts_with(&prefix)).cloned().collect();
         let passed_before_new: Vec<String> = passed_before.iter().filter(|id| before.new.contains(*id)).cloned().collect();
@@ -170,7 +257,13 @@ impl ReviewHints {
             .filter(|(id, st)| id.starts_with(&prefix) && *st == CheckStatus::Passed && before.unchecked.contains(id))
             .map(|(id, _)| id)
             .collect();
-        Self { passed_before, passed_before_new, unchecked_before, changed_existing: changed_existing(root, &project.script.dir) }
+        Self {
+            passed_before,
+            passed_before_new,
+            unchecked_before,
+            changed_existing: changed_existing_since(root, &project.script.dir, start),
+            changed_before_loop: start.before_loop.clone(),
+        }
     }
 
     /// 端末に出す文（判定の行と次の一手の行より前に置く）。
@@ -191,13 +284,22 @@ impl ReviewHints {
             list(&self.unchecked_before)
         ));
         if self.changed_existing.is_empty() {
-            o.push_str(&format!("  開発役が変えた前からある文書とテスト（commit していない変更。{NAME_RULE_NOTE}）: 無し\n"));
+            o.push_str(&format!("  開発役が変えた前からある文書とテスト（{CHANGED_RULE_NOTE}。{NAME_RULE_NOTE}）: 無し\n"));
         } else {
             o.push_str(&format!(
-                "  開発役が変えた前からある文書とテスト（commit していない変更。{NAME_RULE_NOTE}）: {} 件\n",
+                "  開発役が変えた前からある文書とテスト（{CHANGED_RULE_NOTE}。{NAME_RULE_NOTE}）: {} 件\n",
                 self.changed_existing.len()
             ));
             for f in &self.changed_existing {
+                o.push_str(&format!("    - {}（{}） +{} -{}\n", f.path, f.kind.label_ja(), f.added, f.removed));
+            }
+        }
+        if !self.changed_before_loop.is_empty() {
+            o.push_str(&format!(
+                "  ループの前から commit していない変更があった前からある文書とテスト（開発役の変更ではない。そのときの HEAD と比べた行数）: {} 件\n",
+                self.changed_before_loop.len()
+            ));
+            for f in &self.changed_before_loop {
                 o.push_str(&format!("    - {}（{}） +{} -{}\n", f.path, f.kind.label_ja(), f.added, f.removed));
             }
         }
@@ -247,26 +349,46 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// 前からあった文書とテスト。台本ディレクトリ（`state/` を含む）と `.kantoku/` の中は除く。
 /// git の管理下になければ空。
 pub fn changed_existing(root: &Path, script_dir: &str) -> Vec<ChangedFile> {
+    changed_against(root, script_dir, &|_| Some("HEAD".to_string()))
+}
+
+/// `root` の作業中のフォルダ（サブモジュールの中も）を、修正ループを始めた時点の中身 `start` と
+/// 比べて変わった、前からあった（始めた時点にあった）文書とテスト。開発役が commit した書き換えも、
+/// commit していない書き換えも出る。始めた時点に無かったサブモジュールには降りない。
+pub fn changed_existing_since(root: &Path, script_dir: &str, start: &LoopStart) -> Vec<ChangedFile> {
+    changed_against(root, script_dir, &|rel| start.base_for(rel))
+}
+
+fn changed_against(root: &Path, script_dir: &str, base: &dyn Fn(&Path) -> Option<String>) -> Vec<ChangedFile> {
     let script_dir: PathBuf =
         Path::new(script_dir.trim_end_matches('/')).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
     let skip = |rel: &Path| -> bool {
         (!script_dir.as_os_str().is_empty() && rel.starts_with(&script_dir)) || rel.starts_with(".kantoku")
     };
     let mut out = Vec::new();
-    collect(root, Path::new(""), &skip, &mut out, 0);
+    collect(root, Path::new(""), &skip, base, &mut out, 0);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
-/// `dir`（親のルートからの場所が `at`）のリポジトリの変更を集め、サブモジュールにも降りる。
-fn collect(dir: &Path, at: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<ChangedFile>, depth: usize) {
+/// `dir`（親のルートからの場所が `at`）のリポジトリの、比べる元 `base(at)` からの変更を集め、
+/// サブモジュールにも降りる。
+fn collect(
+    dir: &Path,
+    at: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    base: &dyn Fn(&Path) -> Option<String>,
+    out: &mut Vec<ChangedFile>,
+    depth: usize,
+) {
     if depth > 4 {
         return;
     }
-    // 前からあったファイル（HEAD にある）の、変えたものと消したものだけ。新しく足したものは出ない。
+    let Some(rev) = base(at) else { return };
+    // 前からあったファイル（比べる元にある）の、変えたものと消したものだけ。新しく足したものは出ない。
     let Some(numstat) = git(
         dir,
-        &["diff", "HEAD", "--numstat", "-z", "--no-renames", "--diff-filter=MD", "--ignore-submodules=all", "--relative", "--", "."],
+        &["diff", &rev, "--numstat", "-z", "--no-renames", "--diff-filter=MD", "--ignore-submodules=all", "--relative", "--", "."],
     ) else {
         return;
     };
@@ -280,7 +402,7 @@ fn collect(dir: &Path, at: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<Ch
         let kind = match classify(Path::new(p)) {
             Some(k) => k,
             // 名前と場所ではどちらでもない: ソースの中のテストの行を消した・変えたかを見当で見る。
-            None if a != "-" && touches_source_test(dir, p) => FileKind::SourceTest,
+            None if a != "-" && touches_source_test(dir, p, &rev) => FileKind::SourceTest,
             None => continue,
         };
         out.push(ChangedFile {
@@ -291,30 +413,27 @@ fn collect(dir: &Path, at: &Path, skip: &dyn Fn(&Path) -> bool, out: &mut Vec<Ch
         });
     }
     // サブモジュール（ls-files のモード 160000）の中に降りる。
-    if let Some(listing) = git(dir, &["ls-files", "-s", "-z", "--", "."]) {
-        for rec in listing.split('\0').filter(|s| s.starts_with("160000 ")) {
-            let Some((_, p)) = rec.split_once('\t') else { continue };
-            let rel = at.join(p);
-            if skip(&rel) {
-                continue;
-            }
-            let sub = dir.join(p);
-            if sub.join(".git").exists() {
-                collect(&sub, &rel, skip, out, depth + 1);
-            }
+    for p in submodules(dir) {
+        let rel = at.join(&p);
+        if skip(&rel) {
+            continue;
+        }
+        let sub = dir.join(&p);
+        if sub.join(".git").exists() {
+            collect(&sub, &rel, skip, base, out, depth + 1);
         }
     }
 }
 
-/// `dir` のリポジトリの前からあったファイル `p`（`dir` からの場所）の commit していない変更で、
+/// `dir` のリポジトリの前からあったファイル `p`（`dir` からの場所）の、比べる元 `rev` からの変更で、
 /// 元のファイルのソースの中のテストの行（[`source_test_lines`]）を消した・変えたか。
-fn touches_source_test(dir: &Path, p: &str) -> bool {
-    let Some(original) = git(dir, &["show", &format!("HEAD:./{p}")]) else { return false };
+fn touches_source_test(dir: &Path, p: &str, rev: &str) -> bool {
+    let Some(original) = git(dir, &["show", &format!("{rev}:./{p}")]) else { return false };
     let Some(diff) = git(
         dir,
         &[
             "diff",
-            "HEAD",
+            rev,
             "-U0",
             "--no-color",
             "--no-ext-diff",
@@ -459,6 +578,7 @@ mod tests {
             passed_before_new: vec![],
             unchecked_before: vec!["a/s1-c3".into()],
             changed_existing: vec![ChangedFile { path: "docs/usage.md".into(), kind: FileKind::Doc, added: 2, removed: 0 }],
+            changed_before_loop: vec![],
         };
         let t = h.render_text();
         let passed = t.lines().find(|l| l.contains("通っていた")).unwrap();
@@ -628,5 +748,61 @@ mod tests {
             vec![("src/lib.rs".into(), FileKind::SourceTest, 1, 1), ("src/util.py".into(), FileKind::SourceTest, 1, 1)]
         );
         assert_eq!(serde_json::to_value(FileKind::SourceTest).unwrap(), serde_json::json!("source_test"));
+    }
+
+    #[test]
+    fn changes_are_compared_with_the_loop_start_and_earlier_changes_are_listed_apart() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("w");
+        let sub = base.path().join("sub");
+        let run = |d: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "protocol.file.allow=always"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        let write = |p: &Path, s: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        write(&sub.join("README.md"), "# tool\n");
+        run(&sub, &["init", "-q"]);
+        run(&sub, &["add", "-A"]);
+        run(&sub, &["commit", "-qm", "sub"]);
+        write(&root.join("README.md"), "# demo\nold\n");
+        write(&root.join("docs/usage.md"), "use\n");
+        write(&root.join("tests/test_cli.sh"), "test 1 = 1\n");
+        run(&root, &["init", "-q"]);
+        run(&root, &["submodule", "add", "-q", sub.to_str().unwrap(), "tool"]);
+        run(&root, &["add", "-A"]);
+        run(&root, &["commit", "-qm", "base"]);
+        // 修正ループの前の commit していない変更。
+        write(&root.join("docs/usage.md"), "use\nmore\n");
+        write(&root.join("tests/test_cli.sh"), "test 2 = 2\n");
+        let start = LoopStart::capture(&root, "daihon");
+        let rows = |v: &[ChangedFile]| -> Vec<(String, u64, u64)> { v.iter().map(|f| (f.path.clone(), f.added, f.removed)).collect() };
+        assert_eq!(rows(&start.before_loop), vec![("docs/usage.md".into(), 1, 0), ("tests/test_cli.sh".into(), 1, 1)]);
+        assert!(changed_existing_since(&root, "daihon", &start).is_empty(), "始めた時点のままなら何も出ない");
+        // 開発役: README.md を書き換えて commit、tests/test_cli.sh を commit せずに書き換え、サブモジュールの中で commit。
+        write(&root.join("README.md"), "# demo\nnew\n");
+        run(&root, &["add", "README.md"]);
+        run(&root, &["commit", "-qm", "x"]);
+        write(&root.join("tests/test_cli.sh"), "test 3 = 3\n");
+        write(&root.join("tool/README.md"), "# the tool\n");
+        run(&root.join("tool"), &["commit", "-qam", "x"]);
+        assert_eq!(
+            rows(&changed_existing_since(&root, "daihon", &start)),
+            vec![("README.md".into(), 1, 1), ("tests/test_cli.sh".into(), 1, 1), ("tool/README.md".into(), 1, 1)]
+        );
+        let h = ReviewHints { changed_before_loop: start.before_loop.clone(), ..Default::default() };
+        let t = h.render_text();
+        let at = t.lines().position(|l| l.contains("ループの前から")).expect(&t);
+        assert!(t.lines().skip(at).any(|l| l.contains("docs/usage.md") && l.contains("+1") && l.contains("-0")), "{t}");
+        assert!(!ReviewHints::default().render_text().contains("ループの前から"), "無ければ出ない");
+        assert_eq!(serde_json::to_value(ReviewHints::default()).unwrap()["changed_before_loop"], serde_json::json!([]));
     }
 }

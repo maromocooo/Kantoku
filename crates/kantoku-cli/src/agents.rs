@@ -258,6 +258,9 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     let baseline = Baseline::capture_for_fix(&root, &before_project);
     // 修正ループを始めた時点の自動のチェックの状態を控える（締めの手がかりに使う。判定には使わない）。
     let checks_before = review_hints::ChecksBefore::capture_with_merged_at(&before_project, merged_at.as_deref());
+    // 修正ループを始めた時点の中身を控える（締めの「開発役が変えた前からある文書とテスト」の比べる元と、
+    // ループの前から commit していない変更があった文書とテスト）。
+    let loop_start = review_hints::LoopStart::capture(&root, &before_project.script.dir);
     drop(before_project);
     let run = fix::run_fix_full(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
     let (pending, r) = (run.pending, run.outcome);
@@ -282,7 +285,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         // 担当のシナリオが決まっていれば、読む人への手がかりを足す（判定は変えない）。
         if let Some(sc) = fix_scenario(&r) {
             if let Ok(p) = kantoku_core::notice::open_project(&root) {
-                m.review = Some(review_hints::ReviewHints::build(&root, &p, &sc, &checks_before));
+                m.review = Some(review_hints::ReviewHints::build(&root, &p, &sc, &checks_before, &loop_start));
             }
         }
         m
