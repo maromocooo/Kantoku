@@ -624,8 +624,8 @@ dependencies = [
 
 [[package]]
 name = "daihon-core"
-version = "0.1.1"
-source = "git+https://github.com/maromocooo/Daihon?rev=cdd0648b5af337128216fe4075b4b71da4ce39b7#cdd0648b5af337128216fe4075b4b71da4ce39b7"
+version = "0.2.0"
+source = "git+https://github.com/maromocooo/Daihon?rev=86956ef4ac33d8b22a4bce356bf88c5afe0152f5#86956ef4ac33d8b22a4bce356bf88c5afe0152f5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "kantoku-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "kantoku-core",
  "serde_json",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "kantoku-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "kantoku-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "daihon-core",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "kantoku-judge"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
