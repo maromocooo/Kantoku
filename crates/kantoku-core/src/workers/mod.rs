@@ -33,6 +33,30 @@ use serde::{Deserialize, Serialize};
 pub const DEVELOPER_MARK_ENV: &str = "DAIHON_AGENT";
 /// [`DEVELOPER_MARK_ENV`] の値。
 pub const DEVELOPER_MARK_VALUE: &str = "kantoku-developer";
+/// 修正ループや Sakka の実行の中から呼ばれたことを示す印（環境変数）。修正ループの開発役のプロセスに
+/// [`DEVELOPER_MARK_ENV`] と一緒に付ける。入口（`gekidan ask`・`gekidan new`・`gekidan answer`）と
+/// `kantoku fix --enqueue`・`--dequeue` は、この印があるときだけ断る（[`DEVELOPER_MARK_ENV`] だけの、
+/// 外から呼ぶエージェントは受け付ける）。見張りが走らせる再実行用スクリプトには付けない。
+pub const INSIDE_RUN_ENV: &str = "GEKIDAN_INSIDE_RUN";
+/// 親の環境に [`INSIDE_RUN_ENV`] が無いときに付ける値。
+pub const INSIDE_RUN_VALUE: &str = "kantoku-fix";
+
+/// 開発役に付ける [`INSIDE_RUN_ENV`] の値。親の環境に空でない値があれば上書きせずにそれを使う
+/// （どの実行の中から呼ばれたかが残るように）。無ければ [`INSIDE_RUN_VALUE`]。
+pub fn inside_run_mark(parent: Option<&str>) -> String {
+    match parent {
+        Some(v) if !v.trim().is_empty() => v.to_string(),
+        _ => INSIDE_RUN_VALUE.to_string(),
+    }
+}
+
+/// 修正ループの開発役のプロセスに付ける環境変数（目印と、中から呼ばれた印）。
+pub fn developer_env() -> Vec<(String, String)> {
+    vec![
+        (DEVELOPER_MARK_ENV.to_string(), DEVELOPER_MARK_VALUE.to_string()),
+        (INSIDE_RUN_ENV.to_string(), inside_run_mark(std::env::var(INSIDE_RUN_ENV).ok().as_deref())),
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

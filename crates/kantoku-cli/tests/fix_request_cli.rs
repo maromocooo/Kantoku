@@ -36,9 +36,20 @@ fn fix(sb: &Sandbox, root: &Path, args: &[&str]) -> Output {
     sb.cmd().env_remove("DAIHON_AGENT").args(["fix", "--root", root.to_str().unwrap()]).args(args).output().unwrap()
 }
 
-/// The same with the agent mark.
+/// The same from inside a fix loop or Sakka (the inside-run mark, with the agent mark).
 fn fix_marked(sb: &Sandbox, root: &Path, args: &[&str]) -> Output {
-    sb.cmd().env("DAIHON_AGENT", "caller-x").args(["fix", "--root", root.to_str().unwrap()]).args(args).output().unwrap()
+    sb.cmd()
+        .env("DAIHON_AGENT", "kantoku-developer")
+        .env("GEKIDAN_INSIDE_RUN", "kantoku-fix")
+        .args(["fix", "--root", root.to_str().unwrap()])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// The same with the agent mark only (an agent called from outside, e.g. a secretary).
+fn fix_agent_only(sb: &Sandbox, root: &Path, args: &[&str]) -> Output {
+    sb.cmd().env("DAIHON_AGENT", "secretary-x").args(["fix", "--root", root.to_str().unwrap()]).args(args).output().unwrap()
 }
 
 fn both(o: &Output) -> String {
@@ -104,21 +115,37 @@ fn enqueue_refuses_scenarios_that_cannot_be_built_yet_with_every_reason() {
 }
 
 #[test]
-fn the_agent_mark_can_neither_enqueue_nor_dequeue() {
+fn the_inside_run_mark_can_neither_enqueue_nor_dequeue() {
     let sb = Sandbox::new();
     let root = sample(&sb);
 
     let out = fix_marked(&sb, &root, &["--enqueue", "session-start"]);
     assert_ne!(out.status.code(), Some(EXIT_OK), "{}", both(&out));
-    assert!(both(&out).contains("DAIHON_AGENT"), "{}", both(&out));
+    assert!(both(&out).contains("GEKIDAN_INSIDE_RUN"), "{}", both(&out));
     assert!(!queue_file(&root).exists());
 
     assert_eq!(fix(&sb, &root, &["--enqueue", "session-start"]).status.code(), Some(EXIT_OK));
     let out = fix_marked(&sb, &root, &["--dequeue", "session-start"]);
     assert_ne!(out.status.code(), Some(EXIT_OK), "{}", both(&out));
-    assert!(both(&out).contains("DAIHON_AGENT"), "{}", both(&out));
+    assert!(both(&out).contains("GEKIDAN_INSIDE_RUN"), "{}", both(&out));
     let js = queue_json(&sb, &root);
     assert!(js["queue"].as_array().unwrap().iter().any(|i| i["scenario"] == "session-start"), "{js}");
+}
+
+#[test]
+fn the_agent_mark_alone_can_enqueue_and_dequeue() {
+    let sb = Sandbox::new();
+    let root = sample(&sb);
+
+    let out = fix_agent_only(&sb, &root, &["--enqueue", "session-start"]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}", both(&out));
+    let js = queue_json(&sb, &root);
+    assert!(js["queue"].as_array().unwrap().iter().any(|i| i["scenario"] == "session-start"), "{js}");
+
+    let out = fix_agent_only(&sb, &root, &["--dequeue", "session-start"]);
+    assert_eq!(out.status.code(), Some(EXIT_OK), "{}", both(&out));
+    let js = queue_json(&sb, &root);
+    assert!(!js["queue"].as_array().unwrap().iter().any(|i| i["scenario"] == "session-start"), "{js}");
 }
 
 #[test]

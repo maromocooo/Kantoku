@@ -1887,7 +1887,8 @@ fn is_executable(path: &Path) -> bool {
 /// Run a re-run script with the repository root as the working directory
 /// and the watcher's own environment (its `PATH` as it is: what the script
 /// can find is what this environment has). The developer's mark
-/// ([`crate::workers::DEVELOPER_MARK_ENV`]) is never passed on: the watcher's
+/// ([`crate::workers::DEVELOPER_MARK_ENV`]) and the inside-run mark
+/// ([`crate::workers::INSIDE_RUN_ENV`]) are never passed on: the watcher's
 /// re-run scripts are not the developer, even when the developer started the
 /// watcher (`kantoku watch --once --no-record` inside the fix loop).
 ///
@@ -1907,6 +1908,7 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
         .cwd(root)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env_remove(crate::workers::DEVELOPER_MARK_ENV)
+        .env_remove(crate::workers::INSIDE_RUN_ENV)
         .kill_leftovers(true);
     let join = |out: &process::ProcessOutput| {
         let mut log = out.stdout.trim_end().to_string();
