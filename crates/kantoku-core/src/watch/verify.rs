@@ -62,6 +62,10 @@ use crate::process::{self, CommandSpec};
 use crate::redact::RedactedWrites;
 use crate::workers::WorkerRunner;
 
+/// `actor` of the pending record made when a placed re-run script drops the
+/// agent mark or the inside-run mark and its earlier pass is not trusted.
+pub const MARK_RESET_ACTOR: &str = "kantoku-rule:script-drops-mark";
+
 /// Name recorded in reports for this runner.
 pub const CORE_RUNNER: &str = "daihon-core";
 /// Exit code of a script meaning "cannot run in this environment".
@@ -773,7 +777,7 @@ impl Run<'_> {
         let text = std::fs::read_to_string(&script).unwrap_or_default();
         let marks = lint::agent_mark_issues(&text);
         if !marks.is_empty() {
-            return self.placed_drops_mark(project, sid, step_title, check, context, rel, text, &marks);
+            return self.placed_drops_mark(project, sid, step_title, check, context, rel, text, &marks, previous);
         }
         let mut run = run_script(&script, self.work, self.limits.per_script);
         let mut o = self.outcome(sid, check, CheckResult::Error, "script");
@@ -1311,8 +1315,11 @@ impl Run<'_> {
     /// A placed re-run script drops the agent mark (r5): it is not run. With
     /// the strong model, the model writes it again within this watch, with the
     /// offending lines and the rule (r6; the request counts as one of the
-    /// [`LINT_REWRITE_LIMIT`] rewrites). Without it, the record is left as it
-    /// is and the check needs the model (r7).
+    /// [`LINT_REWRITE_LIMIT`] rewrites). Without it, the check needs the model
+    /// (r7); a current "passed" record is not trusted (it may have been made
+    /// where a human could be recorded) and goes back to pending, with the
+    /// reason and the script in its evidence (script-mark-reset r1/r2). The
+    /// earlier pass stays in the history; any other record is left as it is.
     #[allow(clippy::too_many_arguments)]
     fn placed_drops_mark(
         &mut self,
@@ -1324,10 +1331,34 @@ impl Run<'_> {
         rel: &str,
         text: String,
         marks: &[lint::LintIssue],
+        previous: Option<&daihon_core::Record>,
     ) -> CheckOutcome {
         let shown = lint::one_line(marks);
         let mark = lint::mark_label(marks);
         match self.runner.strong_allowed().cloned() {
+            None if daihon_core::derive::check_status(check, previous) == CheckStatus::Passed => {
+                let summary = format!(
+                    "再実行用スクリプトが {mark} を外す書き方なので、前の「通った」を当てにせず検証待ちに戻した（走らせなかった。作り直しに強いモデルが要る。スクリプト: {rel}）: {shown}"
+                );
+                self.note(&format!(
+                    "{sid}/{}: 置いてある再実行用スクリプトが {mark} を外す書き方なので走らせず、前の「通った」を当てにせず検証待ちに戻しました（スクリプト: {rel}）: {shown}",
+                    check.id
+                ));
+                // The script did not run (no exit code), so this is a rule's
+                // decision rather than a script's record.
+                let rec = CheckRecord::new(RecordState::Pending, By::Judge).actor(MARK_RESET_ACTOR).evidence(Evidence {
+                    summary: Some(summary.clone()),
+                    script: Some(rel.to_string()),
+                    ..Default::default()
+                });
+                let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "rule");
+                o.script = Some(rel.to_string());
+                o.summary = Some(summary);
+                if self.record(project, sid, check, rec, &mut o) {
+                    o.recorded_by = Some("judge".into());
+                }
+                o
+            }
             None => {
                 self.note(&format!(
                     "{sid}/{}: 置いてある再実行用スクリプトが目印 {mark} を外す書き方なので走らせませんでした（記録は変えない。作り直しに強いモデルが要る）: {shown}",
