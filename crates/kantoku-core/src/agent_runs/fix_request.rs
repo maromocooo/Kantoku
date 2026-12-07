@@ -10,6 +10,8 @@
 //!   目印（[`daihon_core::human_log::AGENT_MARK_ENV`]）だけのとき（秘書など、外から呼ぶエージェント）は受け付ける。
 //! * 順番待ちのファイルを書くのは daihon-core（[`daihon_core::Project::enqueue_build`]・
 //!   [`daihon_core::Project::dequeue_fix`]）。ここでは条件を確かめるだけ。
+//! * `kantoku fix --enqueue <シナリオ> --check` は、入れようとしたときと同じ規則で答えだけを出し、
+//!   順番待ちは作りも変えもしない（入れられるなら `would_add`）。
 
 use std::path::Path;
 
@@ -37,6 +39,8 @@ pub enum EnqueueResult {
         reason: FixReason,
         at: String,
     },
+    /// 入れられる（`kantoku fix --enqueue <シナリオ> --check` の答え。順番待ちは変えていない）。
+    WouldAdd { scenario: String, reason: FixReason },
     /// 入れなかった（理由を全部）。
     Refused {
         scenario: String,
@@ -56,6 +60,10 @@ impl EnqueueResult {
                 "修正ループの順番待ちに {scenario} を入れました（入った理由: {}、入った日時: {}）。シナリオを指定しない kantoku fix が古い順に選びます（kantoku fix --queue で見る）\n",
                 reason.label(),
                 short_at(at)
+            ),
+            EnqueueResult::WouldAdd { scenario, reason } => format!(
+                "{scenario} は修正ループの順番待ちに入れられます（入れるなら入った理由: {}）。確かめただけで、順番待ちは変えていません（入れるなら kantoku fix --enqueue {scenario}）\n",
+                reason.label()
             ),
             EnqueueResult::Already { scenario, reason, at } => format!(
                 "{scenario} はもう修正ループの順番待ちに入っています（入った理由: {}、入った日時: {}）。2 度は入れません\n",
@@ -188,33 +196,60 @@ pub fn build_refusals(project: &Project, scenario: &str) -> Vec<String> {
     out
 }
 
-/// `kantoku fix --enqueue <シナリオ>`。
-pub fn enqueue(root: &Path, scenario: &str) -> Result<EnqueueResult, String> {
+/// 入れようとしたときの答え（入れる前）。`--enqueue` と `--enqueue --check` は同じこれで決める。
+enum Decision {
+    /// もう入っている・断る（答えはこれで決まり）。
+    Settled(EnqueueResult),
+    /// 入れられる（開いた台本つき）。
+    Addable(Box<Project>),
+}
+
+fn decide(root: &Path, scenario: &str) -> Result<Decision, String> {
     if let Some(r) = mark_refusal("順番待ちに入れません") {
-        return Ok(EnqueueResult::Refused {
+        return Ok(Decision::Settled(EnqueueResult::Refused {
             scenario: scenario.to_string(),
             reasons: vec![r],
-        });
+        }));
     }
-    let mut project = notice::open_project(root)?;
+    let project = notice::open_project(root)?;
     // もう入っている（いま有効な）シナリオは、理由によらず 2 度入れない。
     if let Some(q) = daihon_core::fix_queue(&project.script)
         .into_iter()
         .find(|q| q.scenario == scenario)
     {
-        return Ok(EnqueueResult::Already {
+        return Ok(Decision::Settled(EnqueueResult::Already {
             scenario: scenario.to_string(),
             reason: q.reason,
             at: q.at,
-        });
+        }));
     }
     let reasons = build_refusals(&project, scenario);
     if !reasons.is_empty() {
-        return Ok(EnqueueResult::Refused {
+        return Ok(Decision::Settled(EnqueueResult::Refused {
             scenario: scenario.to_string(),
             reasons,
-        });
+        }));
     }
+    Ok(Decision::Addable(Box::new(project)))
+}
+
+/// `kantoku fix --enqueue <シナリオ> --check`。`--enqueue` と同じ規則で答え、順番待ちは作りも変えもしない。
+pub fn check_enqueue(root: &Path, scenario: &str) -> Result<EnqueueResult, String> {
+    Ok(match decide(root, scenario)? {
+        Decision::Settled(r) => r,
+        Decision::Addable(_) => EnqueueResult::WouldAdd {
+            scenario: scenario.to_string(),
+            reason: FixReason::Build,
+        },
+    })
+}
+
+/// `kantoku fix --enqueue <シナリオ>`。
+pub fn enqueue(root: &Path, scenario: &str) -> Result<EnqueueResult, String> {
+    let mut project = match decide(root, scenario)? {
+        Decision::Settled(r) => return Ok(r),
+        Decision::Addable(p) => p,
+    };
     match project
         .enqueue_build(scenario, None)
         .map_err(|e| e.to_string())?

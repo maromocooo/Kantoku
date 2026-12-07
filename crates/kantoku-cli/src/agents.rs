@@ -8,7 +8,7 @@
 //! kantoku spike run --root REPO [SPIKE] [--force] [--json]
 //! kantoku fix --root REPO [--scenario ID] [--dry-run] [--yes] [--max-retries N] [--worker KIND] [--no-model] [--json]
 //! kantoku fix --root REPO --queue [--json]
-//! kantoku fix --root REPO --enqueue SCENARIO [--json]
+//! kantoku fix --root REPO --enqueue SCENARIO [--check] [--json]
 //! kantoku fix --root REPO --dequeue SCENARIO [--json]
 //! ```
 
@@ -84,6 +84,10 @@ pub(crate) struct FixArgs {
     /// Take a scenario off the fix queue (whatever the reason) and stop. Refused when GEKIDAN_INSIDE_RUN is set; DAIHON_AGENT alone is accepted.
     #[arg(long, value_name = "ID", conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model"])]
     dequeue: Option<String>,
+    /// With --enqueue: only tell whether the scenario could be put on the fix queue, by the same rules,
+    /// without touching the queue (outcome would_add, already or refused; same exit codes as --enqueue).
+    #[arg(long, requires = "enqueue")]
+    check: bool,
     /// File the task under <ROOT>/.kantoku/tasks/ and stop.
     #[arg(long)]
     dry_run: bool,
@@ -239,7 +243,11 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
         return Ok(EXIT_OK);
     }
     if let Some(id) = &a.enqueue {
-        let r = fix_request::enqueue(&root, id)?;
+        let r = if a.check {
+            fix_request::check_enqueue(&root, id)?
+        } else {
+            fix_request::enqueue(&root, id)?
+        };
         if a.json {
             print_json(out, &serde_json::to_value(&r).unwrap_or_default());
         } else {

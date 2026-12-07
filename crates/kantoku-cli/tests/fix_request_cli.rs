@@ -114,6 +114,69 @@ fn enqueue_refuses_scenarios_that_cannot_be_built_yet_with_every_reason() {
     assert!(!queue_file(&root).exists());
 }
 
+fn json(o: &Output) -> serde_json::Value {
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", both(o)))
+}
+
+#[test]
+fn enqueue_check_answers_without_touching_the_queue() {
+    let sb = Sandbox::new();
+    let root = sample(&sb);
+
+    let t = fix(&sb, &root, &["--enqueue", "session-start", "--check"]);
+    assert_eq!(t.status.code(), Some(EXIT_OK), "{}", both(&t));
+    assert!(stdout(&t).contains("session-start"), "{}", both(&t));
+    let c1 = fix(&sb, &root, &["--enqueue", "session-start", "--check", "--json"]);
+    assert_eq!(c1.status.code(), Some(EXIT_OK), "{}", both(&c1));
+    let v = json(&c1);
+    assert_eq!(v["outcome"], "would_add", "{v}");
+    assert_eq!(v["scenario"], "session-start", "{v}");
+    assert!(!queue_file(&root).exists());
+
+    assert_eq!(fix(&sb, &root, &["--enqueue", "session-start"]).status.code(), Some(EXIT_OK));
+    let before = std::fs::read_to_string(queue_file(&root)).unwrap();
+    let c2 = fix(&sb, &root, &["--enqueue", "session-start", "--check", "--json"]);
+    assert_eq!(c2.status.code(), Some(EXIT_OK), "{}", both(&c2));
+    assert_eq!(json(&c2)["outcome"], "already");
+    assert_eq!(std::fs::read_to_string(queue_file(&root)).unwrap(), before);
+}
+
+#[test]
+fn enqueue_check_refuses_like_enqueue() {
+    let sb = Sandbox::new();
+    let root = sample(&sb);
+    for id in ["session-archive", "hotkey-resume", "session-handoff", "done-notify", "cloud-sync", "no-such-scenario"] {
+        let c = fix(&sb, &root, &["--enqueue", id, "--check", "--json"]);
+        let e = fix(&sb, &root, &["--enqueue", id, "--json"]);
+        assert_ne!(c.status.code(), Some(EXIT_OK), "{id}: {}", both(&c));
+        assert_eq!(c.status.code(), e.status.code(), "{id}");
+        let (cv, ev) = (json(&c), json(&e));
+        assert_eq!(cv["outcome"], "refused", "{id}: {cv}");
+        assert_eq!(cv["reasons"], ev["reasons"], "{id}");
+    }
+    assert!(!queue_file(&root).exists());
+}
+
+#[test]
+fn enqueue_check_follows_the_marks_and_needs_enqueue() {
+    let sb = Sandbox::new();
+    let root = sample(&sb);
+
+    let c3 = fix_marked(&sb, &root, &["--enqueue", "session-start", "--check", "--json"]);
+    assert_ne!(c3.status.code(), Some(EXIT_OK), "{}", both(&c3));
+    let v = json(&c3);
+    assert_eq!(v["outcome"], "refused", "{v}");
+    assert!(v["reasons"].to_string().contains("GEKIDAN_INSIDE_RUN"), "{v}");
+
+    let c4 = fix_agent_only(&sb, &root, &["--enqueue", "session-start", "--check", "--json"]);
+    assert_eq!(c4.status.code(), Some(EXIT_OK), "{}", both(&c4));
+    assert_eq!(json(&c4)["outcome"], "would_add");
+
+    let bad = fix(&sb, &root, &["--check"]);
+    assert_ne!(bad.status.code(), Some(EXIT_OK), "{}", both(&bad));
+    assert!(!queue_file(&root).exists());
+}
+
 #[test]
 fn the_inside_run_mark_can_neither_enqueue_nor_dequeue() {
     let sb = Sandbox::new();
