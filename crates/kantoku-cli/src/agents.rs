@@ -322,6 +322,10 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     // merge してよいのに commit していない変更が残っていたら、判定の直前に次の一手を出す。
     let merge = merge.map(|mut m| {
         m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(&root);
+        // 開発役を呼ぶ前に確かめた見張りで確かめられなかったチェックも、締めの一覧に出す。
+        if let Some(p) = &pending {
+            m.add_earlier_unverified(&root, &p.loop_unverified);
+        }
         // 担当のシナリオが決まっていれば、読む人への手がかりを足す（判定は変えない）。
         if let Some(sc) = fix_scenario(&r) {
             if let Ok(p) = kantoku_core::notice::open_project(&root) {
