@@ -83,6 +83,10 @@ pub struct PendingReport {
     /// 確かめられなかった理由。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 先に確かめた見張りで確かめられずに終わった自動のチェック（`<シナリオ>/<チェック>` と理由）。
+    /// 修正ループの締めの「確かめられなかったチェック」の一覧に使う（JSON では締めの `unverified` に出る）。
+    #[serde(skip)]
+    pub loop_unverified: Vec<super::recheck::UnverifiedCheck>,
 }
 
 impl PendingReport {
@@ -178,6 +182,10 @@ pub struct FixAttempt {
     /// 開発役の作業のあいだの git の動き（HEAD・stash・reflog）。JSON では修正ループの結果の `git_moves` にまとめて出す。
     #[serde(skip)]
     pub git_moves: Vec<GitMove>,
+    /// この試行の見張りで確かめられずに終わった自動のチェック（`<シナリオ>/<チェック>` と理由）。
+    /// 修正ループの締めの「確かめられなかったチェック」の一覧に使う。
+    #[serde(skip)]
+    pub unverified: Vec<super::recheck::UnverifiedCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -698,6 +706,7 @@ fn verify_pending_first(
         verified: Vec::new(),
         unverified: pending.clone(),
         reason: Some(reason),
+        loop_unverified: Vec::new(),
     };
     if opts.dry_run {
         return Ok(Some(left("--dry-run なので確かめていない。タスクも作っていない".into())));
@@ -719,7 +728,13 @@ fn verify_pending_first(
         other => return Ok(Some(left(format!("見張りが走らなかった: {}", other.summary_ja())))),
     };
     let checks = report.verify.as_ref().map(|v| v.checks.clone()).unwrap_or_default();
-    let mut out = PendingReport { scenario: id.to_string(), verified: Vec::new(), unverified: Vec::new(), reason: None };
+    let mut out = PendingReport {
+        scenario: id.to_string(),
+        verified: Vec::new(),
+        unverified: Vec::new(),
+        reason: None,
+        loop_unverified: super::recheck::unverified_of(&checks),
+    };
     let mut why: Vec<String> = Vec::new();
     for cid in &pending {
         match checks.iter().find(|c| c.scenario == id && &c.check == cid) {
@@ -916,6 +931,7 @@ fn run_fix_inner(
             repaired_scripts: Vec::new(),
             human_records: Vec::new(),
             git_moves,
+            unverified: Vec::new(),
         };
         if let Some(e) = run_failure("開発役", &result) {
             attempt.reason = Some(e.clone());
@@ -1045,6 +1061,7 @@ fn run_fix_inner(
                     .map(|r| format!("{}: {}", c.check, r.why))
             })
             .collect();
+        attempt.unverified = verify.as_ref().map(|v| super::recheck::unverified_of(&v.checks)).unwrap_or_default();
         for line in &attempt.repaired_scripts {
             progress(&format!("試行 {n}/{max}: 再実行用スクリプトを作り直した — {line}"));
         }

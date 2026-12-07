@@ -23,12 +23,148 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use daihon_core::{QueuedCheck, QueuedScenario};
-use daihon_core::{status_report, CheckStatus, Enqueued, FixReason, Project, Status};
+use daihon_core::{status_report, CheckStatus, Enqueued, FixReason, Mode, Project, Status};
 use serde::Serialize;
 
 use super::fix::{FixOutcome, FAILED_REASON_MAX};
 use super::one_line;
-use crate::watch::{CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
+use crate::watch::{CheckOutcome, CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
+
+/// 修正ループの中の見張りで確かめられずに終わったチェック 1 つ（締めの「確かめられなかったチェック」の一覧）。
+/// `kantoku fix --json` の `unverified` に並ぶ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnverifiedCheck {
+    /// `<シナリオ>/<チェック>`。
+    pub check: String,
+    /// 確かめられなかった理由（分からなければ `None`）。
+    pub reason: Option<String>,
+    /// 見張りが確かめようとして誤りで終わったか（対象のシナリオの外のものは、これだけを一覧に出す。
+    /// モデル待ち・スクリプトが古いだけのものは件数の 1 行と `needs_model` に任せる）。
+    #[serde(skip)]
+    pub errored: bool,
+}
+
+/// 確かめられずに終わった見張りの結果か（モデルが要る・スクリプトが古い・この環境で実行できない・誤り）。
+fn is_unverified_result(r: CheckResult) -> bool {
+    matches!(r, CheckResult::NeedsModel | CheckResult::StaleScript | CheckResult::Skipped | CheckResult::Error)
+}
+
+/// 見張りの結果 1 つの、確かめられなかった理由（1 行）。
+fn unverified_reason(c: &CheckOutcome) -> String {
+    let fallback = match c.result {
+        CheckResult::NeedsModel => "再実行用スクリプトが無く、強いモデルを使わなかった",
+        CheckResult::StaleScript => "再実行用スクリプトが今の定義より古く、作り直す強いモデルを使わなかった",
+        CheckResult::Skipped => "この環境では実行できない",
+        _ => "見張りで誤りが出た",
+    };
+    match c.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => one_line(&format!("{}: {s}", c.result.label_ja()), FAILED_REASON_MAX),
+        None => fallback.to_string(),
+    }
+}
+
+/// 見張りの結果から、確かめられずに終わったチェック（モデルが要る・スクリプトが古い・この環境で
+/// 実行できない・誤り）を拾う。自動のチェックかどうかは締めで台本と突き合わせて絞る。
+pub fn unverified_of(checks: &[CheckOutcome]) -> Vec<UnverifiedCheck> {
+    checks
+        .iter()
+        .filter(|c| is_unverified_result(c.result))
+        .map(|c| UnverifiedCheck {
+            check: format!("{}/{}", c.scenario, c.check),
+            reason: Some(unverified_reason(c)),
+            errored: c.result == CheckResult::Error,
+        })
+        .collect()
+}
+
+/// 修正ループの中の見張りで確かめられなかったチェックを、出た順に 1 つにまとめる（同じチェックは
+/// 先に出た理由を残し、理由が無ければあとの理由で埋める）。そのあと、いまの台本の状態と突き合わせ、
+/// 自動のチェックで、いまも通ったとも落ちたとも記録されていない（検証待ち）か、最後の見張り直しで
+/// 誤りになったものだけを残す（見送りのシナリオは除く）。対象のシナリオ（`target`）の外のものは、
+/// 見張りが確かめようとして誤りで終わったものだけを残す（モデル待ち・スクリプトが古いだけのものは
+/// 今までどおり件数の 1 行と `needs_model` に任せる）。
+fn finalize_unverified(
+    project: &Project,
+    target: &str,
+    items: Vec<UnverifiedCheck>,
+    errored_last: &[String],
+) -> Vec<UnverifiedCheck> {
+    let mut merged: Vec<UnverifiedCheck> = Vec::new();
+    for it in items {
+        match merged.iter_mut().find(|m| m.check == it.check) {
+            Some(m) => {
+                if m.reason.is_none() {
+                    m.reason = it.reason;
+                }
+                m.errored |= it.errored;
+            }
+            None => merged.push(it),
+        }
+    }
+    let report = status_report(&project.script);
+    merged
+        .into_iter()
+        .filter(|u| {
+            let Some((sid, cid)) = u.check.split_once('/') else { return false };
+            if sid != target && !(u.errored || errored_last.contains(&u.check)) {
+                return false;
+            }
+            let Some(v) = report.scenario(sid).filter(|v| v.status != Status::Declined) else { return false };
+            let Some(c) = v.steps.iter().flat_map(|s| &s.checks).find(|c| c.id == cid) else { return false };
+            c.mode == Mode::Auto
+                && (matches!(c.status, CheckStatus::Pending | CheckStatus::Stale) || errored_last.contains(&u.check))
+        })
+        .collect()
+}
+
+/// 修正ループの対象のシナリオ（決まっていなければ空）。
+fn outcome_scenario(outcome: &FixOutcome) -> String {
+    match outcome {
+        FixOutcome::NothingFailing { scenario, .. } => scenario.clone().unwrap_or_default(),
+        FixOutcome::PendingLeft { scenario, .. }
+        | FixOutcome::Resolved { scenario, .. }
+        | FixOutcome::ScriptTouched { scenario, .. }
+        | FixOutcome::ScriptReported { scenario, .. }
+        | FixOutcome::GaveUp { scenario, .. } => scenario.clone(),
+        FixOutcome::Planned { .. } | FixOutcome::Declined { .. } => String::new(),
+    }
+}
+
+/// 修正ループの結果の試行の見張りで確かめられなかったチェック（試行の順）。
+fn attempts_unverified(outcome: &FixOutcome) -> Vec<UnverifiedCheck> {
+    let attempts: &[super::fix::FixAttempt] = match outcome {
+        FixOutcome::Resolved { attempts, .. }
+        | FixOutcome::GaveUp { attempts, .. }
+        | FixOutcome::ScriptTouched { attempts, .. }
+        | FixOutcome::ScriptReported { attempts, .. } => attempts,
+        _ => &[],
+    };
+    attempts.iter().flat_map(|a| a.unverified.iter().cloned()).collect()
+}
+
+/// 対象のシナリオの自動のチェックのうち、通っていないもの（`<シナリオ>/<チェック>` と、
+/// `落ちている`・`検証待ち`・`確かめられなかった` のどれか）。見張り直しで誤りになったものは
+/// 記録によらず `確かめられなかった` に数える。人の確認（manual）は数えない。
+fn target_not_passed(project: &Project, scenario: &str, errored: &[String]) -> Vec<(String, &'static str)> {
+    let report = status_report(&project.script);
+    let Some(v) = report.scenario(scenario) else { return Vec::new() };
+    v.steps
+        .iter()
+        .flat_map(|s| &s.checks)
+        .filter(|c| c.mode == Mode::Auto)
+        .filter_map(|c| {
+            let id = format!("{scenario}/{}", c.id);
+            if errored.contains(&id) {
+                return Some((id, "確かめられなかった"));
+            }
+            match c.status {
+                CheckStatus::Passed => None,
+                CheckStatus::Failed => Some((id, "落ちている")),
+                CheckStatus::Pending | CheckStatus::Stale => Some((id, "検証待ち")),
+            }
+        })
+        .collect()
+}
 
 /// 修正ループを始める前に落ちていたチェック（`<シナリオ>/<チェック>` → 理由の 1 行）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -438,6 +574,15 @@ pub struct MergeReport {
     /// 判定の直前に出す次の一手（道具がいまのソースと違って止めたときなど）。
     #[serde(skip)]
     pub next_step: Option<String>,
+    /// 修正ループの中の見張り（開発役の前とあとの確かめ、台本全体の見張り直し）で確かめられずに
+    /// 終わった自動のチェック（対象のシナリオの外のものも含む。無ければ空の配列）。
+    pub unverified: Vec<UnverifiedCheck>,
+    /// 台本全体の見張り直しで誤りになったチェック（`<シナリオ>/<チェック>`。締めの一覧を絞り直すのに使う）。
+    #[serde(skip)]
+    pub errored: Vec<String>,
+    /// 修正ループの対象のシナリオ（締めの一覧を絞り直すのに使う。決まっていなければ空）。
+    #[serde(skip)]
+    pub target: String,
 }
 
 impl MergeReport {
@@ -460,7 +605,22 @@ impl MergeReport {
             review: None,
             tools: Vec::new(),
             next_step: None,
+            unverified: Vec::new(),
+            errored: Vec::new(),
+            target: String::new(),
         }
+    }
+
+    /// 開発役を呼ぶ前に確かめた見張りで確かめられなかったチェックを、締めの一覧の前に足す
+    /// （同じチェックは先の理由を残す）。いまの台本の状態と突き合わせて絞り直す。
+    pub fn add_earlier_unverified(&mut self, root: &Path, earlier: &[UnverifiedCheck]) {
+        if earlier.is_empty() {
+            return;
+        }
+        let Ok(project) = crate::notice::open_project(root) else { return };
+        let mut items = earlier.to_vec();
+        items.append(&mut self.unverified);
+        self.unverified = finalize_unverified(&project, &self.target, items, &self.errored);
     }
 
     pub fn ok(&self) -> bool {
@@ -547,6 +707,18 @@ impl MergeReport {
                 ));
             }
         }
+        if !self.unverified.is_empty() {
+            o.push_str(&format!(
+                "確かめられなかったチェック（{} 件。修正ループの中の見張りで確かめられずに終わった。対象のシナリオの外のものは判定を変えない）:\n",
+                self.unverified.len()
+            ));
+            for u in &self.unverified {
+                match &u.reason {
+                    Some(r) => o.push_str(&format!("  - {}: {r}\n", u.check)),
+                    None => o.push_str(&format!("  - {}\n", u.check)),
+                }
+            }
+        }
         // 判定には使わない手がかりは、判定の行と次の一手の行より前に置く。
         if let Some(h) = &self.review {
             o.push_str(&h.render_text());
@@ -585,6 +757,29 @@ pub fn judge_merge(
 /// 見張り直さずに「merge しない」にし、作り直してから出し直す次の一手を判定の直前に出す
 /// （道具を自分で作り直さない）。
 pub fn judge_merge_with_tools(
+    root: &Path,
+    outcome: &FixOutcome,
+    baseline: &Baseline,
+    recheck: Arc<dyn WatchRunner>,
+    progress: &(dyn Fn(&str) + Sync),
+    tools: &dyn Fn() -> Vec<ToolCheck>,
+) -> Result<Option<MergeReport>, String> {
+    let report = judge_merge_inner(root, outcome, baseline, recheck, progress, tools)?;
+    Ok(report.map(|mut m| {
+        if m.target.is_empty() {
+            m.target = outcome_scenario(outcome);
+        }
+        // 見張り直さなかったときも、試行の見張りで確かめられなかったチェックを締めに出す。
+        if !m.rechecked {
+            if let Ok(project) = crate::notice::open_project(root) {
+                m.unverified = finalize_unverified(&project, &m.target, attempts_unverified(outcome), &[]);
+            }
+        }
+        m
+    }))
+}
+
+fn judge_merge_inner(
     root: &Path,
     outcome: &FixOutcome,
     baseline: &Baseline,
@@ -773,6 +968,49 @@ pub fn judge_merge_with_tools(
             "次の一手: 強いモデルを使える打ち方で kantoku fix --scenario {scenario} --yes を打ち直して、検証待ちを確かめる"
         ));
     }
+    // 対象のシナリオの自動のチェックが 1 つでも通っていなければ（落ちている・検証待ち・見張りで
+    // 確かめられなかった）、開発役を呼んだか、強いモデルを使えたかによらず merge しない。
+    // 人の確認（manual）は数えない。対象のシナリオの外のものは判定を変えない。
+    let errored: Vec<String> = verify
+        .checks
+        .iter()
+        .filter(|c| c.result == CheckResult::Error)
+        .map(|c| format!("{}/{}", c.scenario, c.check))
+        .collect();
+    if !scenario.is_empty() {
+        let already_named: Vec<String> = match outcome {
+            FixOutcome::PendingLeft { pending, .. } => pending.iter().map(|c| format!("{scenario}/{c}")).collect(),
+            _ => Vec::new(),
+        };
+        let left: Vec<(String, &str)> = target_not_passed(&project, &scenario, &errored)
+            .into_iter()
+            .filter(|(id, _)| !already_named.contains(id))
+            .collect();
+        if !left.is_empty() {
+            let list = left.iter().map(|(id, why)| format!("{id}（{why}）")).collect::<Vec<_>>().join(", ");
+            let what = format!("担当の {scenario} の自動のチェックに通っていないものがある: {list}");
+            if merge == Merge::Ok {
+                merge = Merge::Blocked;
+                merge_reason = format!("{what}。{merge_reason}");
+            } else {
+                merge_reason.push_str(&format!("。{what}"));
+            }
+            if next_step.is_none() {
+                let failing = left.iter().any(|(_, why)| *why == "落ちている");
+                next_step = Some(if failing {
+                    format!("次の一手: kantoku fix --scenario {scenario} --yes を打ち直して、落ちているチェックを直し、通っていないチェックを確かめる")
+                } else {
+                    format!(
+                        "次の一手: 強いモデルを使える打ち方で kantoku fix --scenario {scenario} --yes を打ち直して、通っていないチェック（{}）を確かめる",
+                        left.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", ")
+                    )
+                });
+            }
+        }
+    }
+    let mut loop_items = attempts_unverified(outcome);
+    loop_items.extend(unverified_of(&verify.checks));
+    let unverified = finalize_unverified(&project, &scenario, loop_items, &errored);
     // 前から落ちていた自動のチェックは、merge してよいかに関わらず順番待ちに入れる。
     let mut queue_errors = Vec::new();
     let queued = enqueue_already(&mut project, &already, &mut queue_errors);
@@ -793,6 +1031,9 @@ pub fn judge_merge_with_tools(
         review: None,
         tools,
         next_step,
+        unverified,
+        errored,
+        target: scenario.clone(),
     }))
 }
 
@@ -906,6 +1147,34 @@ mod tests {
         assert!(none.contains("  修正ループのあいだに人が記録したもの: 無し\n"), "{none}");
         let v = serde_json::to_value(report(0, &["b/s2-c2"])).unwrap();
         assert_eq!(v["human_recorded"], serde_json::json!(["b/s2-c2"]));
+    }
+
+    #[test]
+    fn the_unverified_list_has_a_heading_one_line_per_check_and_comes_before_the_verdict() {
+        let mut r = report(0, &[]);
+        r.merge = Merge::Blocked;
+        r.merge_reason = "担当の a の自動のチェックに通っていないものがある: a/s1-c1（検証待ち）".into();
+        r.next_step = Some("次の一手: 強いモデルを使える打ち方で kantoku fix --scenario a --yes を打ち直して".into());
+        r.unverified = vec![
+            UnverifiedCheck { check: "a/s1-c1".into(), reason: Some("強いモデルを使わなかった".into()), errored: false },
+            UnverifiedCheck { check: "b/s2-c1".into(), reason: None, errored: true },
+        ];
+        let t = r.render_text();
+        let lines: Vec<&str> = t.trim_end().lines().collect();
+        let h = lines.iter().position(|l| l.starts_with("確かめられなかったチェック（2 件")).expect(&t);
+        assert_eq!(lines[h + 1], "  - a/s1-c1: 強いモデルを使わなかった", "{t}");
+        assert_eq!(lines[h + 2], "  - b/s2-c1", "{t}");
+        assert!(lines[lines.len() - 2].contains("kantoku fix --scenario a"), "{t}");
+        assert!(lines[lines.len() - 1].starts_with("判定: merge しない") && lines[lines.len() - 1].contains("a/s1-c1"), "{t}");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v["unverified"],
+            serde_json::json!([{"check": "a/s1-c1", "reason": "強いモデルを使わなかった"}, {"check": "b/s2-c1", "reason": null}])
+        );
+        // 1 つも無ければ一覧を出さず、JSON は空の配列。
+        let none = report(0, &[]);
+        assert!(!none.render_text().contains("確かめられなかったチェック"));
+        assert_eq!(serde_json::to_value(&none).unwrap()["unverified"], serde_json::json!([]));
     }
 
     fn tool(name: &str, check: &str, commit: Option<&str>, source: Option<&str>) -> ToolCheck {

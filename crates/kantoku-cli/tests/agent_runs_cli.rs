@@ -458,6 +458,25 @@ fn fix_lets_the_developer_add_the_feature_and_the_watch_passes_it() {
 }
 
 #[test]
+fn fix_lists_only_errors_outside_the_target_as_unverified() {
+    // 名指ししない session-handoff のチェックは、モデルなしの見張り直しでモデル待ちになるだけ。
+    // 締めの「確かめられなかったチェック」の一覧と `unverified` には出ず、`needs_model` に残る。
+    let (_d, root) = failing_repo();
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SUMMARY: 一覧に作成日時を足した\n".into(),
+        writes: vec![("feature/newest-first".into(), "yes\n".into())],
+        ..Default::default()
+    });
+    let (code, out, err) =
+        run_cli(&fix_deps(&agents), &["fix", "--root", s(&root), "--scenario", "session-start", "--worker", "claude", "--yes", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["unverified"], serde_json::json!([]), "{v}");
+    let needs: Vec<&str> = v["needs_model"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(needs.iter().any(|c| c.starts_with("session-handoff/")), "{v}");
+}
+
+#[test]
 fn fix_asks_before_starting_without_yes() {
     let (_d, root) = failing_repo();
     let agents = Agents::new(|_, _| MockResponse::default());
