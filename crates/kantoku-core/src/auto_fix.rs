@@ -160,6 +160,25 @@ pub struct LastRun {
     /// 開発役を呼ばずに判定を出し直したか。
     #[serde(default)]
     pub rebuilt: bool,
+    /// 修正ループの終わりの台本の状態で、担当のシナリオの自動のチェックのうち通っていないもの
+    /// （`<シナリオ>/<チェック>`。全部通っていれば空の配列）。数えなかった回（途中で止めた・
+    /// オーナーの判断で入れた・台本を開けなかった）は `null`。人の確認（manual）は数えない。
+    #[serde(default)]
+    pub unpassed: Option<Vec<String>>,
+}
+
+/// 担当のシナリオの自動のチェックのうち、台本の状態で通っていないもの（`<シナリオ>/<チェック>`）。
+/// 判定の文は読まない。人の確認（manual）は数えない。
+pub fn unpassed_auto_checks(project: &daihon_core::Project, scenario: &str) -> Vec<String> {
+    use daihon_core::{status_report, CheckStatus, Mode};
+    let report = status_report(&project.script);
+    let Some(v) = report.scenario(scenario) else { return Vec::new() };
+    v.steps
+        .iter()
+        .flat_map(|s| &s.checks)
+        .filter(|c| c.mode == Mode::Auto && c.status != CheckStatus::Passed)
+        .map(|c| format!("{scenario}/{}", c.id))
+        .collect()
 }
 
 /// シナリオごとの数え。
@@ -474,7 +493,7 @@ fn reason_ja(reason: &str) -> &'static str {
         "dirty" => "作業中のフォルダに commit していない変更がある",
         "fix_left" => "直しが残っている（入れるか戻すかは人がする）",
         "daily_limit" => "その日に始めた本数が上限に来た（0 時を過ぎたら続く）",
-        "merge_blocked" => "判定が「merge しない」だった",
+        "merge_blocked" => "判定が「merge しない」だったか、担当のシナリオの自動のチェックに通っていないものがあった",
         "run_time" => "1 本の時間の上限を超えた",
         "scenario_stopped" => "同じシナリオが 3 回入れられずに終わったので止めた",
         "worker_failed" => "開発役の CLI が 0 でない終了コードで終わった",
@@ -545,6 +564,9 @@ impl AutoFixStatus {
                     o.push_str(&format!("、ブランチ {b}"));
                 }
                 o.push_str("）\n");
+                if let Some(u) = l.unpassed.as_ref().filter(|u| !u.is_empty()) {
+                    o.push_str(&format!("      担当のシナリオの、通っていない自動のチェック: {}\n", u.join(", ")));
+                }
             }
             for d in &r.decisions {
                 o.push_str(&format!(
@@ -1359,6 +1381,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     branch: None,
                     at: Some(now_rfc3339()),
                     rebuilt: false,
+                    unpassed: None,
                 });
             });
             return;
@@ -1436,6 +1459,17 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     };
 
     let project = notice::open_project(root).ok();
+    // 修正ループの終わりの台本の状態から、担当のシナリオの自動のチェックで通っていないものを数える
+    // （判定の文は読まない）。1 つでもあれば（数えられなかったときも）、判定によらず dev に入れない。
+    let unpassed: Option<Vec<String>> = project.as_ref().map(|p| unpassed_auto_checks(p, sc));
+    let mut outcome = outcome;
+    let mut blocked_by_unpassed = false;
+    if outcome == "merge_ok" && unpassed.as_ref().is_none_or(|u| !u.is_empty()) {
+        outcome = "merge_blocked".into();
+        counted = true;
+        blocked_by_unpassed = true;
+        closing = None;
+    }
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
     let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
     // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
@@ -1464,6 +1498,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             branch: branch.clone(),
             at: Some(now.clone()),
             rebuilt,
+            unpassed: unpassed.clone(),
         });
         if counted {
             let sm = memo.scenario_mut(sc);
@@ -1482,14 +1517,35 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     ),
                 )
             } else {
-                (
-                    format!("自動の修正ループ: {sc} は「merge しない」でした"),
-                    format!(
-                        "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                let left = match &unpassed {
+                    Some(u) if !u.is_empty() => format!(
+                        "担当のシナリオの自動のチェックで、通っていないもの:\n{}\n",
+                        u.iter().map(|id| format!("  - {id}")).collect::<Vec<_>>().join("\n")
                     ),
-                )
+                    Some(_) => String::new(),
+                    None => "台本を開けなかったので、担当のシナリオの自動のチェックが全部通っているか数えられませんでした。\n".into(),
+                };
+                if blocked_by_unpassed {
+                    (
+                        format!("自動の修正ループ: {sc} は自動のチェックが全部通っていないので入れませんでした"),
+                        format!(
+                            "{sc} の修正ループの判定は「merge してよい」でしたが、担当のシナリオの自動のチェックが全部通っていないので、dev に入れませんでした。\n{left}{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                        ),
+                    )
+                } else {
+                    (
+                        format!("自動の修正ループ: {sc} は「merge しない」でした"),
+                        format!(
+                            "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。\n{left}{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                        ),
+                    )
+                }
             };
             let mut extra = serde_json::json!({ "failures": n });
+            if outcome == "merge_blocked" {
+                extra["verdict"] = serde_json::Value::String(verdict.clone());
+                extra["unpassed"] = serde_json::json!(unpassed);
+            }
             if let Some(b) = &branch {
                 extra["branch"] = serde_json::Value::String(b.clone());
             }
@@ -1824,6 +1880,7 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
                         branch: Some(branch.into()),
                         at: Some(now_rfc3339()),
                         rebuilt: false,
+                        unpassed: None,
                     });
                 }
             });
