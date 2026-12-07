@@ -1326,7 +1326,7 @@ impl Run<'_> {
         marks: &[lint::LintIssue],
     ) -> CheckOutcome {
         let shown = lint::one_line(marks);
-        let mark = lint::AGENT_MARK_VAR;
+        let mark = lint::mark_label(marks);
         match self.runner.strong_allowed().cloned() {
             None => {
                 self.note(&format!(
@@ -1453,7 +1453,7 @@ impl Run<'_> {
             let drops_mark = reason == RewriteReason::Lint && !lint::mark_issues(&issues).is_empty();
             let what = match reason {
                 RewriteReason::Lint if drops_mark => {
-                    format!("目印 {} を外す書き方だった（検査に引っかかった）: {shown}", lint::AGENT_MARK_VAR)
+                    format!("{} を外す書き方だった（検査に引っかかった）: {shown}", lint::mark_label(&lint::mark_issues(&issues)))
                 }
                 RewriteReason::Lint => format!("検査に引っかかった: {shown}"),
                 RewriteReason::Rerun => format!("続けて 2 回走らせた結果が違った: {shown}"),
@@ -1482,11 +1482,13 @@ impl Run<'_> {
             }
             rewrites.push(what);
             let why = match reason {
-                RewriteReason::Lint if drops_mark => "目印 DAIHON_AGENT を外す書き方だった（検査に引っかかった）",
-                RewriteReason::Lint => "検査に引っかかった",
-                RewriteReason::Rerun => "続けて 2 回走らせた結果が違った",
-                RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた",
-                RewriteReason::Leftover => "本体が終わったあとに裏にプロセスを残した",
+                RewriteReason::Lint if drops_mark => {
+                    format!("{} を外す書き方だった（検査に引っかかった）", lint::mark_label(&lint::mark_issues(&issues)))
+                }
+                RewriteReason::Lint => "検査に引っかかった".to_string(),
+                RewriteReason::Rerun => "続けて 2 回走らせた結果が違った".to_string(),
+                RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた".to_string(),
+                RewriteReason::Leftover => "本体が終わったあとに裏にプロセスを残した".to_string(),
             };
             self.note(&format!(
                 "{sid}/{}: 強いモデルが書いたスクリプトが{why}ため、置かずに書き直させています（{} 回目）: {shown}",

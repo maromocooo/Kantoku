@@ -8,9 +8,9 @@
 //!    macOS ships bash 3.2, which reads such a variable name wrongly
 //!    (the multibyte bytes become part of the name) and the script fails with
 //!    `unbound variable` although the product is fine.
-//! 3. Dropping the agent mark `DAIHON_AGENT` ([`agent_mark_issues`]). This
-//!    one is also run on a placed script before it runs (the other two only
-//!    before placing).
+//! 3. Dropping the agent mark `DAIHON_AGENT` or the inside-run mark
+//!    `GEKIDAN_INSIDE_RUN` ([`agent_mark_issues`]). This one is also run on a
+//!    placed script before it runs (the other two only before placing).
 //!
 //! The check itself does not tell languages apart (an awk or jq program
 //! inside the script is checked the same way); the advice given back to the
@@ -29,8 +29,9 @@ pub enum LintKind {
     Syntax,
     /// `$name` is immediately followed by a non-ASCII character.
     NonAsciiAfterVar,
-    /// The script drops the agent mark (`DAIHON_AGENT`): `unset`, `env -u`,
-    /// an empty value, or `env -i` (script-keep-mark r1).
+    /// The script drops the agent mark (`DAIHON_AGENT`) or the inside-run
+    /// mark (`GEKIDAN_INSIDE_RUN`): `unset`, `env -u`, an empty value, or
+    /// `env -i` (script-keep-mark r1, script-keep-inside-mark r1).
     DropsAgentMark,
 }
 
@@ -54,7 +55,7 @@ impl LintIssue {
                 format!("{at}（変数のすぐ後ろに ASCII でない文字が続く書き方）: {}", self.text)
             }
             LintKind::DropsAgentMark => {
-                format!("{at}（目印 {AGENT_MARK_VAR} を外す書き方）: {}", self.text)
+                format!("{at}（{} を外す書き方）: {}", mark_label(std::slice::from_ref(self)), self.text)
             }
         }
     }
@@ -65,18 +66,46 @@ impl LintIssue {
 /// approvals are refused where it is set, so a re-run script must not drop it.
 pub const AGENT_MARK_VAR: &str = "DAIHON_AGENT";
 
+/// The environment variable that marks a process started inside a fix loop
+/// or a Sakka run (the entry points refuse to add work where it is set), so a
+/// re-run script must not drop it either (script-keep-inside-mark r1).
+pub const INSIDE_RUN_MARK_VAR: &str = crate::workers::INSIDE_RUN_ENV;
+
+/// Every mark a re-run script must not drop.
+pub const MARK_VARS: [&str; 2] = [AGENT_MARK_VAR, INSIDE_RUN_MARK_VAR];
+
+/// The marks the findings drop, for messages (`目印 DAIHON_AGENT`,
+/// `中から呼ばれた印 GEKIDAN_INSIDE_RUN`, or both joined with `・`). A line
+/// that names neither (`env -i`) drops every mark; it is shown as the agent
+/// mark, as before.
+pub fn mark_label(issues: &[LintIssue]) -> String {
+    let inside = issues.iter().any(|i| i.text.contains(INSIDE_RUN_MARK_VAR));
+    let agent = issues.iter().any(|i| i.text.contains(AGENT_MARK_VAR) || !i.text.contains(INSIDE_RUN_MARK_VAR));
+    let mut parts = Vec::new();
+    if agent {
+        parts.push(format!("目印 {AGENT_MARK_VAR}"));
+    }
+    if inside {
+        parts.push(format!("中から呼ばれた印 {INSIDE_RUN_MARK_VAR}"));
+    }
+    parts.join("・")
+}
+
 /// The rule about the agent mark, given to the strong model whenever it
 /// writes a script (script-keep-mark r4) and with a rewrite request for a
 /// script that dropped the mark (r3).
 pub const AGENT_MARK_RULE: &str = "- 目印 `DAIHON_AGENT` を外したり空にしたりしない（`unset`・`env -u`・空の値・`env -i` を書かない）。目印の無いシェルが要るチェックは、目印があれば（`[ -n \"${DAIHON_AGENT:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
-目印を外す書き方のスクリプトは使われず（置かれず、置いてあっても走らせない）、書き直しを頼まれる。空でない値を付ける書き方（`DAIHON_AGENT=outer-test …`）と、目印を調べるだけの書き方はかまわない。\n";
+目印を外す書き方のスクリプトは使われず（置かれず、置いてあっても走らせない）、書き直しを頼まれる。空でない値を付ける書き方（`DAIHON_AGENT=outer-test …`）と、目印を調べるだけの書き方はかまわない。\n\
+- 中から呼ばれた印 `GEKIDAN_INSIDE_RUN` も外したり空にしたりしない（`unset`・`env -u`・空の値・`env -i` を書かない）。印の無いシェルが要るチェックは、印があれば（`[ -n \"${GEKIDAN_INSIDE_RUN:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
+この印を外す書き方も、目印と同じく使われず、書き直しを頼まれる。空でない値を付ける書き方（`GEKIDAN_INSIDE_RUN=kantoku-fix …`）と、印を調べるだけの書き方はかまわない。\n";
 
 /// The findings that drop the agent mark.
 pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
     issues.iter().filter(|i| i.kind == LintKind::DropsAgentMark).cloned().collect()
 }
 
-/// Lines that drop the agent mark `DAIHON_AGENT` (r1): `unset DAIHON_AGENT`,
+/// Lines that drop the agent mark `DAIHON_AGENT` or the inside-run mark
+/// `GEKIDAN_INSIDE_RUN` (r1; written below for `DAIHON_AGENT`): `unset DAIHON_AGENT`,
 /// `env -u DAIHON_AGENT` (`--unset`), an empty value (`DAIHON_AGENT=`,
 /// `DAIHON_AGENT=""`, `DAIHON_AGENT=''`, before a command, alone, or after
 /// `export`), and `env -i` (`--ignore-environment`, `env -`). A non-empty
@@ -138,9 +167,14 @@ fn unquoted(w: &str) -> &str {
 }
 
 fn drops_agent_mark(line: &str) -> bool {
-    if !line.contains(AGENT_MARK_VAR) && !line.contains("env") {
-        return false;
+    if line.contains("env") {
+        // `env -i` drops every mark at once; check it (and each mark) once per mark.
+        return MARK_VARS.iter().any(|m| drops_mark(line, m));
     }
+    MARK_VARS.iter().any(|m| line.contains(m) && drops_mark(line, m))
+}
+
+fn drops_mark(line: &str, mark: &str) -> bool {
     let toks = shell_tokens(line);
     let word = |i: usize| match toks.get(i) {
         Some(Tok::Word(w)) => Some(w.as_str()),
@@ -148,7 +182,7 @@ fn drops_agent_mark(line: &str) -> bool {
     };
     let empty_assignment = |w: &str| {
         let w = w.trim_start_matches(['"', '\'']);
-        w.strip_prefix(AGENT_MARK_VAR)
+        w.strip_prefix(mark)
             .and_then(|rest| rest.strip_prefix('='))
             .is_some_and(|v| v.is_empty() || v == "\"\"" || v == "''")
     };
@@ -162,7 +196,7 @@ fn drops_agent_mark(line: &str) -> bool {
         if cmd == "unset" {
             let mut j = i + 1;
             while let Some(arg) = word(j) {
-                if unquoted(arg) == AGENT_MARK_VAR {
+                if unquoted(arg) == mark {
                     return true;
                 }
                 j += 1;
@@ -176,13 +210,13 @@ fn drops_agent_mark(line: &str) -> bool {
                     return true;
                 }
                 if a == "-u" || a == "--unset" {
-                    if word(j + 1).map(unquoted) == Some(AGENT_MARK_VAR) {
+                    if word(j + 1).map(unquoted) == Some(mark) {
                         return true;
                     }
                     j += 2;
                     continue;
                 }
-                if a == format!("--unset={AGENT_MARK_VAR}") {
+                if a == format!("--unset={mark}") {
                     return true;
                 }
                 if let Some(short) = a.strip_prefix('-').filter(|s| !s.starts_with('-') && !s.is_empty()) {
@@ -192,10 +226,10 @@ fn drops_agent_mark(line: &str) -> bool {
                             'i' => return true,
                             'u' => {
                                 let rest = &short[k + 1..];
-                                if rest == AGENT_MARK_VAR {
+                                if rest == mark {
                                     return true;
                                 }
-                                if rest.is_empty() && word(j + 1).map(unquoted) == Some(AGENT_MARK_VAR) {
+                                if rest.is_empty() && word(j + 1).map(unquoted) == Some(mark) {
                                     return true;
                                 }
                                 break;
@@ -228,7 +262,7 @@ pub const FIX_ADVICE: &str = "直し方:\n\
 /// The rule given to the strong model whenever it writes a script.
 pub const STYLE_RULE: &str = "- 変数は `${code}` のように波かっこで囲んで書く。とくに変数のすぐ後ろに日本語などの文字（全角のかっこ・かぎかっこなど）が続くときは必ず囲む\
 （macOS の bash 3.2 は囲んでいない変数名を読み違えて落ちる）。awk や jq の中では、変数と日本語のあいだを区切る書き方にする。\n\
-- 書いたスクリプトは、置く前にモデルなしの検査（`bash -n` の文法の検査と、`$名前` のすぐ後ろに ASCII でない文字が続く書き方の検査と、目印 `DAIHON_AGENT` を外す書き方の検査）を通す。引っかかったスクリプトは使われず、書き直しを頼まれる。\n";
+- 書いたスクリプトは、置く前にモデルなしの検査（`bash -n` の文法の検査と、`$名前` のすぐ後ろに ASCII でない文字が続く書き方の検査と、目印 `DAIHON_AGENT` と中から呼ばれた印 `GEKIDAN_INSIDE_RUN` を外す書き方の検査）を通す。引っかかったスクリプトは使われず、書き直しを頼まれる。\n";
 
 /// The rule that a script gives the same result however many times it is run
 /// in a row (given to the strong model whenever it writes a script).
@@ -504,10 +538,11 @@ pub fn rewrite_request(issues: &[LintIssue]) -> String {
 /// The section added to the prompt when a script already placed drops the
 /// agent mark (r5, r6): it was not run; the model is asked to write it again.
 pub fn placed_mark_request(issues: &[LintIssue]) -> String {
-    let mut s = String::from(
-        "このチェックの今の再実行用スクリプトは、走らせる前の検査で、目印 `DAIHON_AGENT` を外す書き方だと分かったため、走らせていません。\
+    let mut s = format!(
+        "このチェックの今の再実行用スクリプトは、走らせる前の検査で、{} を外す書き方だと分かったため、走らせていません。\
          目印を外さずに確かめる再実行用スクリプトを、上の場所に書き直してください（手順は実際に踏んで確かめる）。\n\n\
          検査に引っかかった行:\n",
+        mark_label(issues)
     );
     for issue in issues {
         s.push_str("- ");
@@ -620,6 +655,48 @@ mod tests {
         assert!(issues[0].render().contains("目印"), "{}", issues[0].render());
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(mark_issues(&lint_script(&text, dir.path())).len(), 1);
+    }
+
+    #[test]
+    fn finds_scripts_that_drop_the_inside_run_mark() {
+        let m = INSIDE_RUN_MARK_VAR;
+        let d = '$';
+        let bad = [
+            format!("unset {m}"),
+            format!("env -u {m} true"),
+            format!("env -u{m} true"),
+            format!("env --unset={m} true"),
+            format!("env --unset {m} true"),
+            format!("{m}= true"),
+            format!("{m}=\"\" true"),
+            format!("{m}='' true"),
+            format!("{m}="),
+            format!("export {m}="),
+            "env -i true".to_string(),
+        ];
+        for b in &bad {
+            assert!(drops_agent_mark(b), "should be found: {b}");
+        }
+        let good = [
+            format!("{m}=kantoku-fix true"),
+            format!("export {m}=kantoku-fix"),
+            format!("[ -n \"{d}{{{m}:-}}\" ] || true"),
+            format!("if [ -n \"{d}{{{m}:-}}\" ]; then echo \"印がある\"; exit 77; fi"),
+            format!("u=\"un\"\"set {m}\""),
+        ];
+        for g in &good {
+            assert!(!drops_agent_mark(g), "should pass: {g}");
+        }
+        let issues = agent_mark_issues(&format!("set -euo pipefail\nunset {m}\necho ok\n"));
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].render().contains(m), "{}", issues[0].render());
+        assert!(!issues[0].render().contains(AGENT_MARK_VAR), "{}", issues[0].render());
+        for r in [rewrite_request(&issues), placed_mark_request(&issues)] {
+            assert!(r.contains(&format!("unset {m}")), "{r}");
+            assert!(r.lines().any(|l| l.contains(m) && l.contains("77")), "{r}");
+        }
+        assert!(AGENT_MARK_RULE.lines().any(|l| l.contains(m) && l.contains("77")));
+        assert!(STYLE_RULE.contains(m));
     }
 
     #[test]
