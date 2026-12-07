@@ -2,7 +2,7 @@
 # The desktop app. The headless `kantoku` CLI lives in crates/kantoku-cli;
 # the app binary is `kantoku-app` (still accepts `--daemon` / `--headless-chat`).
 name = "kantoku-app"
-version = "0.1.1"
+version = "0.2.0"
 description = "Kantoku: overseer agent desktop app for scenario-driven autonomous development"
 edition = "2021"
 license = "MIT OR Apache-2.0"

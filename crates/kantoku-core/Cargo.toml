@@ -1,6 +1,6 @@
 [package]
 name = "kantoku-core"
-version = "0.1.1"
+version = "0.2.0"
 description = "Kantoku core: memory, Daihon bridge, orchestrator, workers, daemon and watch — everything that runs without a window"
 edition = "2021"
 license = "MIT OR Apache-2.0"
@@ -24,7 +24,7 @@ thiserror = "2"
 ureq = { version = "2", features = ["json"] }
 # The one parser of the Daihon script format (v1 and v2). Kantoku keeps no
 # parser of its own.
-daihon-core = { git = "https://github.com/maromocooo/Daihon", rev = "cdd0648b5af337128216fe4075b4b71da4ce39b7" }
+daihon-core = { git = "https://github.com/maromocooo/Daihon", rev = "86956ef4ac33d8b22a4bce356bf88c5afe0152f5" }
 kantoku-judge = { path = "../kantoku-judge" }
 
 [dev-dependencies]
