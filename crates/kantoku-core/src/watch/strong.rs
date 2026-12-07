@@ -458,6 +458,10 @@ mod tests {
                 p.lines().any(|l| l.contains("DAIHON_AGENT") && l.contains("unset") && l.contains("env -i") && l.contains("77")),
                 "the agent mark rule: {p}"
             );
+            assert!(
+                p.lines().any(|l| l.contains("GEKIDAN_INSIDE_RUN") && l.contains("unset") && l.contains("77")),
+                "the inside-run mark rule: {p}"
+            );
         }
         req.purpose = StrongPurpose::FirstVerify;
         req.lint_feedback = Some("検査に引っかかった行:\n- 4 行目: echo bad\n".into());
