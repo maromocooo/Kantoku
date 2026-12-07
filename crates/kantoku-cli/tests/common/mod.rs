@@ -47,7 +47,10 @@ impl Sandbox {
             .env_remove("DAIHON_NTFY_TOPIC")
             .env_remove("KANTOKU_NTFY_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("OPENAI_API_KEY");
+            .env_remove("OPENAI_API_KEY")
+            // The tests themselves may run inside a fix loop (a developer runs them); the
+            // inside-run mark of that loop is not part of what the tests look at.
+            .env_remove("GEKIDAN_INSIDE_RUN");
         c
     }
 

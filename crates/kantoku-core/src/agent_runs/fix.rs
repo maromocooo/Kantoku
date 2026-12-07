@@ -18,6 +18,8 @@
 //!    書いた記録が `by: human` でも今までどおり失格。
 //!    開発役のプロセスには目印 [`crate::workers::DEVELOPER_MARK_ENV`] を付ける。目印のある環境からは、
 //!    Daihon が人の記録（`daihon check`・`daihon approve`・ページの記録）を断る。
+//!    中から呼ばれた印 [`crate::workers::INSIDE_RUN_ENV`]（親にあればその値、無ければ `kantoku-fix`）も付ける。
+//!    この印のある環境からは、入口（`gekidan ask` など）と `kantoku fix --enqueue`・`--dequeue` が断る。
 //! 4. 上限まで試して通らなければ、詰まりの知らせ（[`super::stuck_link::raise_for_fix`]）を出す。
 //!
 //! 開発役は台本ディレクトリ（再実行用スクリプトを含む）を変えられないので、定義より
@@ -41,7 +43,7 @@ use super::{
 use crate::notice::stuck::{Attempt, RaiseOutcome};
 use crate::notice::{self, FileSink, Ledger, Notice, NoticeKind, SendOutcome};
 use crate::watch::{CheckResult, TickOutcome, WatchRunner, WatchTarget, Watcher};
-use crate::workers::{run_worker, WorkerRunner, WorkerTask, DEVELOPER_MARK_ENV, DEVELOPER_MARK_VALUE};
+use crate::workers::{developer_env, run_worker, WorkerRunner, WorkerTask};
 
 /// 試行の上限の既定値。
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -906,8 +908,9 @@ fn run_fix_inner(
                 prompt: prompt.clone(),
                 workdir: root.to_path_buf(),
                 timeout: opts.timeout,
-                // 開発役の目印。この環境からは人の記録（daihon check・daihon approve・ページの記録）ができない。
-                env: vec![(DEVELOPER_MARK_ENV.to_string(), DEVELOPER_MARK_VALUE.to_string())],
+                // 開発役の目印と中から呼ばれた印。この環境からは人の記録（daihon check・daihon approve・ページの記録）も、
+                // 入口からの頼み・修正ループの順番待ちの書き換えもできない。
+                env: developer_env(),
             },
         );
         let git_moves = git_before.moves(&GitSnapshot::capture(root), n);

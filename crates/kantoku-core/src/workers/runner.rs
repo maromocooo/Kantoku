@@ -641,6 +641,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_inside_run_mark_keeps_the_parent_value() {
+        assert_eq!(super::super::inside_run_mark(None), "kantoku-fix");
+        assert_eq!(super::super::inside_run_mark(Some("")), "kantoku-fix");
+        assert_eq!(super::super::inside_run_mark(Some("  ")), "kantoku-fix");
+        assert_eq!(super::super::inside_run_mark(Some("outer-x")), "outer-x");
+        let env = super::super::developer_env();
+        assert!(env.iter().any(|(k, v)| k == "DAIHON_AGENT" && v == "kantoku-developer"));
+        assert!(env.iter().any(|(k, v)| k == "GEKIDAN_INSIDE_RUN" && !v.trim().is_empty()));
+    }
+
+    #[test]
     fn task_env_reaches_every_agent_command() {
         let mut t = task(Path::new("/tmp/x"));
         t.env = vec![(super::super::DEVELOPER_MARK_ENV.into(), super::super::DEVELOPER_MARK_VALUE.into())];

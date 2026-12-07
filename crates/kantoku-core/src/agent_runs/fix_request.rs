@@ -5,20 +5,21 @@
 //!   どれも承認済みで、まだ作り終わっていない（通った・人の確認待ちでない）シナリオだけ。
 //!   合わなければ理由を全部出して断り、順番待ちは変えない。
 //! * もう入っているシナリオは 2 度入らない（入っていることを出す。断りではない）。
-//! * 作っている途中のエージェントが自分で次の仕事を増やせないように、目印
-//!   （[`daihon_core::human_log::AGENT_MARK_ENV`]）のある環境からは、入れるのも外すのも断る。
+//! * 作っている途中のエージェントが自分で次の仕事を増やせないように、修正ループや Sakka の実行の中から
+//!   呼ばれた印（[`crate::workers::INSIDE_RUN_ENV`]）のある環境からは、入れるのも外すのも断る。
+//!   目印（[`daihon_core::human_log::AGENT_MARK_ENV`]）だけのとき（秘書など、外から呼ぶエージェント）は受け付ける。
 //! * 順番待ちのファイルを書くのは daihon-core（[`daihon_core::Project::enqueue_build`]・
 //!   [`daihon_core::Project::dequeue_fix`]）。ここでは条件を確かめるだけ。
 
 use std::path::Path;
 
-use daihon_core::human_log::{agent_mark, AGENT_MARK_ENV};
 use daihon_core::{
     status_report, ApprovalStatus, Dependency, Enqueued, FixReason, Project, Status,
 };
 use serde::Serialize;
 
 use crate::notice;
+use crate::workers::INSIDE_RUN_ENV;
 
 /// `kantoku fix --enqueue` の結果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -117,14 +118,17 @@ impl DequeueResult {
     }
 }
 
-/// 目印のある環境で、順番待ちを変えるのを断る理由。
+/// 中から呼ばれた印のある環境で、順番待ちを変えるのを断る理由。目印 `DAIHON_AGENT` だけなら断らない。
 fn mark_refusal(what: &str) -> Option<String> {
-    agent_mark().map(|mark| {
-        format!(
-            "{what}: 作業中のエージェントのいる所（環境変数 {AGENT_MARK_ENV}={mark} が付いている）からは、修正ループの順番待ちを変えられません。\
-             エージェントが自分で次の仕事を増やさないための決まりです。人が自分の端末で打ちます"
-        )
-    })
+    inside_refusal(what, std::env::var(INSIDE_RUN_ENV).ok().as_deref())
+}
+
+fn inside_refusal(what: &str, inside: Option<&str>) -> Option<String> {
+    let mark = inside.map(str::trim).filter(|v| !v.is_empty())?;
+    Some(format!(
+        "{what}: 修正ループや Sakka の実行の中から呼ばれた所（環境変数 {INSIDE_RUN_ENV}={mark} が付いている）からは、修正ループの順番待ちを変えられません。\
+         中から呼ばれたエージェントが自分で次の仕事を増やさないための決まりです。人か外から呼ぶエージェントが、{INSIDE_RUN_ENV} の無い端末で打ちます"
+    ))
 }
 
 /// 「作る」として入れられない理由（入れられるなら空）。一覧に無いシナリオは呼ぶ前に除く。

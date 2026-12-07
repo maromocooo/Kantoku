@@ -78,10 +78,10 @@ pub(crate) struct FixArgs {
     queue: bool,
     /// Put a scenario on the fix queue as one to build (reason: build) and stop. Refused when it has no
     /// detail, unmet dependencies or an unapproved persona, is declined or already done, or when
-    /// DAIHON_AGENT is set (an agent cannot add work for itself).
+    /// GEKIDAN_INSIDE_RUN is set (an agent started inside a fix loop or Sakka cannot add work for itself); DAIHON_AGENT alone is accepted.
     #[arg(long, value_name = "ID", conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model", "dequeue"])]
     enqueue: Option<String>,
-    /// Take a scenario off the fix queue (whatever the reason) and stop. Refused when DAIHON_AGENT is set.
+    /// Take a scenario off the fix queue (whatever the reason) and stop. Refused when GEKIDAN_INSIDE_RUN is set; DAIHON_AGENT alone is accepted.
     #[arg(long, value_name = "ID", conflicts_with_all = ["scenario", "dry_run", "yes", "worker", "no_model"])]
     dequeue: Option<String>,
     /// File the task under <ROOT>/.kantoku/tasks/ and stop.
