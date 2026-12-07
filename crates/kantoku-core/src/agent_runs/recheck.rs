@@ -470,11 +470,11 @@ pub struct RecheckFailure {
     pub reason: String,
 }
 
-/// 判定の前に、道具（kantoku・daihon・sakka）の実行ファイルをいまのソースと比べた結果 1 つ。
+/// 判定の前に、道具（kantoku・daihon・sakka・gekidan）の実行ファイルをいまのソースと比べた結果 1 つ。
 /// `kantoku fix --json` の `tools` に並ぶ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ToolCheck {
-    /// 道具の名前（`kantoku`・`daihon`・`sakka`）。
+    /// 道具の名前（`kantoku`・`daihon`・`sakka`・`gekidan`）。
     pub name: String,
     /// 実行ファイルを作ったときの commit（分からない・答えないときは `None`）。
     pub commit: Option<String>,

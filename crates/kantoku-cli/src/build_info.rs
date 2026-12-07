@@ -8,9 +8,12 @@
 //! another folder.
 //!
 //! Before the whole-script recheck of `kantoku fix`, [`tool_checks`] looks at
-//! this kantoku and at the `daihon` / `sakka` on `PATH` (asked with
-//! `build-info --json`). Only tools whose source lies inside the fix loop's
-//! repository root are compared; the rest say nothing.
+//! this kantoku and at the `daihon` / `sakka` / `gekidan` on `PATH` (asked
+//! with `build-info --json`). Only tools whose source lies inside the fix
+//! loop's repository root are compared; the rest say nothing. `gekidan`
+//! (Gekidan's front door) is reported as not answering only when the root
+//! holds its source (`gekidan/Cargo.toml`), so projects without it see the
+//! same closing lines as before.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,7 +34,10 @@ pub const BUILD_SOURCE_ENV: &str = "KANTOKU_BUILD_SOURCE";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Tools asked on `PATH` besides this kantoku.
-const PATH_TOOLS: [&str; 2] = ["daihon", "sakka"];
+const PATH_TOOLS: [&str; 3] = ["daihon", "sakka", "gekidan"];
+
+/// The front door: its source sits in `gekidan/` of the Gekidan repository.
+const GEKIDAN: &str = "gekidan";
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildInfoArgs {
@@ -150,7 +156,7 @@ pub(crate) fn run(a: &BuildInfoArgs, out: &mut dyn Write, _err: &mut dyn Write) 
 }
 
 /// The tool check before the fix loop's verdict (see the module docs).
-/// Order: kantoku, daihon, sakka.
+/// Order: kantoku, daihon, sakka, gekidan.
 pub fn tool_checks(root: &Path) -> Vec<ToolCheck> {
     let root = real(root);
     let mut v = Vec::new();
@@ -164,11 +170,19 @@ pub fn tool_checks(root: &Path) -> Vec<ToolCheck> {
         });
     }
     for name in PATH_TOOLS {
-        let Some(exe) = find_on_path(name) else { continue };
+        let Some(exe) = find_on_path(name) else {
+            // daihon and sakka off PATH say nothing; gekidan does when the root holds its source.
+            if name == GEKIDAN && holds_gekidan_source(&root) {
+                v.push(no_answer(name));
+            }
+            continue;
+        };
         match ask_build_info(&exe) {
             Some(answer) => {
                 let Some(source) = answer.get("source").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                    v.push(no_answer(name));
+                    if reports_silence(name, &root) {
+                        v.push(no_answer(name));
+                    }
                     continue;
                 };
                 if !real(Path::new(source)).starts_with(&root) {
@@ -185,10 +199,26 @@ pub fn tool_checks(root: &Path) -> Vec<ToolCheck> {
                     source_check: check,
                 });
             }
-            None => v.push(no_answer(name)),
+            None => {
+                if reports_silence(name, &root) {
+                    v.push(no_answer(name));
+                }
+            }
         }
     }
     v
+}
+
+/// Whether a tool on `PATH` that does not answer `build-info --json` gets a
+/// "cannot compare" line: always for daihon and sakka, and for gekidan only
+/// when the fix loop's root holds its source.
+fn reports_silence(name: &str, root: &Path) -> bool {
+    name != GEKIDAN || holds_gekidan_source(root)
+}
+
+/// The fix loop's root holds gekidan's source (`gekidan/Cargo.toml`).
+fn holds_gekidan_source(root: &Path) -> bool {
+    root.join(GEKIDAN).join("Cargo.toml").is_file()
 }
 
 fn no_answer(name: &str) -> ToolCheck {
@@ -297,6 +327,21 @@ mod tests {
         assert_eq!(keys, ["commit", "name", "source", "source_check", "source_hash", "source_hash_now", "version"]);
         assert!(i.source_hash.starts_with("sha256:") && i.source_hash.len() == 71, "{}", i.source_hash);
         assert!(Path::new(&i.built_source).join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn gekidan_silence_counts_only_with_its_source_in_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        assert!(reports_silence("daihon", root));
+        assert!(reports_silence("sakka", root));
+        assert!(!reports_silence("gekidan", root));
+        std::fs::create_dir_all(root.join("gekidan")).unwrap();
+        std::fs::write(root.join("gekidan/lib.rs"), "\n").unwrap();
+        assert!(!reports_silence("gekidan", root));
+        std::fs::write(root.join("gekidan/Cargo.toml"), "[package]\nname = \"gekidan\"\n").unwrap();
+        assert!(reports_silence("gekidan", root));
+        assert_eq!(PATH_TOOLS, ["daihon", "sakka", "gekidan"]);
     }
 
     #[test]
