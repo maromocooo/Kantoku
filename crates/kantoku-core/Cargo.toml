@@ -24,7 +24,7 @@ thiserror = "2"
 ureq = { version = "2", features = ["json"] }
 # The one parser of the Daihon script format (v1 and v2). Kantoku keeps no
 # parser of its own.
-daihon-core = { git = "https://github.com/maromocooo/Daihon", rev = "86956ef4ac33d8b22a4bce356bf88c5afe0152f5" }
+daihon-core = { git = "https://github.com/maromocooo/Daihon", rev = "d6348aa61dd810e1992947e3ac4d7d2ec1374666" }
 kantoku-judge = { path = "../kantoku-judge" }
 
 [dev-dependencies]

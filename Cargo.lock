@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "daihon-core"
 version = "0.2.0"
-source = "git+https://github.com/maromocooo/Daihon?rev=86956ef4ac33d8b22a4bce356bf88c5afe0152f5#86956ef4ac33d8b22a4bce356bf88c5afe0152f5"
+source = "git+https://github.com/maromocooo/Daihon?rev=d6348aa61dd810e1992947e3ac4d7d2ec1374666#d6348aa61dd810e1992947e3ac4d7d2ec1374666"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3188,9 +3188,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
