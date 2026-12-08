@@ -18,8 +18,9 @@
 //! 3. **Strong model** ([`super::strong::StrongModel`]): first verification
 //!    (no script), regeneration of a stale script, a judge that is not sure,
 //!    and diagnosis of a failure. Kantoku runs the script it leaves and
-//!    records the script's result; checks that cannot be scripted are
-//!    recorded `by: model` with the model's summary.
+//!    records the script's result `by: model` (the model as the actor, the
+//!    script and its exit code as the evidence); checks that cannot be
+//!    scripted are recorded `by: model` with the model's summary.
 //!
 //! A failing re-run script (current definition, a new failure) is diagnosed
 //! by the strong model, which follows the steps again and says who is at
@@ -1711,7 +1712,10 @@ impl Run<'_> {
             o.result = result;
             o.summary = Some(summary.clone());
             if let Some(state) = state {
-                let rec = CheckRecord::new(state, By::Script).actor(reply.actor.clone()).evidence(Evidence {
+                // The strong model followed the steps and wrote the script:
+                // the record says so (`by: model`, its actor), and its evidence
+                // is the run Kantoku made of that script (first-verify r3).
+                let rec = CheckRecord::new(state, By::Model).actor(reply.actor.clone()).evidence(Evidence {
                     summary: Some(summary),
                     script: Some(rel),
                     exit_code: run.exit_code.map(i64::from),
@@ -1719,7 +1723,7 @@ impl Run<'_> {
                     ..Default::default()
                 });
                 if self.record(project, sid, check, rec, &mut o) {
-                    o.recorded_by = Some("script".into());
+                    o.recorded_by = Some("model".into());
                 }
             }
             return o;

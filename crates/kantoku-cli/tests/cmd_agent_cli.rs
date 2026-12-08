@@ -90,7 +90,7 @@ echo 'KANTOKU_VERIFY_SUMMARY: cat greeting.txt で hi と出た'
 "#;
 
 #[test]
-fn a_fake_strong_model_writes_the_first_script_and_the_watch_records_by_script() {
+fn a_fake_strong_model_writes_the_first_script_and_the_watch_records_by_model_with_the_script_run() {
     let sb = Sandbox::new();
     let root = hello_repo(&sb);
     let fake = sb.dir.path().join("fake-strong.sh");
@@ -106,7 +106,11 @@ fn a_fake_strong_model_writes_the_first_script_and_the_watch_records_by_script()
     assert_eq!(v["model_calls"], 1, "{v}");
     let rec = &read_json(&root.join("daihon/state/scenarios/hello.json"))["checks"]["s1-c1"]["result"];
     assert_eq!(rec["state"], "passed", "{rec}");
-    assert_eq!(rec["by"], "script", "{rec}");
+    // The strong model verified it (by: model), with the run Kantoku made of
+    // the script it left as the evidence (first-verify r3).
+    assert_eq!(rec["by"], "model", "{rec}");
+    assert_eq!(rec["evidence"]["script"], "daihon/state/scripts/hello/s1-c1.sh", "{rec}");
+    assert_eq!(rec["evidence"]["exit_code"], 0, "{rec}");
     let script = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c1.sh")).unwrap();
     assert!(script.contains("# daihon-check: hello/s1-c1") && script.contains("cat greeting.txt"), "{script}");
 }

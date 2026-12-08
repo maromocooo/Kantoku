@@ -4,9 +4,11 @@
 //! first verification of a check (no re-run script yet), a script written for
 //! an older definition, a failure to diagnose, or a judge that is not sure.
 //! It actually follows the steps and leaves a re-run script; Kantoku then runs
-//! that script itself and records the script's result (`by: script`). Only a
-//! check that cannot be scripted is recorded from the model's own
-//! observation (`by: model`, with its summary as evidence).
+//! that script itself and records the script's result: `by: model` (the
+//! model as the actor) with the script and its exit code as evidence. A check
+//! that cannot be scripted is recorded from the model's own observation
+//! (`by: model`, with its summary as evidence). Later watches re-run the
+//! script without the model and record `by: script`.
 //!
 //! When a re-run script fails, the strong model also tells whether the
 //! product or the script is at fault ([`FailureCause`]); for a wrong script it
