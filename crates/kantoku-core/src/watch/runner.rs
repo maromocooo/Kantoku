@@ -266,6 +266,10 @@ pub struct VerifySummary {
     /// Stuck notices raised for checks that keep failing (one line each).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck_notices: Vec<String>,
+    /// Scenarios whose stuck notice was held back because a stuck finding the
+    /// watch placed earlier is still waiting in `triage.md` (one per scenario).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_held: Vec<StuckHeld>,
     /// Re-run scripts of the watched scenarios that carry the mark of a script
     /// calling a real model (r21; only counted, never judged).
     #[serde(default)]
@@ -289,6 +293,15 @@ impl VerifySummary {
             )
         })
     }
+}
+
+/// A stuck notice the watch held back (no new finding, no new notice) because
+/// the scenario still has an untriaged stuck finding from the watch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckHeld {
+    pub scenario: String,
+    /// The untriaged stuck findings (oldest first).
+    pub findings: Vec<String>,
 }
 
 /// A rehearsal the watch ran as its post-processing step.

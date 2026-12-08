@@ -212,7 +212,39 @@ pub fn raise_for_watch(
         finding: None,
     };
     let mut ledger = Ledger::load_for_root(root);
+    // 仕分けていない見張りの「止まっている」の発見がもうあれば、仕分けるまで足さない
+    // （落ちた記録が入れ替わって鍵が変わっても同じ）。
+    let pending = pending_watch_stuck(project, &ledger, scenario);
+    if !pending.is_empty() {
+        return Some(Ok(RaiseOutcome::Held { findings: pending }));
+    }
     Some(stuck::raise(root, report, &FileSink::for_root(root), &mut ledger))
+}
+
+/// シナリオ `scenario` について、見張りの「落ち続けている」（[`raise_for_watch`]）が置いた
+/// 「止まっている」の発見のうち、まだ `triage.md` で仕分けていないものの id（古い順）。
+/// 見張りが置いたかどうかは、知らせの記録（鍵 `stuck:watch/<scenario>/<日時>`）で見分ける。
+/// 修正ループ・デーモン・書き直しの打ち切りの発見は数えない。
+pub fn pending_watch_stuck(project: &Project, ledger: &Ledger, scenario: &str) -> Vec<String> {
+    let prefix = format!("stuck:watch/{scenario}/");
+    let watch_findings: Vec<&str> = ledger
+        .sent
+        .iter()
+        .filter(|(k, _)| k.strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('/')))
+        .filter_map(|(_, e)| e.finding.as_deref())
+        .collect();
+    let mut found: Vec<(&str, &str)> = daihon_core::untriaged_findings(&project.script)
+        .into_iter()
+        .filter(|f| {
+            f.kind == "stuck"
+                && f.from == daihon_core::FindingFrom::Watcher
+                && f.scenario.as_deref() == Some(scenario)
+                && watch_findings.contains(&f.id.as_str())
+        })
+        .map(|f| (f.at.as_str(), f.id.as_str()))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, id)| id.to_string()).collect()
 }
 
 /// 強いモデルに書き直させるのを同じ見張りの中で打ち切ったチェック（`outcome` の

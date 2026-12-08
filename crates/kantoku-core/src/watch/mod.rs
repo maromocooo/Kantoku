@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 pub use fingerprint::Fingerprint;
 pub use lock::FileLock;
 pub use runner::{
-    CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RewriteReason, RewritesExhausted, RunnerOutput, ScenarioNote,
+    CheckOutcome, CheckResult, RehearsalNote, RepairOutcome, RewriteReason, RewritesExhausted, RunnerOutput, ScenarioNote, StuckHeld,
     ScriptRepair, UnmetDependency, VerifySummary,
     WatchRequest,
     WatchRunner, WatchVerdict,
