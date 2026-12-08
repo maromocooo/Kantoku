@@ -279,6 +279,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          {background}\
          {real_model}\
          {agent_mark}\
+         {os_rule}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
@@ -301,6 +302,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         background = super::lint::BACKGROUND_RULE,
         real_model = super::lint::real_model_rule(),
         agent_mark = super::lint::AGENT_MARK_RULE,
+        os_rule = super::lint::OS_RULE,
         answer = if diagnose {
             format!(
                 "結果は最後に次の 3 行で答える:\n\
@@ -463,6 +465,19 @@ mod tests {
             assert!(
                 p.lines().any(|l| l.contains("GEKIDAN_INSIDE_RUN") && l.contains("unset") && l.contains("77")),
                 "the inside-run mark rule: {p}"
+            );
+            let lines: Vec<&str> = p.lines().collect();
+            assert!(
+                lines.iter().enumerate().any(|(i, l)| l.contains("OS に依存")
+                    && l.contains("77")
+                    && (l.contains("macOS") || lines.get(i + 1).is_some_and(|n| n.contains("macOS")))),
+                "the OS rule (script-os-rule r1): {p}"
+            );
+            assert!(
+                p.lines().any(|l| l.contains("env -i")
+                    && l.contains("DAIHON_AGENT=\"${DAIHON_AGENT-}\"")
+                    && l.contains("GEKIDAN_INSIDE_RUN=\"${GEKIDAN_INSIDE_RUN-}\"")),
+                "the env -i form (script-os-rule r2): {p}"
             );
         }
         req.purpose = StrongPurpose::FirstVerify;

@@ -107,6 +107,11 @@ pub const AGENT_MARK_RULE: &str = "- 目印 `DAIHON_AGENT` を外したり空に
 2 つの印を両方渡す `env -i` は外す書き方に数えない（片方しか渡さなければ、渡していない印を外す書き方として書き直しを頼まれる）。\
 perl の `%ENV` や bash の `exec -c` のような、検査から見えない書き方で環境を空にしない。\n";
 
+/// The rule about commands that depend on the OS, given to the strong model
+/// whenever it writes a script (script-os-rule r1; portable-scripts r5・r3).
+/// One line, so the rule, the exit code 77 and the OS to check stay together.
+pub const OS_RULE: &str = "- OS に依存するコマンドは避け、使うときは別の OS では終了コード 77 で抜ける。使うときは、そのコマンドより前で OS を確かめ（`[ \"$(uname -s)\" = Darwin ]` など）、macOS でないときは理由を標準エラーに 1 行出して終了コード 77 で抜ける（macOS にしかない道具を、確かめずに使わない）。\n";
+
 /// The findings that drop the agent mark.
 pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
     issues.iter().filter(|i| i.kind == LintKind::DropsAgentMark).cloned().collect()
