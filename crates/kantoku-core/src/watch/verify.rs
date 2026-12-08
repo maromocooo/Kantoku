@@ -485,6 +485,14 @@ impl Run<'_> {
                         self.note(&line);
                         self.summary.stuck_notices.push(line);
                     }
+                    Some(Ok(crate::notice::stuck::RaiseOutcome::Held { findings })) => {
+                        let line = format!(
+                            "{sid}: 仕分けていない「止まっている」の発見（{}）があるので、新しい知らせは出していない（triage.md で仕分けるまで増やさない）",
+                            findings.join("・")
+                        );
+                        self.summary.stuck_notices.push(line);
+                        self.summary.stuck_held.push(super::runner::StuckHeld { scenario: sid.clone(), findings });
+                    }
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => self.summary.stuck_notices.push(format!("{sid}: 知らせを出せない: {e}")),
                 }

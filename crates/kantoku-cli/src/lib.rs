@@ -590,7 +590,7 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
                 let _ = writeln!(out, "    {line}");
             }
             if let Some(v) = &report.verify {
-                for c in &v.checks {
+                for (i, c) in v.checks.iter().enumerate() {
                     let _ = writeln!(
                         out,
                         "    {}/{}: {}{}{}",
@@ -603,6 +603,16 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
                     if let Some(p) = c.repair.as_ref().and_then(|r| r.previous.as_deref()) {
                         let _ = writeln!(out, "      古い再実行用スクリプトは {p} に退避した");
                     }
+                    // そのシナリオのチェックの最後に、詰まりの知らせを抑えたことを 1 行。
+                    let last_of_scenario = v.checks.get(i + 1).is_none_or(|n| n.scenario != c.scenario);
+                    if last_of_scenario {
+                        for h in v.stuck_held.iter().filter(|h| h.scenario == c.scenario) {
+                            let _ = writeln!(out, "    {}", stuck_held_line(h));
+                        }
+                    }
+                }
+                for h in v.stuck_held.iter().filter(|h| !v.checks.iter().any(|c| c.scenario == h.scenario)) {
+                    let _ = writeln!(out, "    {}", stuck_held_line(h));
                 }
                 for n in &v.not_verified {
                     let _ = writeln!(out, "    {}: 確かめていない — {}", n.scenario, n.reason);
@@ -622,6 +632,16 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
             let _ = writeln!(out, "[{now}] {}", other.summary_ja());
         }
     }
+}
+
+/// The line telling that the watch held back a stuck notice for a scenario
+/// (an untriaged stuck finding from the watch is still waiting).
+fn stuck_held_line(h: &kantoku_core::watch::StuckHeld) -> String {
+    format!(
+        "{}: 仕分けていない「止まっている」の発見（{}）があるので、新しい知らせは出していない（triage.md で仕分けるまで増やさない）",
+        h.scenario,
+        h.findings.join("・")
+    )
 }
 
 /// The first scenario with a failed check in a one-off watch (`None` when

@@ -1010,3 +1010,67 @@ fn a_placed_script_that_drops_the_mark_is_rebuilt_by_the_strong_model() {
     assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1, "the old script was moved away");
     assert_eq!(record(&root, "s1-c1")["state"], "passed");
 }
+
+/// Stuck findings placed by the watch in `daihon/state/findings/`.
+fn stuck_findings(root: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = std::fs::read_dir(root.join("daihon/state/findings"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().trim_end_matches(".json").to_string()).collect())
+        .unwrap_or_default();
+    ids.retain(|id| id.contains("-hello-stuck-"));
+    ids.sort();
+    ids
+}
+
+fn stuck_notice_count(root: &Path) -> usize {
+    std::fs::read_to_string(root.join(".kantoku/notifications.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["kind"] == "stuck"))
+        .count()
+}
+
+/// The watch keys its stuck notice by the oldest failing record, which moves
+/// once the history is full. Simulate that by moving the key in the ledger.
+fn move_watch_keys(root: &Path) {
+    let p = root.join(kantoku_core::notice::LEDGER_FILE);
+    let body = std::fs::read_to_string(&p).unwrap().replace("stuck:watch/hello/", "stuck:watch/hello/older-");
+    std::fs::write(&p, body).unwrap();
+}
+
+#[test]
+fn a_watch_stuck_finding_is_not_repeated_until_triaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    write(&root, ".kantoku/notices.json", "{\"stuck\": {\"enabled\": true, \"unresolved_minutes\": 0}}\n");
+    put_script(&root, "s1-c1", "exit 1");
+    let runner = || CoreWatchRunner::new().no_model(true);
+
+    tick(&root, runner());
+    let s = tick(&root, runner());
+    assert_eq!(stuck_findings(&root).len(), 1, "{s:?}");
+    assert_eq!(stuck_notice_count(&root), 1);
+    let first = stuck_findings(&root)[0].clone();
+
+    // The key moves (the oldest record was replaced): still the one finding.
+    move_watch_keys(&root);
+    let s = tick(&root, runner());
+    assert_eq!(stuck_findings(&root), vec![first.clone()], "{s:?}");
+    assert_eq!(stuck_notice_count(&root), 1);
+    assert_eq!(s.stuck_held.len(), 1, "{s:?}");
+    assert_eq!(s.stuck_held[0].scenario, "hello");
+    assert_eq!(s.stuck_held[0].findings, vec![first.clone()]);
+    assert!(s.stuck_notices.iter().any(|l| l.contains(&first) && l.contains("新しい知らせは出していない")), "{s:?}");
+
+    // Triaged: at most one more, and then held again.
+    let triage = std::fs::read_to_string(root.join("daihon/triage.md")).unwrap_or_else(|_| "# 仕分け\n\n".into());
+    write(&root, "daihon/triage.md", &format!("{triage}\n- `{first}` [declined] hello: 試しの仕分け\n"));
+    move_watch_keys(&root);
+    tick(&root, runner());
+    move_watch_keys(&root);
+    let s = tick(&root, runner());
+    let all = stuck_findings(&root);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(stuck_notice_count(&root), 2);
+    assert_eq!(s.stuck_held.len(), 1, "{s:?}");
+    assert_eq!(s.stuck_held[0].findings, vec![all[1].clone()]);
+}

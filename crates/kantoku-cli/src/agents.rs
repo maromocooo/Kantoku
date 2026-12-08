@@ -655,7 +655,7 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                 Some(RaiseOutcome::AlreadySent { at }) => {
                     let _ = writeln!(out, "  同じ詰まりは {at} に知らせ済みです");
                 }
-                None => {}
+                Some(RaiseOutcome::Held { .. }) | None => {}
             }
             if let Some(e) = stuck_error {
                 let _ = writeln!(out, "  詰まりの知らせを出せませんでした: {e}");
@@ -674,7 +674,7 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
                 Some(RaiseOutcome::AlreadySent { at }) => {
                     let _ = writeln!(out, "  同じ詰まりは {at} に知らせ済みです");
                 }
-                None => {}
+                Some(RaiseOutcome::Held { .. }) | None => {}
             }
             if let Some(e) = stuck_error {
                 let _ = writeln!(out, "  詰まりの知らせを出せませんでした: {e}");

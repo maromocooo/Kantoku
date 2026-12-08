@@ -464,6 +464,9 @@ pub enum RaiseOutcome {
     },
     /// 同じ詰まりはもう知らせた。
     AlreadySent { at: String },
+    /// 同じシナリオに仕分けていない見張りの「止まっている」の発見があるので、
+    /// 発見も知らせも足さなかった（`findings` は仕分け待ちの発見の id）。
+    Held { findings: Vec<String> },
 }
 
 /// 詰まりを知らせる。同じ `id` をもう知らせていれば何もしない。v2 の台本があれば
