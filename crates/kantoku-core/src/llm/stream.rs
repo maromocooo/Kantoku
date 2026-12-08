@@ -34,6 +34,9 @@ pub struct CliStreamParser {
     claude_saw_text_delta: bool,
     /// Tracks the latest `codex` agent_message text so multiple messages combine cleanly.
     codex_messages: Vec<String>,
+    /// CLI がエラーとして出した文（Claude Code の `is_error` の `result`、Codex の `error`・`turn.failed`）。
+    /// 返事の文（[`Self::finalize`]）とは別に、出た順に持つ。
+    error_lines: Vec<String>,
 }
 
 impl CliStreamParser {
@@ -47,7 +50,22 @@ impl CliStreamParser {
             plain_text_lines: Vec::new(),
             claude_saw_text_delta: false,
             codex_messages: Vec::new(),
+            error_lines: Vec::new(),
         }
+    }
+
+    /// CLI がエラーとして出した文（1 行に 1 つ。無ければ空の文字列）。
+    /// Claude Code と Codex のときだけ集める（ほかの CLI では空）。
+    pub fn error_text(&self) -> String {
+        self.error_lines.join("\n")
+    }
+
+    fn push_error(&mut self, text: &str) {
+        let t = text.trim();
+        if t.is_empty() || self.error_lines.last().is_some_and(|l| l == t) {
+            return;
+        }
+        self.error_lines.push(t.to_string());
     }
 
     /// Feed one line from stdout (without trailing newline) and return any live
@@ -317,6 +335,18 @@ impl CliStreamParser {
                 if let Some(res) = v.get("result").and_then(Value::as_str) {
                     self.final_result = Some(res.to_string());
                 }
+                if v.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    if let Some(res) = v.get("result").and_then(Value::as_str) {
+                        self.push_error(res);
+                    }
+                    for key in ["api_error", "api_error_status"] {
+                        match v.get(key) {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(x)) => self.push_error(&format!("{key}: {x}")),
+                            Some(other) => self.push_error(&format!("{key}: {other}")),
+                        }
+                    }
+                }
                 let turns = v.get("num_turns").and_then(Value::as_u64);
                 let dur_ms = v.get("duration_ms").and_then(Value::as_u64);
                 let mut meta = Vec::new();
@@ -484,11 +514,11 @@ impl CliStreamParser {
                 }
             }
             "error" | "turn.failed" => {
-                let msg = v
-                    .get("message")
-                    .or_else(|| v.pointer("/error/message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
+                let found = v.get("message").or_else(|| v.pointer("/error/message")).and_then(Value::as_str);
+                if let Some(m) = found {
+                    self.push_error(m);
+                }
+                let msg = found.unwrap_or("error");
                 out.push(StreamEvent::LogLine(format!("⚠️ Codex エラー: {}", clip_one_line(msg, 160))));
             }
             _ => {}
@@ -574,6 +604,37 @@ mod tests {
         );
         assert!(evs2.iter().any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "テスト通りました")));
         assert_eq!(codex.finalize("raw").0, "テスト通りました");
+    }
+
+    #[test]
+    fn claude_error_result_is_kept_apart_from_reply() {
+        let mut p = CliStreamParser::new(CliKind::Claude);
+        let _ = p.feed_line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"始めます"}]}}"#);
+        let _ = p.feed_line(
+            r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"api_error":"usage_limit_reached","result":"hit your session limit"}"#,
+        );
+        let err = p.error_text();
+        assert_eq!(err, "hit your session limit\napi_error: usage_limit_reached\napi_error_status: 429");
+        assert_eq!(p.finalize("raw").0, "hit your session limit", "返事の文の作り方は変えない");
+
+        let mut ok = CliStreamParser::new(CliKind::Claude);
+        let _ = ok.feed_line(r#"{"type":"result","is_error":false,"result":"hit your session limit の話を書いた"}"#);
+        assert_eq!(ok.error_text(), "");
+    }
+
+    #[test]
+    fn codex_error_lines_are_kept_in_order_without_repeats() {
+        let mut p = CliStreamParser::new(CliKind::Codex);
+        let _ = p.feed_line(r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"途中まで直した"}}"#);
+        let _ = p.feed_line(r#"{"type":"error","message":"hit your usage limit."}"#);
+        let _ = p.feed_line(r#"{"type":"turn.failed","error":{"message":"hit your usage limit."}}"#);
+        let _ = p.feed_line(r#"{"type":"error","message":"reconnecting"}"#);
+        assert_eq!(p.error_text(), "hit your usage limit.\nreconnecting");
+        assert_eq!(p.finalize("raw").0, "途中まで直した");
+
+        let mut agy = CliStreamParser::new(CliKind::Agy);
+        let _ = agy.feed_line(r#"{"event":"error","message":"boom"}"#);
+        assert_eq!(agy.error_text(), "", "Claude Code と Codex 以外は空");
     }
 
     #[test]

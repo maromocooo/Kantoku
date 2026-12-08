@@ -249,6 +249,7 @@ pub fn next_finding_id(project: &Project, base: &str) -> String {
 }
 
 /// エージェントのやりとりを `<リポジトリ>/.kantoku/<rel>` に残す（git には載せない）。
+/// 節は「## プロンプト」「## 標準出力」「## 標準エラー」「## CLI のエラー」の順（CLI のエラーは無ければ本文が空）。
 /// 戻り値はリポジトリからの相対パス。
 pub fn save_transcript(root: &Path, rel: &str, prompt: &str, result: &WorkerRunResult) -> Option<String> {
     let state = crate::watch::state_dir_for(root);
@@ -256,14 +257,15 @@ pub fn save_transcript(root: &Path, rel: &str, prompt: &str, result: &WorkerRunR
     let path = state.join(rel);
     std::fs::create_dir_all(path.parent()?).ok()?;
     let text = format!(
-        "# {} ({})\n# 開始 {} / 終了 {} / 終了コード {}\n\n## プロンプト\n\n{prompt}\n\n## 標準出力\n\n{}\n\n## 標準エラー\n\n{}\n",
+        "# {} ({})\n# 開始 {} / 終了 {} / 終了コード {}\n\n## プロンプト\n\n{prompt}\n\n## 標準出力\n\n{}\n\n## 標準エラー\n\n{}\n\n## CLI のエラー\n\n{}\n",
         result.worker,
         result.command,
         result.started_at,
         result.finished_at,
         result.exit_code.map_or("なし".into(), |c| c.to_string()),
         result.stdout,
-        result.stderr
+        result.stderr,
+        result.error_text
     );
     std::fs::write(&path, text).ok()?;
     Some(format!("{}/{rel}", crate::watch::STATE_DIR_NAME))

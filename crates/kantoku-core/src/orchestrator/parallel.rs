@@ -1425,6 +1425,7 @@ mod tests {
             started_at: "2026-12-01T13:06:42Z".into(),
             finished_at: "2026-12-01T13:36:42Z".into(),
             markers: WorkerMarkers::default(),
+            error_text: String::new(),
         };
         let changes = vec![ChangedFile {
             path: "fixtures/claude/add-dir-prompt-default-no.txt".into(),

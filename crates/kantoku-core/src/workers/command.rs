@@ -99,6 +99,7 @@ impl WorkerRunner for CommandWorkerRunner {
                 timed_out: false,
                 duration_ms: 0,
                 spawn_error: Some(format!("プロンプトのファイルを書けません（{}）: {e}", file.display())),
+                error_text: String::new(),
             };
         }
         let timeout = if task.timeout.is_zero() { DEFAULT_TIMEOUT } else { task.timeout };
@@ -113,6 +114,7 @@ impl WorkerRunner for CommandWorkerRunner {
                 timed_out: o.timed_out,
                 duration_ms: o.duration_ms,
                 spawn_error: None,
+                error_text: String::new(),
             },
             Err(e) => ExecOutcome {
                 command,
@@ -122,6 +124,7 @@ impl WorkerRunner for CommandWorkerRunner {
                 timed_out: false,
                 duration_ms: 0,
                 spawn_error: Some(e.to_string()),
+                error_text: String::new(),
             },
         }
     }
