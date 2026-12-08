@@ -11,7 +11,8 @@
 //! this kantoku and at the `daihon` / `sakka` / `gekidan` on `PATH` (asked
 //! with `build-info --json`). Only tools whose source lies inside the fix
 //! loop's repository root are compared; the rest say nothing. `gekidan`
-//! (Gekidan's front door) is reported as not answering only when the root
+//! (Gekidan's front door) is reported as cannot-compare (not on `PATH`, not
+//! answering, or built from a source outside the root) only when the root
 //! holds its source (`gekidan/Cargo.toml`), so projects without it see the
 //! same closing lines as before.
 
@@ -186,6 +187,16 @@ pub fn tool_checks(root: &Path) -> Vec<ToolCheck> {
                     continue;
                 };
                 if !real(Path::new(source)).starts_with(&root) {
+                    // Outside the root: daihon and sakka say nothing; gekidan, when
+                    // the root holds its source, cannot be compared (whatever it says).
+                    if name == GEKIDAN && holds_gekidan_source(&root) {
+                        v.push(ToolCheck {
+                            name: name.into(),
+                            commit: answer.get("commit").and_then(Value::as_str).map(str::to_string),
+                            source: Some(source.to_string()),
+                            source_check: "unknown".into(),
+                        });
+                    }
                     continue;
                 }
                 let check = match answer.get("source_check").and_then(Value::as_str) {
