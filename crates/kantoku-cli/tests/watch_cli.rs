@@ -31,9 +31,14 @@ impl WatchRunner for MockRunner {
 }
 
 fn git(root: &Path, args: &[&str]) {
+    // 名義は自分で渡す。使う人の git の設定（CI の機械には無い）に頼らない。
     let ok = std::process::Command::new("git")
         .args(args)
         .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
