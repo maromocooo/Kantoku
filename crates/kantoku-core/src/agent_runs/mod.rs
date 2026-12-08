@@ -24,6 +24,7 @@ pub mod rehearse;
 pub mod review_hints;
 pub mod script_stop;
 pub mod spike;
+pub mod spike_commit;
 pub mod stuck_link;
 
 use std::path::Path;
