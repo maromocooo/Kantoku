@@ -62,9 +62,34 @@ pub struct Limits {
     /// 順番待ちを見る間隔（無ければ 5 分）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<String>,
-    /// 開発役の出力にこのどれかがあれば、エージェントの使用量の上限（`agent_limit`）として止める。
+    /// いま効いている上限の文。開発役の CLI がエラーとして出した文か標準エラーにこのどれかがあれば
+    /// （終了コードによらず）、また終了コードが 0 でないときは残した出力の全部にあれば、エージェントの
+    /// 使用量の上限（`agent_limit`）として止める。設定にキーが無ければ [`DEFAULT_AGENT_LIMIT_PATTERNS`]。
     #[serde(default)]
     pub agent_limit_patterns: Vec<String>,
+    /// 上限の文がどこから来たか（`default`＝既定・`config`＝設定に書いてある）。
+    #[serde(default = "default_source")]
+    pub agent_limit_patterns_source: String,
+}
+
+/// `agent_limit_patterns` のキーが無いときの上限の文（机の上の調べからの候補で、本物の CLI ではまだ確かめていない）。
+pub const DEFAULT_AGENT_LIMIT_PATTERNS: [&str; 6] = [
+    "hit your limit",
+    "hit your session limit",
+    "hit your weekly limit",
+    "hit your usage limit",
+    "usage limit reached",
+    "usage_limit_reached",
+];
+
+fn default_source() -> String {
+    "default".into()
+}
+
+/// `text` が上限の文のどれかを含めば、その文を返す（大文字と小文字を区別しない）。
+pub fn match_agent_limit<'a>(patterns: &'a [String], text: &str) -> Option<&'a str> {
+    let lower = text.to_lowercase();
+    patterns.iter().map(String::as_str).find(|p| !p.is_empty() && lower.contains(&p.to_lowercase()))
 }
 
 impl Limits {
@@ -105,12 +130,15 @@ pub fn load_limits(state_dir: &Path) -> Option<Limits> {
     let run_time = v.get("run_time")?.as_str()?.to_string();
     parse_duration(&run_time)?;
     let poll = v.get("poll").and_then(|p| p.as_str()).map(str::to_string);
-    let agent_limit_patterns = v
-        .get("agent_limit_patterns")
-        .and_then(|p| p.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default();
-    Some(Limits { runs_per_day, run_time, poll, agent_limit_patterns })
+    let (agent_limit_patterns, agent_limit_patterns_source) =
+        match v.get("agent_limit_patterns").and_then(|p| p.as_array()) {
+            Some(a) => (
+                a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                "config".to_string(),
+            ),
+            None => (DEFAULT_AGENT_LIMIT_PATTERNS.iter().map(|s| s.to_string()).collect(), default_source()),
+        };
+    Some(Limits { runs_per_day, run_time, poll, agent_limit_patterns, agent_limit_patterns_source })
 }
 
 // ---------------------------------------------------------------------------
@@ -514,17 +542,23 @@ impl AutoFixStatus {
     pub fn render_text(&self) -> String {
         let mut o = String::from("  自動の修正ループ:\n");
         match &self.limits {
-            Some(l) => o.push_str(&format!(
-                "    上限: 1 日 {} 本・1 本 {}・見る間隔 {}{}\n",
-                l.runs_per_day,
-                l.run_time,
-                l.poll.as_deref().unwrap_or("5m（既定）"),
-                if l.agent_limit_patterns.is_empty() {
-                    String::new()
-                } else {
-                    format!("・使用量の上限の文 {}", l.agent_limit_patterns.join(", "))
-                }
-            )),
+            Some(l) => {
+                o.push_str(&format!(
+                    "    上限: 1 日 {} 本・1 本 {}・見る間隔 {}\n",
+                    l.runs_per_day,
+                    l.run_time,
+                    l.poll.as_deref().unwrap_or("5m（既定）"),
+                ));
+                o.push_str(&format!(
+                    "    使用量の上限の文（{}）: {}\n",
+                    if l.agent_limit_patterns_source == "config" { "設定" } else { "既定" },
+                    if l.agent_limit_patterns.is_empty() {
+                        "なし".to_string()
+                    } else {
+                        l.agent_limit_patterns.join(", ")
+                    }
+                ));
+            }
             None => o.push_str("    上限: 設定が無い（auto-fix.json が無いか、runs_per_day・run_time が無い。回さずに待つ）\n"),
         }
         o.push_str(&format!("    {} に始めた本数: {}\n", self.day, self.runs_today));
@@ -1354,6 +1388,70 @@ fn worker_output(root: &Path, transcript: Option<&str>) -> String {
     }
 }
 
+/// 試行のやりとりの、ある節（`## 標準エラー` など）の本文。
+fn transcript_section(root: &Path, transcript: Option<&str>, heading: &str) -> String {
+    let Some(t) = transcript else { return String::new() };
+    let text = std::fs::read_to_string(root.join(t)).unwrap_or_default();
+    let Some(i) = text.find(heading) else { return String::new() };
+    let body = &text[i + heading.len()..];
+    let end = body.find("\n## ").unwrap_or(body.len());
+    body[..end].trim().to_string()
+}
+
+/// 上限の文に当たった試行。
+struct LimitHit {
+    pattern: String,
+    code: i64,
+    /// 当たった文があった所（「開発役の CLI がエラーとして出した文」など）。
+    place: &'static str,
+    /// 当たった文を含む出力の最後の数行。
+    tail: String,
+}
+
+/// 回した 1 本の試行のどれかが上限の文に当たったか。開発役の CLI がエラーとして出した文と標準エラーには
+/// 終了コードによらず当て、終了コードが 0 でない試行では残した出力の全部（`## 標準出力` から後ろ）にも当てる。
+/// 返事の文（標準出力）だけに上限の話があっても、終了コードが 0 なら当てない。
+fn agent_limit_hit(root: &Path, attempts: &[serde_json::Value], patterns: &[String]) -> Option<LimitHit> {
+    if patterns.is_empty() {
+        return None;
+    }
+    for a in attempts {
+        let transcript = a.get("transcript").and_then(|t| t.as_str());
+        let code = a.get("worker_exit_code").and_then(|c| c.as_i64());
+        let shown_code = code.unwrap_or_default();
+        let error_text = a.get("worker_error_text").and_then(|t| t.as_str()).unwrap_or_default();
+        if let Some(p) = match_agent_limit(patterns, error_text) {
+            return Some(LimitHit {
+                pattern: p.to_string(),
+                code: shown_code,
+                place: "開発役の CLI がエラーとして出した文",
+                tail: tail_lines(error_text, 5),
+            });
+        }
+        let stderr = transcript_section(root, transcript, "## 標準エラー");
+        if let Some(p) = match_agent_limit(patterns, &stderr) {
+            return Some(LimitHit {
+                pattern: p.to_string(),
+                code: shown_code,
+                place: "開発役の標準エラー",
+                tail: tail_lines(&stderr, 5),
+            });
+        }
+        if code.is_some_and(|c| c != 0) {
+            let output = worker_output(root, transcript);
+            if let Some(p) = match_agent_limit(patterns, &output) {
+                return Some(LimitHit {
+                    pattern: p.to_string(),
+                    code: shown_code,
+                    place: "開発役の出力",
+                    tail: tail_lines(&output, 5),
+                });
+            }
+        }
+    }
+    None
+}
+
 fn tail_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("## ")).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
@@ -1413,30 +1511,26 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     a.get("worker_exit_code").and_then(|c| c.as_i64()).is_some_and(|c| c != 0)
                 });
                 let stale = stale_tools(&v);
-                if let Some(a) = failed_worker {
+                let patterns = load_limits(&s.state_dir).map(|l| l.agent_limit_patterns).unwrap_or_default();
+                let limit_hit = agent_limit_hit(root, &attempts, &patterns);
+                if let Some(h) = limit_hit {
+                    global = Some((
+                        "agent_limit".into(),
+                        format!(
+                            "{}に使用量の上限の文（{}）がありました（終了コード {}）:\n{}",
+                            h.place, h.pattern, h.code, h.tail
+                        ),
+                    ));
+                    "agent_limit".into()
+                } else if let Some(a) = failed_worker {
                     let output = worker_output(root, a.get("transcript").and_then(|t| t.as_str()));
                     let code = a.get("worker_exit_code").and_then(|c| c.as_i64()).unwrap_or_default();
-                    let limits = load_limits(&s.state_dir);
-                    let hit = limits
-                        .as_ref()
-                        .and_then(|l| l.agent_limit_patterns.iter().find(|p| output.contains(p.as_str())).cloned());
                     let tail = tail_lines(&output, 5);
-                    match hit {
-                        Some(p) => {
-                            global = Some((
-                                "agent_limit".into(),
-                                format!("開発役の出力に使用量の上限の文（{p}）がありました（終了コード {code}）:\n{tail}"),
-                            ));
-                            "agent_limit".into()
-                        }
-                        None => {
-                            global = Some((
-                                "worker_failed".into(),
-                                format!("開発役の CLI が終了コード {code} で終わりました。出力の最後:\n{tail}"),
-                            ));
-                            "worker_failed".into()
-                        }
-                    }
+                    global = Some((
+                        "worker_failed".into(),
+                        format!("開発役の CLI が終了コード {code} で終わりました。出力の最後:\n{tail}"),
+                    ));
+                    "worker_failed".into()
                 } else if !stale.is_empty() {
                     let tried = rebuild.as_ref().map(|r| r.describe()).unwrap_or_default();
                     global = Some((
@@ -1959,8 +2053,50 @@ mod tests {
         assert_eq!(l.runs_per_day, 5);
         assert_eq!(l.poll_duration(), Duration::from_secs(1));
         assert_eq!(l.agent_limit_patterns, vec!["Q".to_string()]);
+        assert_eq!(l.agent_limit_patterns_source, "config");
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s"}"#).unwrap();
-        assert_eq!(load_limits(dir.path()).unwrap().poll_duration(), DEFAULT_POLL);
+        let l = load_limits(dir.path()).unwrap();
+        assert_eq!(l.poll_duration(), DEFAULT_POLL);
+        assert_eq!(l.agent_limit_patterns, DEFAULT_AGENT_LIMIT_PATTERNS.map(String::from).to_vec());
+        assert_eq!(l.agent_limit_patterns_source, "default");
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s","agent_limit_patterns":[]}"#).unwrap();
+        let l = load_limits(dir.path()).unwrap();
+        assert!(l.agent_limit_patterns.is_empty());
+        assert_eq!(l.agent_limit_patterns_source, "config");
+        let st = AutoFixStatus { limits: Some(l), day: String::new(), runs_today: 0, stopped: None, repos: vec![] };
+        assert!(st.render_text().contains("使用量の上限の文（設定）: なし"));
+    }
+
+    #[test]
+    fn agent_limit_matches_error_text_and_stderr_regardless_of_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |name: &str, stdout: &str, stderr: &str| {
+            std::fs::write(
+                root.join(name),
+                format!("# x\n\n## プロンプト\n\np\n\n## 標準出力\n\n{stdout}\n\n## 標準エラー\n\n{stderr}\n\n## CLI のエラー\n\n\n"),
+            )
+            .unwrap();
+        };
+        let pats: Vec<String> = DEFAULT_AGENT_LIMIT_PATTERNS.map(String::from).to_vec();
+        let att = |t: &str, code: i64, err: &str| serde_json::json!({"transcript": t, "worker_exit_code": code, "worker_error_text": err});
+        // エラーとして出した文（終了コード 0）。大文字と小文字は区別しない。
+        write("a.md", "ok", "");
+        let h = agent_limit_hit(root, &[att("a.md", 0, "FAKE-1: Hit Your Session Limit")], &pats).unwrap();
+        assert_eq!(h.pattern, "hit your session limit");
+        assert_eq!(h.code, 0);
+        assert!(h.tail.contains("FAKE-1"));
+        // 標準エラー（終了コード 0）。
+        write("b.md", "KANTOKU_SUMMARY: x", "FAKE-2: Usage Limit Reached");
+        let h = agent_limit_hit(root, &[att("b.md", 0, "")], &pats).unwrap();
+        assert_eq!(h.pattern, "usage limit reached");
+        // 返事の文だけ（終了コード 0）は当てない。エラーの文が上限でなくても当てない。
+        write("c.md", "hit your session limit の話を書いた", "");
+        assert!(agent_limit_hit(root, &[att("c.md", 0, "something else")], &pats).is_none());
+        // 終了コードが 0 でなければ、標準出力にも当てる。
+        assert_eq!(agent_limit_hit(root, &[att("c.md", 1, "")], &pats).unwrap().code, 1);
+        // 空の設定ならどれにも当てない。
+        assert!(agent_limit_hit(root, &[att("a.md", 0, "hit your session limit")], &[]).is_none());
     }
 
     #[test]
