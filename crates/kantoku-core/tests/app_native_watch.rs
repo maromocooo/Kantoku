@@ -56,7 +56,8 @@ fn the_app_watch_records_script_results_in_the_v2_state_without_the_daihon_binar
     let dir = tempfile::tempdir().unwrap();
     let root = repo_from(&daihon_fixture("v2-example"), dir.path());
     // `s1-c3` has no result and no script yet: the strong model verifies it
-    // first and leaves a script, which Kantoku runs and records `by: script`.
+    // first and leaves a script, which Kantoku runs and records `by: model`
+    // (the model as the actor, the script run as the evidence).
     let mock = Arc::new(MockStrongModel::new(|req| {
         Ok(StrongReply {
             actor: "mock-strong".into(),
@@ -81,14 +82,15 @@ fn the_app_watch_records_script_results_in_the_v2_state_without_the_daihon_binar
     assert!(mock.calls() >= 1);
     assert!(out.changes.iter().any(|c| c.scenario_id == "session-start"), "{:?}", out.changes);
 
-    // The result is in the script's state file, `by: script`, with today's time.
+    // The result is in the script's state file, `by: model`, with today's time.
     let st: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("daihon/state/scenarios/session-start.json")).unwrap(),
     )
     .unwrap();
     let r = &st["checks"]["s1-c3"]["result"];
     assert_eq!(r["state"], "passed", "{st:#}");
-    assert_eq!(r["by"], "script");
+    assert_eq!(r["by"], "model");
+    assert_eq!(r["actor"], "mock-strong");
     assert_eq!(r["evidence"]["exit_code"], 0);
     assert_eq!(r["evidence"]["script"], "daihon/state/scripts/session-start/s1-c3.sh");
     assert!(r["at"].as_str().unwrap().starts_with(&chrono::Utc::now().format("%Y-").to_string()));

@@ -221,7 +221,7 @@ kantoku watch --root . --once --rehearse                                   # reh
 - It is killed after the agent timeout. Its name (`cmd:<file name>`) is recorded as `actor`.
 
 ```bash
-KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # first verification → re-run script → by: script
+KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # first verification → re-run script → by: model (evidence: the script and its exit code)
 KANTOKU_WORKER="cmd:$PWD/fake-model.sh" kantoku fix --root . --yes
 ```
 

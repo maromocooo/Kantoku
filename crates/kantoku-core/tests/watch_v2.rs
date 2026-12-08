@@ -124,7 +124,8 @@ fn first_run_scripts_with_the_strong_model_and_the_second_needs_no_model() {
     let st = state_json(&root);
     let r1 = &st["checks"]["s1-c1"]["result"];
     assert_eq!(r1["state"], "passed");
-    assert_eq!(r1["by"], "script");
+    // The strong model verified it; the evidence is Kantoku's run of its script.
+    assert_eq!(r1["by"], "model");
     assert_eq!(r1["actor"], "mock-strong");
     assert_eq!(r1["evidence"]["exit_code"], 0);
     assert_eq!(r1["evidence"]["script"], "daihon/state/scripts/hello/s1-c1.sh");
@@ -188,7 +189,8 @@ fn stale_scripts_are_not_used_and_are_regenerated_by_the_strong_model() {
     assert_eq!(result_of(&s, "s1-c1"), CheckResult::Passed);
     assert_eq!(regen.seen()[0].purpose, StrongPurpose::Regenerate);
     let st = state_json(&root);
-    assert_eq!(st["checks"]["s1-c1"]["result"]["by"], "script");
+    assert_eq!(st["checks"]["s1-c1"]["result"]["by"], "model");
+    assert_eq!(st["checks"]["s1-c1"]["result"]["evidence"]["exit_code"], 0);
 }
 
 #[test]

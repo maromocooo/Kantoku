@@ -215,7 +215,7 @@ kantoku watch --root . --once --rehearse                                    # au
 - エージェントの時間切れで止めます。`actor` には `cmd:<ファイル名>` を記録します。
 
 ```bash
-KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # 初回の検証 → 再実行用スクリプト → by: script
+KANTOKU_STRONG_MODEL="cmd:$PWD/fake-model.sh" kantoku watch --root . --once     # 初回の検証 → 再実行用スクリプト → by: model（根拠はスクリプトと終了コード）
 KANTOKU_WORKER="cmd:$PWD/fake-model.sh" kantoku fix --root . --yes
 ```
 
