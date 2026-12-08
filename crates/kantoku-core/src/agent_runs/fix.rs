@@ -166,6 +166,8 @@ pub struct FixAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<ReportedCause>,
     pub worker_exit_code: Option<i32>,
+    /// 開発役の CLI がエラーとして出した文（返事の文とは別。無ければ空の文字列。Claude Code と Codex 以外は空）。
+    pub worker_error_text: String,
     pub changed_files: Vec<String>,
     pub passed: bool,
     /// 通らなかった理由（1 行）。
@@ -926,6 +928,7 @@ fn run_fix_inner(
             worker_summary: result.markers.summary.clone(),
             cause: script_stop::parse_cause(&result.stdout),
             worker_exit_code: result.exit_code,
+            worker_error_text: result.error_text.clone(),
             changed_files: changed.clone(),
             passed: false,
             reason: None,

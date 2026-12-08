@@ -125,6 +125,9 @@ pub struct ExecOutcome {
     pub duration_ms: u64,
     /// The CLI could not be launched at all (e.g. not installed).
     pub spawn_error: Option<String>,
+    /// CLI がエラーとして出した文（返事の文とは別。Claude Code と Codex 以外は空）。
+    #[serde(default)]
+    pub error_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +146,9 @@ pub struct WorkerRunResult {
     pub started_at: String,
     pub finished_at: String,
     pub markers: WorkerMarkers,
+    /// CLI がエラーとして出した文（返事の文とは別。Claude Code と Codex 以外は空）。
+    #[serde(default)]
+    pub error_text: String,
 }
 
 pub trait WorkerRunner: Send + Sync {
@@ -211,6 +217,7 @@ pub fn run_worker_with_logger(
         started_at,
         finished_at: Utc::now().to_rfc3339(),
         markers,
+        error_text: out.error_text,
     }
 }
 
@@ -255,6 +262,7 @@ fn execute_spec_streaming(
     let idle_timeout = (!timeout.is_zero()).then_some(timeout);
     match process::run_with_idle_timeout(spec, idle_timeout, heartbeat, &mut on_progress) {
         Ok(o) => {
+            let error_text = parser.error_text();
             let (final_stdout, trailing) = parser.finalize(&o.stdout);
             let took = Duration::from_millis(o.duration_ms);
             for ev in trailing {
@@ -282,6 +290,7 @@ fn execute_spec_streaming(
                 timed_out: o.timed_out,
                 duration_ms: o.duration_ms,
                 spawn_error: None,
+                error_text,
             }
         }
         Err(e) => ExecOutcome {
@@ -292,6 +301,7 @@ fn execute_spec_streaming(
             timed_out: false,
             duration_ms: 0,
             spawn_error: Some(e.to_string()),
+            error_text: String::new(),
         },
     }
 }
@@ -632,6 +642,7 @@ impl WorkerRunner for MockWorkerRunner {
             timed_out: false,
             duration_ms: 1,
             spawn_error: None,
+            error_text: String::new(),
         }
     }
 }

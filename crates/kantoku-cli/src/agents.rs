@@ -700,6 +700,7 @@ impl kantoku_core::workers::WorkerRunner for DryRunWorker {
             timed_out: false,
             duration_ms: 0,
             spawn_error: Some(format!("--dry-run では開発役を動かしません（{}）", task.workdir.display())),
+            error_text: String::new(),
         }
     }
 }
