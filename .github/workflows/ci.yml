@@ -250,7 +250,7 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-test-
 
-      - name: Test (cargo test -p kantoku-cli -p kantoku-core -p kantoku-judge)
+      - name: Test (cargo test --no-fail-fast -p kantoku-cli -p kantoku-core -p kantoku-judge)
         run: |
           set -o pipefail
           # Keep any daemon file a test might touch inside the runner's temp dir.
@@ -258,7 +258,8 @@ jobs:
           mkdir -p "$base/state"
           export KANTOKU_DB_PATH="$base/kantoku.db" KANTOKU_STATE_DIR="$base/state" KANTOKU_LAUNCHCTL=none
           log="$RUNNER_TEMP/test.log"
-          if ! cargo test -p kantoku-cli -p kantoku-core -p kantoku-judge 2>&1 | tee "$log"; then
+          # --no-fail-fast: run every test binary even after one fails, so a single run shows all failures.
+          if ! cargo test --no-fail-fast -p kantoku-cli -p kantoku-core -p kantoku-judge 2>&1 | tee "$log"; then
             echo "::error title=cargo test failed::$(grep -E 'FAILED|panicked|^error' "$log" | tail -n 30 | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS = "%0A" } { print }')"
             exit 1
           fi
