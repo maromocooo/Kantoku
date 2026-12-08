@@ -1361,26 +1361,26 @@ impl Run<'_> {
             }
             None => {
                 self.note(&format!(
-                    "{sid}/{}: 置いてある再実行用スクリプトが目印 {mark} を外す書き方なので走らせませんでした（記録は変えない。作り直しに強いモデルが要る）: {shown}",
+                    "{sid}/{}: 置いてある再実行用スクリプトが {mark} を外す書き方なので走らせませんでした（記録は変えない。作り直しに強いモデルが要る）: {shown}",
                     check.id
                 ));
                 let mut o = self.outcome(sid, check, CheckResult::NeedsModel, "none");
                 o.script = Some(rel.to_string());
                 o.summary = Some(format!(
-                    "再実行用スクリプトが目印 {mark} を外す書き方なので走らせなかった（記録は変えない。作り直しに強いモデルが要る）: {shown}"
+                    "再実行用スクリプトが {mark} を外す書き方なので走らせなかった（記録は変えない。作り直しに強いモデルが要る）: {shown}"
                 ));
                 o
             }
             Some(m) => {
                 self.note(&format!(
-                    "{sid}/{}: 置いてある再実行用スクリプトが目印 {mark} を外す書き方なので走らせず、強いモデル（{}）に作り直させています: {shown}",
+                    "{sid}/{}: 置いてある再実行用スクリプトが {mark} を外す書き方なので走らせず、強いモデル（{}）に作り直させています: {shown}",
                     check.id,
                     m.name()
                 ));
                 let prior = Prior {
                     feedback: lint::placed_mark_request(marks),
                     previous_script: Some(text),
-                    counted: vec![format!("置いてあった再実行用スクリプトが目印 {mark} を外す書き方だった（走らせなかった）: {shown}")],
+                    counted: vec![format!("置いてあった再実行用スクリプトが {mark} を外す書き方だった（走らせなかった）: {shown}")],
                 };
                 self.ask_strong_with(project, &m, StrongPurpose::Regenerate, sid, step_title, check, context, Some(prior))
             }

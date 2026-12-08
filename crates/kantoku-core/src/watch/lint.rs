@@ -31,7 +31,8 @@ pub enum LintKind {
     NonAsciiAfterVar,
     /// The script drops the agent mark (`DAIHON_AGENT`) or the inside-run
     /// mark (`GEKIDAN_INSIDE_RUN`): `unset`, `env -u`, an empty value, or
-    /// `env -i` (script-keep-mark r1, script-keep-inside-mark r1).
+    /// `env -i` that does not pass the mark on (script-keep-mark r1,
+    /// script-keep-inside-mark r1, script-env-i-keep-marks r1/r2).
     DropsAgentMark,
 }
 
@@ -41,8 +42,12 @@ pub struct LintIssue {
     pub kind: LintKind,
     /// 1-based line number (`None` when `bash -n` did not say).
     pub line: Option<usize>,
-    /// The offending line (or `bash -n`'s message for a syntax error).
+    /// The offending line (or `bash -n`'s message for a syntax error). Lines
+    /// joined by a trailing `\` are shown as one command.
     pub text: String,
+    /// The marks this finding drops (only for [`LintKind::DropsAgentMark`];
+    /// empty for the others).
+    pub marks: Vec<&'static str>,
 }
 
 impl LintIssue {
@@ -75,12 +80,12 @@ pub const INSIDE_RUN_MARK_VAR: &str = crate::workers::INSIDE_RUN_ENV;
 pub const MARK_VARS: [&str; 2] = [AGENT_MARK_VAR, INSIDE_RUN_MARK_VAR];
 
 /// The marks the findings drop, for messages (`目印 DAIHON_AGENT`,
-/// `中から呼ばれた印 GEKIDAN_INSIDE_RUN`, or both joined with `・`). A line
-/// that names neither (`env -i`) drops every mark; it is shown as the agent
-/// mark, as before.
+/// `中から呼ばれた印 GEKIDAN_INSIDE_RUN`, or both joined with `・`). Only the
+/// marks a finding actually drops are named: an `env -i` that passes one mark
+/// names the other one only (script-env-i-keep-marks r3).
 pub fn mark_label(issues: &[LintIssue]) -> String {
-    let inside = issues.iter().any(|i| i.text.contains(INSIDE_RUN_MARK_VAR));
-    let agent = issues.iter().any(|i| i.text.contains(AGENT_MARK_VAR) || !i.text.contains(INSIDE_RUN_MARK_VAR));
+    let inside = issues.iter().any(|i| i.marks.contains(&INSIDE_RUN_MARK_VAR));
+    let agent = issues.iter().any(|i| i.marks.contains(&AGENT_MARK_VAR));
     let mut parts = Vec::new();
     if agent {
         parts.push(format!("目印 {AGENT_MARK_VAR}"));
@@ -94,10 +99,13 @@ pub fn mark_label(issues: &[LintIssue]) -> String {
 /// The rule about the agent mark, given to the strong model whenever it
 /// writes a script (script-keep-mark r4) and with a rewrite request for a
 /// script that dropped the mark (r3).
-pub const AGENT_MARK_RULE: &str = "- 目印 `DAIHON_AGENT` を外したり空にしたりしない（`unset`・`env -u`・空の値・`env -i` を書かない）。目印の無いシェルが要るチェックは、目印があれば（`[ -n \"${DAIHON_AGENT:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
+pub const AGENT_MARK_RULE: &str = "- 目印 `DAIHON_AGENT` を外したり空にしたりしない（`unset`・`env -u`・空の値・印を渡さない `env -i` を書かない）。目印の無いシェルが要るチェックは、目印があれば（`[ -n \"${DAIHON_AGENT:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
 目印を外す書き方のスクリプトは使われず（置かれず、置いてあっても走らせない）、書き直しを頼まれる。空でない値を付ける書き方（`DAIHON_AGENT=outer-test …`）と、目印を調べるだけの書き方はかまわない。\n\
-- 中から呼ばれた印 `GEKIDAN_INSIDE_RUN` も外したり空にしたりしない（`unset`・`env -u`・空の値・`env -i` を書かない）。印の無いシェルが要るチェックは、印があれば（`[ -n \"${GEKIDAN_INSIDE_RUN:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
-この印を外す書き方も、目印と同じく使われず、書き直しを頼まれる。空でない値を付ける書き方（`GEKIDAN_INSIDE_RUN=kantoku-fix …`）と、印を調べるだけの書き方はかまわない。\n";
+- 中から呼ばれた印 `GEKIDAN_INSIDE_RUN` も外したり空にしたりしない（`unset`・`env -u`・空の値・印を渡さない `env -i` を書かない）。印の無いシェルが要るチェックは、印があれば（`[ -n \"${GEKIDAN_INSIDE_RUN:-}\" ]`）理由を 1 行出して終了コード 77 で終える。\
+この印を外す書き方も、目印と同じく使われず、書き直しを頼まれる。空でない値を付ける書き方（`GEKIDAN_INSIDE_RUN=kantoku-fix …`）と、印を調べるだけの書き方はかまわない。\n\
+- 環境を空にしたいとき（製品を環境変数の無いきれいな環境で試すときなど）は、`env -i PATH=\"$PATH\" DAIHON_AGENT=\"${DAIHON_AGENT-}\" GEKIDAN_INSIDE_RUN=\"${GEKIDAN_INSIDE_RUN-}\" <コマンド>` の形で書く（ほかに要る変数は足してよい）。\
+2 つの印を両方渡す `env -i` は外す書き方に数えない（片方しか渡さなければ、渡していない印を外す書き方として書き直しを頼まれる）。\
+perl の `%ENV` や bash の `exec -c` のような、検査から見えない書き方で環境を空にしない。\n";
 
 /// The findings that drop the agent mark.
 pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
@@ -108,22 +116,68 @@ pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
 /// `GEKIDAN_INSIDE_RUN` (r1; written below for `DAIHON_AGENT`): `unset DAIHON_AGENT`,
 /// `env -u DAIHON_AGENT` (`--unset`), an empty value (`DAIHON_AGENT=`,
 /// `DAIHON_AGENT=""`, `DAIHON_AGENT=''`, before a command, alone, or after
-/// `export`), and `env -i` (`--ignore-environment`, `env -`). A non-empty
-/// value (`DAIHON_AGENT=outer-test …`) and only reading the mark
+/// `export`), and `env -i` (`--ignore-environment`, `env -`) unless the same
+/// `env` passes the mark on with a non-empty value before the command it runs
+/// (`env -i PATH="$PATH" DAIHON_AGENT="${DAIHON_AGENT-}" …`,
+/// script-env-i-keep-marks r1/r2). A non-empty value
+/// (`DAIHON_AGENT=outer-test …`) and only reading the mark
 /// (`[ -n "${DAIHON_AGENT:-}" ]`) are fine (r2). Whole-line comments and what
-/// follows a `#` word are skipped. This is the only check run on a script
-/// that is already placed, before it runs (r5).
+/// follows a `#` word are skipped. Lines continued with a trailing `\` are
+/// read as one command (script-env-i-keep-marks r4); the finding points at its
+/// first line. This is the only check run on a script that is already placed,
+/// before it runs (r5).
 pub fn agent_mark_issues(text: &str) -> Vec<LintIssue> {
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim_start().starts_with('#') {
-            continue;
-        }
-        if drops_agent_mark(line) {
-            out.push(LintIssue { kind: LintKind::DropsAgentMark, line: Some(i + 1), text: line.trim().to_string() });
+    for (start, line) in logical_lines(text) {
+        let marks = dropped_marks(&line);
+        if !marks.is_empty() {
+            out.push(LintIssue { kind: LintKind::DropsAgentMark, line: Some(start), text: line.trim().to_string(), marks });
         }
     }
     out
+}
+
+/// The lines of `text` with whole-line comments left out and lines ending in
+/// an unescaped `\` joined to the next one (the `\` and the line break
+/// become one space). Each comes with its 1-based first line number. A `\` on
+/// the last line, or before a comment line, joins nothing: the line is read on
+/// its own (so an `env -i` there is still found).
+fn logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut cur: Option<(usize, String)> = None;
+    for (i, line) in text.lines().enumerate() {
+        let is_comment = line.trim_start().starts_with('#');
+        if is_comment {
+            // A comment does not continue a command: read what came before on its own.
+            if let Some(c) = cur.take() {
+                out.push(c);
+            }
+            continue;
+        }
+        let (body, continues) = match continued(line) {
+            Some(b) => (b, true),
+            None => (line, false),
+        };
+        let entry = cur.get_or_insert_with(|| (i + 1, String::new()));
+        if !entry.1.is_empty() {
+            entry.1.push(' ');
+        }
+        entry.1.push_str(if entry.1.is_empty() { body } else { body.trim_start() });
+        if !continues {
+            out.extend(cur.take());
+        }
+    }
+    out.extend(cur.take());
+    out
+}
+
+/// The line without its trailing `\` when it ends in an odd number of them
+/// (an escaped line break), otherwise `None`.
+fn continued(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end_matches([' ', '\t']);
+    let n = trimmed.chars().rev().take_while(|&c| c == '\\').count();
+    // Only a backslash right at the end of the line escapes the line break.
+    (n % 2 == 1 && trimmed.len() == line.len()).then(|| &trimmed[..trimmed.len() - 1])
 }
 
 /// One word of a shell line, or the end of a command (`;`, `&`, `|`, `(`,
@@ -166,12 +220,17 @@ fn unquoted(w: &str) -> &str {
     w.trim_matches(['"', '\'', '\\'])
 }
 
+/// The marks a command line drops, in the order of [`MARK_VARS`].
+fn dropped_marks(line: &str) -> Vec<&'static str> {
+    // `env -i` can drop a mark the line does not name, so a line with `env`
+    // is checked for every mark.
+    let has_env = line.contains("env");
+    MARK_VARS.iter().copied().filter(|m| (has_env || line.contains(m)) && drops_mark(line, m)).collect()
+}
+
+#[cfg(test)]
 fn drops_agent_mark(line: &str) -> bool {
-    if line.contains("env") {
-        // `env -i` drops every mark at once; check it (and each mark) once per mark.
-        return MARK_VARS.iter().any(|m| drops_mark(line, m));
-    }
-    MARK_VARS.iter().any(|m| line.contains(m) && drops_mark(line, m))
+    !dropped_marks(line).is_empty()
 }
 
 fn drops_mark(line: &str, mark: &str) -> bool {
@@ -180,12 +239,13 @@ fn drops_mark(line: &str, mark: &str) -> bool {
         Some(Tok::Word(w)) => Some(w.as_str()),
         _ => None,
     };
-    let empty_assignment = |w: &str| {
+    // The value of `mark=…` in a word (quotes around the word or the value
+    // are left out); `None` when the word is not an assignment to the mark.
+    let assigned = |w: &str| -> Option<String> {
         let w = w.trim_start_matches(['"', '\'']);
-        w.strip_prefix(mark)
-            .and_then(|rest| rest.strip_prefix('='))
-            .is_some_and(|v| v.is_empty() || v == "\"\"" || v == "''")
+        w.strip_prefix(mark).and_then(|rest| rest.strip_prefix('=')).map(|v| v.trim_matches(['"', '\'']).to_string())
     };
+    let empty_assignment = |w: &str| assigned(w).is_some_and(|v| v.is_empty());
     for i in 0..toks.len() {
         let Some(w) = word(i) else { continue };
         if empty_assignment(w) {
@@ -202,12 +262,23 @@ fn drops_mark(line: &str, mark: &str) -> bool {
                 j += 1;
             }
         } else if cmd == "env" {
-            // The options and assignments before the command env runs.
+            // The options and assignments before the command env runs. An
+            // `env -i` drops the mark unless it is passed on there with a
+            // non-empty value (script-env-i-keep-marks r1/r2).
+            let mut clears = false;
+            let mut passes = false;
             let mut j = i + 1;
             while let Some(arg) = word(j) {
                 let a = unquoted(arg);
                 if a == "-" || a == "-i" || a == "--ignore-environment" {
-                    return true;
+                    clears = true;
+                    j += 1;
+                    continue;
+                }
+                if assigned(arg).is_some_and(|v| !v.is_empty()) {
+                    passes = true;
+                    j += 1;
+                    continue;
                 }
                 if a == "-u" || a == "--unset" {
                     if word(j + 1).map(unquoted) == Some(mark) {
@@ -223,7 +294,7 @@ fn drops_mark(line: &str, mark: &str) -> bool {
                     // A cluster of short options (`-iv`, `-uDAIHON_AGENT`).
                     for (k, c) in short.char_indices() {
                         match c {
-                            'i' => return true,
+                            'i' => clears = true,
                             'u' => {
                                 let rest = &short[k + 1..];
                                 if rest == mark {
@@ -246,6 +317,9 @@ fn drops_mark(line: &str, mark: &str) -> bool {
                     continue;
                 }
                 break;
+            }
+            if clears && !passes {
+                return true;
             }
         }
     }
@@ -456,13 +530,14 @@ fn syntax_issues(text: &str, scratch: &Path) -> Vec<LintIssue> {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| LintIssue { kind: LintKind::Syntax, line: syntax_line(l), text: l.to_string() })
+        .map(|l| LintIssue { kind: LintKind::Syntax, line: syntax_line(l), text: l.to_string(), marks: Vec::new() })
         .collect();
     if issues.is_empty() {
         issues.push(LintIssue {
             kind: LintKind::Syntax,
             line: None,
             text: format!("bash -n が終了コード {} で終わった", out.status.code().unwrap_or(-1)),
+            marks: Vec::new(),
         });
     }
     issues
@@ -484,7 +559,7 @@ pub fn non_ascii_after_var(text: &str) -> Vec<LintIssue> {
             continue;
         }
         if has_non_ascii_after_var(line) {
-            out.push(LintIssue { kind: LintKind::NonAsciiAfterVar, line: Some(i + 1), text: line.trim().to_string() });
+            out.push(LintIssue { kind: LintKind::NonAsciiAfterVar, line: Some(i + 1), text: line.trim().to_string(), marks: Vec::new() });
         }
     }
     out
@@ -697,6 +772,82 @@ mod tests {
         }
         assert!(AGENT_MARK_RULE.lines().any(|l| l.contains(m) && l.contains("77")));
         assert!(STYLE_RULE.contains(m));
+    }
+
+    #[test]
+    fn env_i_that_passes_both_marks_is_fine() {
+        let (a, r, d) = (AGENT_MARK_VAR, INSIDE_RUN_MARK_VAR, '$');
+        let ei = "env -i";
+        let ka = format!("{a}=\"{d}{{{a}-}}\"");
+        let ki = format!("{r}=\"{d}{{{r}-}}\"");
+        let p = format!("PATH=\"{d}{{PATH}}\"");
+        let good = [
+            format!("{ei} {p} {ka} {ki} true"),
+            format!("env --ignore-environment {p} {a}={d}{{{a}:-}} {r}=\"{d}{r}\" true"),
+            format!("env - {p} {a}=outer-test {ki} true"),
+            format!("/usr/bin/env -i {a}={d}{{{a}}} {r}='x' bin/greet"),
+            format!("out=\"{d}({ei} {p} {ka} {ki} true)\""),
+        ];
+        for g in &good {
+            assert!(dropped_marks(g).is_empty(), "should pass: {g}");
+        }
+        let cases: [(String, Vec<&str>); 6] = [
+            (format!("{ei} {p} {ka} true"), vec![r]),
+            (format!("{ei} {p} {ki} true"), vec![a]),
+            (format!("{ei} {p} {a}= {ki} true"), vec![a]),
+            (format!("{ei} {p} {a}=\"\" {ki} true"), vec![a]),
+            (format!("{ei} {p} true"), vec![a, r]),
+            (format!("{ei} {p} {ka} {ki} true; {ei} true"), vec![a, r]),
+        ];
+        for (line, want) in &cases {
+            assert_eq!(&dropped_marks(line), want, "{line}");
+        }
+        // The mark after the command env runs is not passed to it.
+        assert_eq!(dropped_marks(&format!("{ei} true {ka} {ki}")), vec![a, r]);
+        // The label names only the missing mark.
+        let issues = agent_mark_issues(&format!("{ei} {p} {ka} true\n"));
+        assert_eq!(mark_label(&issues), format!("中から呼ばれた印 {r}"));
+        let issues = agent_mark_issues(&format!("{ei} {p} {ki} true\n"));
+        assert_eq!(mark_label(&issues), format!("目印 {a}"));
+        assert!(issues[0].render().contains(&format!("目印 {a} を外す書き方")), "{}", issues[0].render());
+        let issues = agent_mark_issues(&format!("{ei} {p} true\n"));
+        assert_eq!(mark_label(&issues), format!("目印 {a}・中から呼ばれた印 {r}"));
+    }
+
+    #[test]
+    fn continued_lines_are_read_as_one_command() {
+        let (a, r, d) = (AGENT_MARK_VAR, INSIDE_RUN_MARK_VAR, '$');
+        let ka = format!("{a}=\"{d}{{{a}-}}\"");
+        let ki = format!("{r}=\"{d}{{{r}-}}\"");
+        let both = format!("set -euo pipefail\nenv -i PATH=\"{d}{{PATH}}\" \\\n  {ka} \\\n  {ki} true\necho ok\n");
+        assert!(agent_mark_issues(&both).is_empty(), "{both}");
+        let one = format!("set -e\nenv -i PATH=\"{d}{{PATH}}\" \\\n  {ka} true\necho ok\n");
+        let issues = agent_mark_issues(&one);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].line, Some(2));
+        assert_eq!(issues[0].marks, vec![r]);
+        // A backslash followed by a space does not continue the line.
+        let spaced = format!("env -i PATH=x \\ \n  {ka} {ki} true\n");
+        assert_eq!(agent_mark_issues(&spaced).len(), 1);
+        // A trailing backslash on the last line, or before a comment, joins nothing.
+        assert_eq!(agent_mark_issues("env -i true \\").len(), 1);
+        let comment = format!("env -i PATH=x \\\n# {ka} {ki}\ntrue\n");
+        assert_eq!(agent_mark_issues(&comment).len(), 1);
+        // An escaped backslash at the end does not continue either.
+        assert_eq!(logical_lines("echo a \\\\\necho b\n").len(), 2);
+    }
+
+    #[test]
+    fn the_rule_shows_the_env_i_form_and_forbids_hidden_ways() {
+        let lines: Vec<&str> = AGENT_MARK_RULE.lines().collect();
+        assert!(lines.iter().any(|l| l.contains("env -i")
+            && l.contains("DAIHON_AGENT=\"${DAIHON_AGENT-}\"")
+            && l.contains("GEKIDAN_INSIDE_RUN=\"${GEKIDAN_INSIDE_RUN-}\"")));
+        assert!(lines.iter().any(|l| l.contains("perl") && l.contains("exec -c")));
+        assert!(!AGENT_MARK_RULE.contains("空の値・`env -i` を書かない"));
+        // The form shown in the rule passes the check.
+        let form = "env -i PATH=\"$PATH\" DAIHON_AGENT=\"${DAIHON_AGENT-}\" GEKIDAN_INSIDE_RUN=\"${GEKIDAN_INSIDE_RUN-}\" bin/greet";
+        assert!(agent_mark_issues(form).is_empty());
     }
 
     #[test]
