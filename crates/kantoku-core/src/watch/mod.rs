@@ -28,6 +28,7 @@ pub mod inproc;
 pub mod limits;
 pub mod lint;
 pub mod lock;
+pub mod originals;
 pub mod repair;
 pub mod rerun_only;
 pub mod runner;

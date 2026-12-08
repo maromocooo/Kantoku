@@ -275,6 +275,8 @@ struct Run<'a> {
     repairs: RepairMemory,
     /// Time limits of the scripts (per script, and of each run before placing).
     limits: ScriptLimits,
+    /// 原本の場所の指紋（見張りの始めに取る）。「通った」の記録の根拠に残す（[`super::originals`]）。
+    originals: Option<serde_json::Value>,
 }
 
 /// Small per-repository memory of the runner (`.kantoku/watch/verify.json`).
@@ -317,7 +319,10 @@ impl CoreWatchRunner {
         if let Some(t) = self.script_timeout {
             limits.per_script = t;
         }
+        // 原本の場所の指紋は、チェックが使う写しを作った直後に取る（チェックが確かめたときの中身）。
+        let originals = super::originals::stamp(req.root);
         let mut run = Run {
+            originals,
             limits,
             runner: self,
             root: req.root,
@@ -745,7 +750,14 @@ impl Run<'_> {
         judge_or_unknown(self.judge.as_ref(), q)
     }
 
-    fn record(&self, project: &mut Project, sid: &str, check: &Check, rec: CheckRecord, o: &mut CheckOutcome) -> bool {
+    fn record(&self, project: &mut Project, sid: &str, check: &Check, mut rec: CheckRecord, o: &mut CheckOutcome) -> bool {
+        // 「通った」には、そのときの原本の場所の指紋を残す。原本の場所が変わったら、
+        // `daihon status` とページが見張りを待たずに検証待ちと出せるように。
+        if rec.state == RecordState::Passed {
+            if let Some(v) = &self.originals {
+                rec.evidence.extra.insert(super::originals::EVIDENCE_KEY.to_string(), v.clone());
+            }
+        }
         match project.record_check_redacted(sid, &check.id, rec) {
             Ok(()) => {
                 // 同じ記録を写しの中にも入れる。あとから写しの中で走るチェックが、

@@ -26,6 +26,8 @@ ureq = { version = "2", features = ["json"] }
 # parser of its own.
 daihon-core = { git = "https://github.com/maromocooo/Daihon", rev = "d6348aa61dd810e1992947e3ac4d7d2ec1374666" }
 kantoku-judge = { path = "../kantoku-judge" }
+# 原本の場所の指紋（記録の根拠の `evidence.originals`）。
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
