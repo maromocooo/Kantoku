@@ -625,7 +625,7 @@ dependencies = [
 [[package]]
 name = "daihon-core"
 version = "0.2.0"
-source = "git+https://github.com/maromocooo/Daihon?rev=d6348aa61dd810e1992947e3ac4d7d2ec1374666#d6348aa61dd810e1992947e3ac4d7d2ec1374666"
+source = "git+https://github.com/maromocooo/Daihon?rev=bed8a4ac31628404c6d0a03a1b9160e5cfc63238#bed8a4ac31628404c6d0a03a1b9160e5cfc63238"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1961,7 +1961,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
