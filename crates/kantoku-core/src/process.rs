@@ -650,19 +650,47 @@ fn run_with_policy(
     })
 }
 
+/// The OS `kill(2)` call, used directly so the answer does not depend on
+/// which external `kill` program comes first on `PATH` (procps, BusyBox and
+/// the BSD one read their arguments differently).
+#[cfg(unix)]
+mod os {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    /// `SIGKILL` is 9 on every Unix Kantoku runs on (Linux, macOS, the BSDs).
+    pub const SIGKILL: i32 = 9;
+    /// `EPERM` is 1 on Linux, macOS and the BSDs.
+    const EPERM: i32 = 1;
+
+    /// Send `sig` to the process group `pgid` (`kill(-pgid, sig)`).
+    /// `Ok(())` when at least one process got it (or exists but is not ours:
+    /// `EPERM`), `Err(())` otherwise (`ESRCH`: no such group).
+    pub fn signal_group(pgid: u32, sig: i32) -> Result<(), ()> {
+        let Ok(pgid) = i32::try_from(pgid) else { return Err(()) };
+        if pgid <= 1 {
+            // Never signal "every process" (-1) or our own group (0).
+            return Err(());
+        }
+        // SAFETY: kill(2) takes two integers and touches no memory of ours.
+        let rc = unsafe { kill(-pgid, sig) };
+        if rc == 0 {
+            return Ok(());
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(EPERM) => Ok(()),
+            _ => Err(()),
+        }
+    }
+}
+
 /// Whether any process of the group `pgid` is still there (the leader has
-/// already been reaped).
+/// already been reaped). Asks the OS directly with signal 0.
 fn group_alive(pgid: u32) -> bool {
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .arg("-0")
-            .arg(format!("-{pgid}"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        os::signal_group(pgid, 0).is_ok()
     }
     #[cfg(not(unix))]
     {
@@ -674,12 +702,7 @@ fn group_alive(pgid: u32) -> bool {
 fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{pid}"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = os::signal_group(pid, os::SIGKILL);
     }
     #[cfg(not(unix))]
     {
