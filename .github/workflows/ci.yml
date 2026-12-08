@@ -221,6 +221,48 @@ jobs:
           done
           kill -9 "$pid" || true
 
+  # Runs the tests of the three CLI crates on Linux. A failing test fails this job.
+  # The desktop app (`src-tauri`) is not tested here: it needs GUI system libraries.
+  test-linux:
+    name: test the CLI crates on Linux (kantoku-cli, kantoku-core, kantoku-judge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out Kantoku
+        uses: actions/checkout@v7
+
+      - name: Set up Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and git deps
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-test-
+
+      - name: Test (cargo test -p kantoku-cli -p kantoku-core -p kantoku-judge)
+        run: |
+          set -o pipefail
+          # Keep any daemon file a test might touch inside the runner's temp dir.
+          base="$RUNNER_TEMP/kantoku-test"
+          mkdir -p "$base/state"
+          export KANTOKU_DB_PATH="$base/kantoku.db" KANTOKU_STATE_DIR="$base/state" KANTOKU_LAUNCHCTL=none
+          log="$RUNNER_TEMP/test.log"
+          if ! cargo test -p kantoku-cli -p kantoku-core -p kantoku-judge 2>&1 | tee "$log"; then
+            echo "::error title=cargo test failed::$(grep -E 'FAILED|panicked|^error' "$log" | tail -n 30 | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | awk 'BEGIN { ORS = "%0A" } { print }')"
+            exit 1
+          fi
+
   # Keeps the declared `rust-version = "1.89"` of the CLI crates true: build them with Rust 1.89.
   # The desktop app (`src-tauri`, rust-version 1.90) is not built here.
   msrv:
