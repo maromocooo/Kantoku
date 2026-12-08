@@ -21,6 +21,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
+toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 # The one parser of the Daihon script format (v1 and v2). Kantoku keeps no
 # parser of its own.

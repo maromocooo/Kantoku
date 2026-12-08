@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use super::{marker_value, marker_values, next_finding_id, one_line, run_failure, save_transcript, script_changes};
 use crate::notice::{self, spikes, FileSink, Ledger, Notice, NoticeKind, SendOutcome};
+use super::spike_commit::{self, SpikeCommit, SpikeWrites};
 use crate::redact::RedactedWrites;
 use crate::workers::{run_worker, WorkerRunner, WorkerTask};
 
@@ -76,6 +77,9 @@ pub struct SpikeRunReport {
     pub transcript: Option<String>,
     pub next: Vec<String>,
     pub notes: Vec<String>,
+    /// 結果を記録したあとの commit（`.daihon.toml` の `[commit] spikes`。[`super::spike_commit`]）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<SpikeCommit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -404,6 +408,18 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
             ));
         }
     }
+    // 設定で有効なら、Kantoku が書いたもの（結果・発見・試作の箱）だけをその場で commit する。
+    let result_value = serde_json::to_value(verdict).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let commit = spike_commit::commit_spike(
+        root,
+        &SpikeWrites {
+            spike: spike.clone(),
+            result: result_value,
+            state_file: state_file.clone(),
+            finding_file: finding.as_ref().map(|id| format!("{}/findings/{id}.json", project.script.state_dir())),
+            box_dir: box_rel.clone(),
+        },
+    );
     Ok(SpikeRunResult::Recorded(Box::new(SpikeRunReport {
         spike,
         question: def.question.clone(),
@@ -420,6 +436,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
         transcript,
         next,
         notes,
+        commit: Some(commit),
     })))
 }
 
@@ -465,6 +482,9 @@ impl SpikeRunReport {
         }
         for n in &self.next {
             o.push_str(&format!("  次: {n}\n"));
+        }
+        if let Some(c) = &self.commit {
+            o.push_str(&c.render_text());
         }
         o
     }
