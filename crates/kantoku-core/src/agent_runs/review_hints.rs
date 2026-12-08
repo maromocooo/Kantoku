@@ -630,8 +630,9 @@ mod tests {
             history,
             foundation_confirmed: None,
             spikes: vec![],
+            changed_originals: vec![],
         };
-        let at = |s: &str| parse_at(s).unwrap();
+        let at =|s: &str| parse_at(s).unwrap();
         // いまの記録だけ。
         let c = view(rec(Some("2026-12-02T01:20:00+09:00"), "h2"), vec![]);
         assert_eq!(first_current_record_at(&c), Some(at("2026-12-02T01:20:00+09:00")));
