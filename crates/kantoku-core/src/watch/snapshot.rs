@@ -20,9 +20,13 @@
 //! How (git): the copy is `git clone --shared --no-checkout` of the working
 //! folder's repository, reset to its `HEAD`, with every tracked and untracked
 //! (not ignored) file copied over from the working folder; nested repositories
-//! (submodules) are copied the same way. Ignored entries (`node_modules/`,
-//! tool folders…) are not copied: the copy has a symbolic link to the working
-//! folder's entry instead (they are never read while copying). A Cargo build
+//! (submodules) are copied the same way. Of the ignored entries, only the
+//! build folders ([`BUILD_DIRS`]: `target/`, `node_modules/`, `.tools/`, at
+//! any depth) are brought into the copy, as a symbolic link to the working
+//! folder's entry (they are never read while copying). Every other ignored
+//! entry (`.tmp/`, `out/`, logs…) is not in the copy at all: what the run
+//! writes there in the copy stays in the copy and never appears in the
+//! working folder. A Cargo build
 //! folder (an ignored folder with cargo's `CACHEDIR.TAG`, such as `target/`) is
 //! cloned copy-on-write instead (`cp -c` on APFS, `cp --reflink=always` on
 //! btrfs / XFS…): what the working folder already built is used in the copy
@@ -33,8 +37,9 @@
 //! Where cloning is not possible, or with `KANTOKU_SNAPSHOT_BUILD=link`, the
 //! build folder is linked like the others (as before).
 //! Nothing is added to the working folder's repository (no worktree, no
-//! branch). Without git, the folder is walked and copied (heavy build folders
-//! are linked, Cargo build folders cloned as above).
+//! branch). Without git, the folder is walked and copied (build folders are
+//! linked, Cargo build folders cloned as above; `.tmp/`, `.worktrees/`,
+//! `.git/` and `.daihon/` are left out).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -61,8 +66,13 @@ pub const SNAPSHOT_BUILD_ENV: &str = "KANTOKU_SNAPSHOT_BUILD";
 const MAX_DEPTH: usize = 8;
 /// Files copied at most from a folder that is not a git repository.
 const MAX_WALK_FILES: usize = 50_000;
-/// Top-level names linked (not copied) when walking a folder without git.
-const LINKED_WITHOUT_GIT: &[&str] = &[".git", "target", "node_modules", ".daihon", ".tmp", ".tools", ".worktrees"];
+/// The ignored folders brought into the copy (linked, or cloned when a Cargo
+/// build folder): what is slow to rebuild and heavy to copy. Matched by name
+/// at any depth (`web/node_modules/` too). Other ignored entries are not in
+/// the copy.
+pub const BUILD_DIRS: &[&str] = &["target", "node_modules", ".tools"];
+/// Top-level names left out when walking a folder without git.
+const SKIPPED_WITHOUT_GIT: &[&str] = &[".git", ".daihon", ".tmp", ".worktrees"];
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 /// The copies this process is using (the redactor turns them into `.` too).
@@ -363,7 +373,8 @@ fn copy_git(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
 }
 
 /// Copy the tracked and untracked (not ignored) files git lists in `src`, and
-/// link the ignored entries. Returns the linked entries (relative paths).
+/// bring in the ignored build folders ([`BUILD_DIRS`]); other ignored entries
+/// are left out. Returns the brought-in entries (relative paths).
 fn copy_listed(src: &Path, dst: &Path, depth: usize) -> Result<Vec<String>, String> {
     let listed: BTreeSet<String> =
         git_list(src, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?.into_iter().collect();
@@ -378,7 +389,7 @@ fn copy_listed(src: &Path, dst: &Path, depth: usize) -> Result<Vec<String>, Stri
     let mut linked = Vec::new();
     for rel in ignored {
         let rel = rel.trim_end_matches('/');
-        if rel.is_empty() || skipped(rel) {
+        if rel.is_empty() || skipped(rel) || !in_build_dir(rel) {
             continue;
         }
         let target = dst.join(rel);
@@ -389,6 +400,11 @@ fn copy_listed(src: &Path, dst: &Path, depth: usize) -> Result<Vec<String>, Stri
         linked.push(rel.to_string());
     }
     Ok(linked)
+}
+
+/// Whether an ignored entry is (inside) a build folder brought into the copy.
+fn in_build_dir(rel: &str) -> bool {
+    Path::new(rel).components().any(|c| BUILD_DIRS.contains(&c.as_os_str().to_string_lossy().as_ref()))
 }
 
 /// Never copied nor linked: the working folder's own Kantoku state and git folder.
@@ -424,12 +440,12 @@ fn copy_walk(src: &Path, dst: &Path, top: bool, count: &mut usize) -> Result<(),
     let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if top && name == super::STATE_DIR_NAME {
+        if top && (name == super::STATE_DIR_NAME || SKIPPED_WITHOUT_GIT.contains(&name.as_str())) {
             continue;
         }
         let (s, d) = (entry.path(), dst.join(&name));
         let Ok(ft) = entry.file_type() else { continue };
-        if top && LINKED_WITHOUT_GIT.contains(&name.as_str()) {
+        if top && BUILD_DIRS.contains(&name.as_str()) {
             link_or_clone(&s, &d)?;
         } else if ft.is_symlink() {
             let to = std::fs::read_link(&s).map_err(|e| format!("{}: {e}", s.display()))?;
@@ -590,7 +606,7 @@ mod tests {
         let root = repo.path();
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         std::fs::write(root.join("gone.txt"), "x\n").unwrap();
-        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\nnode_modules/\n").unwrap();
         git(root, &["init", "-q"]);
         git(root, &["add", "-A"]);
         git(root, &["commit", "-qm", "base"]);
@@ -599,6 +615,8 @@ mod tests {
         std::fs::remove_file(root.join("gone.txt")).unwrap();
         std::fs::create_dir_all(root.join("build")).unwrap();
         std::fs::write(root.join("build/out"), "bin").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::write(root.join("node_modules/pkg/index.js"), "1").unwrap();
         std::fs::create_dir_all(root.join(".kantoku")).unwrap();
         std::fs::write(root.join(".kantoku/secret"), "no").unwrap();
 
@@ -607,11 +625,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(s.join("a.txt")).unwrap(), "two\n");
         assert_eq!(std::fs::read_to_string(s.join("new.txt")).unwrap(), "new\n");
         assert!(!s.join("gone.txt").exists());
-        assert!(s.join("build").symlink_metadata().unwrap().file_type().is_symlink());
+        // A build folder is linked; another ignored folder is not in the copy.
+        assert!(s.join("node_modules").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(s.join("build").symlink_metadata().is_err(), "an ignored folder that is not a build folder is left out");
         assert!(!s.join(".kantoku/secret").exists());
         let status = git(&s, &["status", "--porcelain"]);
         assert!(status.contains(" M a.txt") && status.contains("?? new.txt") && status.contains(" D gone.txt"), "{status}");
-        assert!(!status.contains(".kantoku") && !status.contains("build"), "{status}");
+        assert!(!status.contains(".kantoku") && !status.contains("build") && !status.contains("node_modules"), "{status}");
+        // What the run writes to a left-out ignored folder stays in the copy.
+        std::fs::create_dir_all(s.join("build")).unwrap();
+        std::fs::write(s.join("build/from-copy"), "copy").unwrap();
+        assert!(!root.join("build/from-copy").exists());
         // Changing the working folder does not change the copy.
         std::fs::write(root.join("a.txt"), "three\n").unwrap();
         assert_eq!(std::fs::read_to_string(s.join("a.txt")).unwrap(), "two\n");
@@ -622,7 +646,8 @@ mod tests {
         drop(snap);
         assert!(!s.exists());
         assert!(list(base.path()).is_empty());
-        assert!(root.join("build/out").exists(), "the linked folder is not removed");
+        assert!(root.join("node_modules/pkg/index.js").exists(), "the linked folder is not removed");
+        assert!(root.join("build/out").exists());
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0, "nothing left in the base");
     }
 
@@ -631,7 +656,9 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
-        std::fs::write(root.join(".gitignore"), "target/\nbuild/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\nbuild/\nnode_modules/\n").unwrap();
+        std::fs::create_dir_all(root.join("web/node_modules")).unwrap();
+        std::fs::write(root.join("web/node_modules/m.js"), "1").unwrap();
         std::fs::write(root.join("a.txt"), "a\n").unwrap();
         git(root, &["init", "-q"]);
         git(root, &["add", "-A"]);
@@ -646,8 +673,10 @@ mod tests {
         let s = snap.path().to_path_buf();
         // What the working folder built is there in the copy.
         assert_eq!(std::fs::read_to_string(s.join("target/release/app")).unwrap(), "built in the working folder");
-        // A folder that is not a Cargo build folder is still linked.
-        assert!(s.join("build").symlink_metadata().unwrap().file_type().is_symlink());
+        // A build folder that is not a Cargo build folder is still linked (at any depth),
+        // and an ignored folder that is not a build folder is not in the copy.
+        assert!(s.join("web/node_modules").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(s.join("build").symlink_metadata().is_err());
         let status = git(&s, &["status", "--porcelain"]);
         assert!(!status.contains("target") && !status.contains("build"), "{status}");
         let cloned = !s.join("target").symlink_metadata().unwrap().file_type().is_symlink();
