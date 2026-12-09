@@ -325,7 +325,10 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
     let merge = if a.dry_run && matches!(r, FixOutcome::NothingFailing { .. } | FixOutcome::PendingLeft { .. }) {
         None
     } else {
-        recheck::judge_merge_with_tools(&root, &r, &baseline, recheck_runner, &progress, &|| {
+        // 開発役を呼ぶ前に確かめた見張りで確かめられなかったチェックも、締めの一覧に出す
+        // （置かれなかったので確かめられなかったものは、判定の行と次の一手で言い分ける）。
+        let earlier = pending.as_ref().map(|p| p.loop_unverified.clone()).unwrap_or_default();
+        recheck::judge_merge_full(&root, &r, &earlier, &baseline, recheck_runner, &progress, &|| {
             // 判定のための見張り直しの前に、道具の実行ファイルをいまのソースと中身で比べる
             // （ソースがこのリポジトリのルートの中にある道具だけ）。
             crate::build_info::tool_checks(&root)
@@ -334,10 +337,6 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
     // merge してよいのに commit していない変更が残っていたら、判定の直前に次の一手を出す。
     let merge = merge.map(|mut m| {
         m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(&root);
-        // 開発役を呼ぶ前に確かめた見張りで確かめられなかったチェックも、締めの一覧に出す。
-        if let Some(p) = &pending {
-            m.add_earlier_unverified(&root, &p.loop_unverified);
-        }
         // 担当のシナリオが決まっていれば、読む人への手がかりを足す（判定は変えない）。
         if let Some(sc) = fix_scenario(&r) {
             if let Ok(p) = kantoku_core::notice::open_project(&root) {
@@ -370,7 +369,15 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
         if let Some(p) = &pending {
             let _ = write!(out, "{}", p.render_text());
         }
-        print_fix(&r, &root, out);
+        match (&r, &pending) {
+            (FixOutcome::PendingLeft { scenario, .. }, Some(p)) if p.only_unplaced_left() => {
+                let _ = writeln!(
+                    out,
+                    "{scenario}: 開発役は呼んでいません（再実行用スクリプトが置かれなかったので、製品を直しても確かめられない）"
+                );
+            }
+            _ => print_fix(&r, &root, out),
+        }
         // 判定の行と次の一手の行より前に、動いたリポジトリごとに 1 行ずつ出す。
         for g in &git_moves {
             let _ = writeln!(out, "{}", g.render_line());
