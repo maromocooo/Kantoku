@@ -230,7 +230,7 @@ fn developer_role(a: &FixArgs) -> Result<AgentRole, Failure> {
     }
 }
 
-pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
+pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
     if a.queue {
         let project = kantoku_core::notice::open_project(&root)?;
@@ -270,6 +270,10 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, _err: &m
     }
     if let Some(prev) = &a.rejudge {
         return run_rejudge(a, &root, prev, deps, out);
+    }
+    // Sakka が台本を書いている最中なら、断らずに、始める前に注意を 1 行だけ出す（印には触らない）。
+    if let Some(w) = kantoku_core::sakka_writing::live(&root) {
+        let _ = writeln!(err, "{}", w.warning_line());
     }
     let opts = FixOptions {
         scenario: a.scenario.clone(),
