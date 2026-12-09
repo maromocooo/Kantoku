@@ -109,14 +109,47 @@ impl PendingReport {
                 ));
             }
         }
-        if !self.unverified.is_empty() {
+        let unplaced = self.unplaced();
+        for u in &unplaced {
+            // 置かれなかったものは「検証待ち」とも「落ちた」とも言わない。
+            o.push_str(&format!(
+                "{}: {}（{}{}）\n",
+                u.check,
+                super::recheck::UNVERIFIED_JA,
+                super::recheck::UNPLACED_JA,
+                u.draft.as_deref().map(|p| format!("。残した下書き: {p} ")).unwrap_or_default()
+            ));
+        }
+        let rest: Vec<String> = self
+            .unverified
+            .iter()
+            .map(|c| format!("{sc}/{c}"))
+            .filter(|id| !unplaced.iter().any(|u| &u.check == id))
+            .collect();
+        if !rest.is_empty() {
             o.push_str(&format!(
                 "検証待ちのチェックが確かめられないまま残っています{}: {}\n",
                 self.reason.as_deref().map(|r| format!("（{r}）")).unwrap_or_default(),
-                self.unverified.iter().map(|c| format!("{sc}/{c}")).collect::<Vec<_>>().join(", ")
+                rest.join(", ")
             ));
         }
         o
+    }
+
+    /// 確かめられずに残ったチェックのうち、再実行用スクリプトが置かれなかったので確かめられなかったもの。
+    pub fn unplaced(&self) -> Vec<&super::recheck::UnverifiedCheck> {
+        self.loop_unverified
+            .iter()
+            .filter(|u| {
+                u.unplaced
+                    && u.check.split_once('/').is_some_and(|(s, c)| s == self.scenario && self.unverified.iter().any(|x| x == c))
+            })
+            .collect()
+    }
+
+    /// 確かめられずに残ったチェックが、どれも置かれなかったので確かめられなかったものか。
+    pub fn only_unplaced_left(&self) -> bool {
+        !self.unverified.is_empty() && self.unplaced().len() == self.unverified.len()
     }
 }
 
@@ -1116,17 +1149,23 @@ fn run_fix_inner(
     let tried = tried_attempts(&attempts);
     let model_diag = attempts.iter().rev().find_map(|a| a.diagnosis.clone());
     let last_reason = attempts.last().and_then(|a| a.reason.clone()).unwrap_or_default();
-    let (stuck, stuck_error) = match raise_for_fix(
-        root,
-        &project,
-        &format!("fix/{scenario}/{stamp}"),
-        &scenario,
-        tried,
-        model_diag.as_deref(),
-        &last_reason,
-        started,
-        chrono::Local::now().fixed_offset(),
-    ) {
+    // デーモンが回す修正ループでは出さない（デーモンが入れられずに終わった回として数えて知らせる）。
+    let raised = if crate::auto_fix::in_daemon_run() {
+        None
+    } else {
+        raise_for_fix(
+            root,
+            &project,
+            &format!("fix/{scenario}/{stamp}"),
+            &scenario,
+            tried,
+            model_diag.as_deref(),
+            &last_reason,
+            started,
+            chrono::Local::now().fixed_offset(),
+        )
+    };
+    let (stuck, stuck_error) = match raised {
         Some(Ok(r)) => (Some(r), None),
         Some(Err(e)) => (None, Some(e)),
         None => (None, None),

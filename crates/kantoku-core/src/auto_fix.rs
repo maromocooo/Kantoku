@@ -15,6 +15,10 @@
 //!   リポジトリとサブモジュールのあるリポジトリでは、今までどおり直しが残ったら次を始めずに待つ。
 //! * 待ち・止まり・入れられずに終わった回は、そのリポジトリの `.kantoku/notifications.jsonl` に
 //!   `kind: auto_fix` で 1 行書く（外部には送らない）。
+//! * 担当のシナリオで通っていないのが、再実行用スクリプトが置かれなかったので確かめられなかった
+//!   チェックだけの回は、既定では入れられずに終わった回に数えず、`script_unplaced` で 1 回だけ知らせて、
+//!   台本の側の詰まりの発見を置き、Sakka が `triage.md` で仕分けるまでそのシナリオを選ばない
+//!   （`auto-fix.json` の `count_unplaced` が `true` なら今までどおり数える）。
 //!
 //! 台本は `daihon-core` の口だけで読む（自前のパーサを持たない）。
 
@@ -47,6 +51,15 @@ pub const MAX_FAILURES: u32 = 3;
 pub const DEFAULT_POLL: Duration = Duration::from_secs(5 * 60);
 /// `kantoku auto-fix` の書き換えを断る目印。
 pub const AGENT_MARK_ENV: &str = "DAIHON_AGENT";
+/// デーモンが回す `kantoku fix` の子のプロセスに付ける目印。付いているあいだ、修正ループと
+/// その中の見張りは詰まりの知らせと発見（`kind: stuck`）を出さない（回した 1 本の終わりに、
+/// デーモンが数え方を決めて、知らせと発見を出す）。
+pub const RUN_ENV: &str = "KANTOKU_AUTO_FIX_RUN";
+
+/// いまのプロセスが、デーモンが回す `kantoku fix`（とその中）か（[`RUN_ENV`]）。
+pub fn in_daemon_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
+}
 
 // ---------------------------------------------------------------------------
 // 設定
@@ -70,6 +83,11 @@ pub struct Limits {
     /// 上限の文がどこから来たか（`default`＝既定・`config`＝設定に書いてある）。
     #[serde(default = "default_source")]
     pub agent_limit_patterns_source: String,
+    /// 担当のシナリオで通っていないのが、再実行用スクリプトが置かれなかったので確かめられなかった
+    /// チェックだけの回も、入れられずに終わった回（`merge_blocked`）に数えるか。無ければ `false`
+    /// （数えずに `script_unplaced` で 1 回だけ知らせ、詰まりの発見を置いて仕分けを待つ）。【仮決め】
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_unplaced: bool,
 }
 
 /// `agent_limit_patterns` のキーが無いときの上限の文（机の上の調べからの候補で、本物の CLI ではまだ確かめていない）。
@@ -138,7 +156,8 @@ pub fn load_limits(state_dir: &Path) -> Option<Limits> {
             ),
             None => (DEFAULT_AGENT_LIMIT_PATTERNS.iter().map(|s| s.to_string()).collect(), default_source()),
         };
-    Some(Limits { runs_per_day, run_time, poll, agent_limit_patterns, agent_limit_patterns_source })
+    let count_unplaced = v.get("count_unplaced").and_then(|b| b.as_bool()).unwrap_or(false);
+    Some(Limits { runs_per_day, run_time, poll, agent_limit_patterns, agent_limit_patterns_source, count_unplaced })
 }
 
 // ---------------------------------------------------------------------------
@@ -176,8 +195,8 @@ pub struct Stopped {
 pub struct LastRun {
     pub scenario: String,
     /// 直しが残った回は `merged`（dev に入れた）・`kept`（ブランチに残した）・`decision`（オーナーの判断待ち）・
-    /// `left`（作業中のフォルダに残して待つ）。直しが残らなかった回は `merge_ok`・`merge_blocked`・`run_time`・
-    /// `worker_failed`・`agent_limit`・`tool_stale`・`interrupted`。
+    /// `left`（作業中のフォルダに残して待つ）。直しが残らなかった回は `merge_ok`・`merge_blocked`・
+    /// `script_unplaced`・`run_time`・`worker_failed`・`agent_limit`・`tool_stale`・`interrupted`。
     pub outcome: String,
     /// 直しを残したブランチ（無ければ `null`）。
     #[serde(default)]
@@ -224,6 +243,10 @@ pub struct ScenarioMemo {
     /// このデーモンが前に回した時刻（RFC 3339）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<String>,
+    /// 再実行用スクリプトが置かれなかった回に置いた詰まりの発見の id。Sakka が `triage.md` で
+    /// 仕分けるまで、このシナリオは選ばない（仕分けたら消す）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unplaced_finding: Option<String>,
 }
 
 /// 直しが残って待っているときの中身。
@@ -404,6 +427,7 @@ pub fn release(state_dir: &Path, root: &Path, scenario: &str) -> Result<Option<(
             let s = memo.scenario_mut(scenario);
             s.failures = 0;
             s.stopped = false;
+            s.unplaced_finding = None;
         }
         if memo.notified.as_deref() == Some("scenario_stopped") {
             memo.notified = None;
@@ -441,6 +465,9 @@ pub struct ScenarioView {
     pub scenario: String,
     pub failures: u32,
     pub stopped: bool,
+    /// 再実行用スクリプトが置かれなかったので置いた詰まりの発見の id（仕分けを待っているあいだだけ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_triage: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,7 +528,12 @@ fn build_status(state_dir: &Path, live: &BTreeMap<String, Live>) -> AutoFixStatu
                 scenarios: memo
                     .scenarios
                     .iter()
-                    .map(|s| ScenarioView { scenario: s.scenario.clone(), failures: s.failures, stopped: s.stopped })
+                    .map(|s| ScenarioView {
+                        scenario: s.scenario.clone(),
+                        failures: s.failures,
+                        stopped: s.stopped,
+                        waiting_triage: s.unplaced_finding.clone(),
+                    })
                     .collect(),
                 decisions: memo.decisions.clone(),
             }
@@ -522,6 +554,7 @@ fn reason_ja(reason: &str) -> &'static str {
         "fix_left" => "直しが残っている（入れるか戻すかは人がする）",
         "daily_limit" => "その日に始めた本数が上限に来た（0 時を過ぎたら続く）",
         "merge_blocked" => "判定が「merge しない」だったか、担当のシナリオの自動のチェックに通っていないものがあった",
+        "script_unplaced" => "再実行用スクリプトが置かれなかったので確かめられなかった（数えずに、仕分けを待つ）",
         "run_time" => "1 本の時間の上限を超えた",
         "scenario_stopped" => "同じシナリオが 3 回入れられずに終わったので止めた",
         "worker_failed" => "開発役の CLI が 0 でない終了コードで終わった",
@@ -616,6 +649,11 @@ impl AutoFixStatus {
                     s.failures,
                     if s.stopped { "・止めている（戻すには kantoku auto-fix --release）" } else { "" }
                 ));
+                if let Some(f) = &s.waiting_triage {
+                    o.push_str(&format!(
+                        "        再実行用スクリプトが置かれなかったので、発見 {f} の仕分けを待っている（triage.md で仕分けたら、また選ぶ）\n"
+                    ));
+                }
             }
         }
         o
@@ -959,6 +997,15 @@ fn tick(s: &Shared) {
             };
             // 詳細のチェックの定義が数えたときと変わったシナリオは、数えを 0 に戻して止めも外す。
             if let Some(p) = &project {
+                // 再実行用スクリプトが置かれなかったので置いた発見が仕分けられたら（無くなったときも）、
+                // 待ちを外して、次からまた選ぶ。
+                let untriaged: Vec<&str> =
+                    daihon_core::untriaged_findings(&p.script).into_iter().map(|f| f.id.as_str()).collect();
+                for sm in memo.scenarios.iter_mut() {
+                    if sm.unplaced_finding.as_deref().is_some_and(|f| !untriaged.contains(&f)) {
+                        sm.unplaced_finding = None;
+                    }
+                }
                 for sm in memo.scenarios.iter_mut() {
                     let cur = scenario_def(p, &sm.scenario);
                     if !sm.def.is_empty() && sm.def != cur {
@@ -1029,6 +1076,10 @@ fn tick(s: &Shared) {
             for q in queue {
                 let sm = memo.scenario(&q.scenario);
                 if sm.is_some_and(|m| m.stopped) {
+                    continue;
+                }
+                // 置かれなかった回の発見を Sakka が仕分けるまでは選ばない（知らせも足さない）。
+                if sm.is_some_and(|m| m.unplaced_finding.is_some()) {
                     continue;
                 }
                 // オーナーの判断待ちのシナリオは、決まるまで回さない。
@@ -1340,6 +1391,8 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
         }
     }
     cmd.current_dir(&c.root).stdin(Stdio::null()).stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+    // 詰まりの知らせと発見は、回した 1 本の終わりにデーモンが出す（修正ループの中では出さない）。
+    cmd.env(RUN_ENV, "1");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1475,6 +1528,8 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     let mut verdict = "merge しない".to_string();
     // 判定が「merge してよい」だったときの締めの一覧。
     let mut closing: Option<crate::auto_merge::ClosingList> = None;
+    // 担当のシナリオで、再実行用スクリプトが置かれなかったので確かめられなかったチェック（判定の締めの一覧から）。
+    let mut unplaced_items: Vec<Unplaced> = Vec::new();
     let outcome: String = match end {
         RunEnd::Interrupted => {
             log(&format!("{sc} はデーモンを止めたので途中で止めました（数えません）"));
@@ -1510,6 +1565,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                 "worker_failed".into()
             }
             Ok(v) => {
+                unplaced_items = unplaced_of(&v, sc);
                 if v.get("merge").and_then(|m| m.as_str()) == Some("ok") {
                     verdict = "merge してよい".into();
                 }
@@ -1571,6 +1627,28 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
         blocked_by_unpassed = true;
         closing = None;
     }
+    // 通っていないのが、置かれなかったので確かめられなかったチェックだけなら、製品を直しても通らない。
+    // 既定では入れられずに終わった回に数えず、台本の側の詰まりの発見を 1 つ置いて、仕分けを待つ
+    // （auto-fix.json の count_unplaced が true なら、今までどおり merge_blocked として数える）。
+    let count_unplaced = load_limits(&s.state_dir).is_some_and(|l| l.count_unplaced);
+    let only_unplaced = outcome == "merge_blocked"
+        && global.is_none()
+        && !unplaced_items.is_empty()
+        && unpassed
+            .as_ref()
+            .is_some_and(|u| !u.is_empty() && u.iter().all(|id| unplaced_items.iter().any(|x| &x.check == id)));
+    let mut unplaced_finding: Option<String> = None;
+    if only_unplaced && !count_unplaced {
+        match place_unplaced_finding(root, sc, &unplaced_items) {
+            Ok(fid) => {
+                unplaced_finding = Some(fid);
+                outcome = "script_unplaced".into();
+                counted = false;
+                blocked_by_unpassed = false;
+            }
+            Err(e) => log(&format!("{sc} の、再実行用スクリプトが置かれなかった詰まりの発見を置けません（今までどおり数えます）: {e}")),
+        }
+    }
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
     let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
     // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
@@ -1626,6 +1704,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     Some(_) => String::new(),
                     None => "台本を開けなかったので、担当のシナリオの自動のチェックが全部通っているか数えられませんでした。\n".into(),
                 };
+                let left = format!("{left}{}", unplaced_section(&unplaced_items));
                 if blocked_by_unpassed {
                     (
                         format!("自動の修正ループ: {sc} は自動のチェックが全部通っていないので入れませんでした"),
@@ -1646,6 +1725,9 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             if outcome == "merge_blocked" {
                 extra["verdict"] = serde_json::Value::String(verdict.clone());
                 extra["unpassed"] = serde_json::json!(unpassed);
+                if !unplaced_items.is_empty() {
+                    extra["unplaced"] = serde_json::json!(unplaced_items.iter().map(|u| &u.check).collect::<Vec<_>>());
+                }
             }
             if let Some(b) = &branch {
                 extra["branch"] = serde_json::Value::String(b.clone());
@@ -1662,6 +1744,30 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     serde_json::json!({ "failures": n }),
                 ));
             }
+        }
+        if let Some(fid) = &unplaced_finding {
+            let sm = memo.scenario_mut(sc);
+            sm.unplaced_finding = Some(fid.clone());
+            sm.def = def.clone();
+            let kept = match &branch {
+                Some(b) => format!("直しはブランチ {b} に残し、作業中のフォルダを dev の先頭に戻しました。"),
+                None => String::new(),
+            };
+            notices.push((
+                "script_unplaced".into(),
+                format!("自動の修正ループ: {sc} は再実行用スクリプトが置かれなかったので確かめられませんでした"),
+                format!(
+                    "{sc} の修正ループの判定は「merge しない」でしたが、担当のシナリオの自動のチェックで通っていないのは、どれも{UNPLACED_PHRASE}ので確かめられなかったものです（落ちたのではありません）。\n{}{kept}製品を直しても通らないので、この回は数えていません。台本の側の詰まりとして発見 {fid} を置きました。残した下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決め、triage.md で仕分けてください（相談: sakka consult --finding {fid}）。仕分けるまで、このシナリオは選びません。\n",
+                    unplaced_section(&unplaced_items)
+                ),
+                serde_json::json!({
+                    "verdict": verdict,
+                    "unpassed": unpassed,
+                    "unplaced": unplaced_items.iter().map(|u| &u.check).collect::<Vec<_>>(),
+                    "drafts": unplaced_items.iter().filter_map(|u| u.draft.as_deref()).collect::<Vec<_>>(),
+                    "finding": fid,
+                }),
+            ));
         }
         if let Some((reason, detail)) = &global {
             st.stopped = Some(Stopped { reason: reason.clone(), at: now.clone(), detail: detail.clone() });
@@ -1768,6 +1874,114 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     };
     set_live(s, &c.reg.root, live);
     log(&format!("{sc}: {shown_outcome}{}", branch.map(|b| format!("（{b}）")).unwrap_or_default()));
+}
+
+/// 再実行用スクリプトが置かれなかったことを言う言葉。
+const UNPLACED_PHRASE: &str = "再実行用スクリプトが置かれなかった";
+
+/// 担当のシナリオで、再実行用スクリプトが置かれなかったので確かめられなかったチェック 1 つ
+/// （`kantoku fix --json` の `unverified` の `unplaced: true` の項目）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unplaced {
+    /// `<シナリオ>/<チェック>`。
+    check: String,
+    /// 残した下書きの場所（リポジトリのルートからの相対パス）。
+    draft: Option<String>,
+    /// 絶対パスで置かれなかったときの、当たった行（伏せ字）。
+    hit_lines: Vec<String>,
+}
+
+impl Unplaced {
+    /// `<シナリオ>/<チェック>: 確かめられなかった（再実行用スクリプトが置かれなかった。残した下書き: … 。当たった行（伏せ字）: …）`。
+    fn line(&self) -> String {
+        let mut parts = vec![UNPLACED_PHRASE.to_string()];
+        match &self.draft {
+            Some(d) => parts.push(format!("残した下書き: {d} ")),
+            None => parts.push("下書きは残せなかった".into()),
+        }
+        if !self.hit_lines.is_empty() {
+            parts.push(format!("絶対パスが当たった行（伏せ字）: {}", self.hit_lines.join(" / ")));
+        }
+        format!("{}: 確かめられなかった（{}）", self.check, parts.join("。"))
+    }
+}
+
+/// `kantoku fix --json` の締めの `unverified` から、担当のシナリオ `sc` の置かれなかったチェックを拾う。
+fn unplaced_of(v: &serde_json::Value, sc: &str) -> Vec<Unplaced> {
+    let prefix = format!("{sc}/");
+    v.get("unverified")
+        .and_then(|u| u.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|u| u.get("unplaced").and_then(|b| b.as_bool()) == Some(true))
+                .filter_map(|u| {
+                    let check = u.get("check")?.as_str()?.to_string();
+                    check.starts_with(&prefix).then(|| Unplaced {
+                        check,
+                        draft: u.get("draft").and_then(|d| d.as_str()).map(str::to_string),
+                        hit_lines: u
+                            .get("hit_lines")
+                            .and_then(|h| h.as_array())
+                            .map(|h| h.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 知らせの本文に入れる、置かれなかったチェックの節（無ければ空）。
+fn unplaced_section(items: &[Unplaced]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{UNPLACED_PHRASE}ので確かめられなかったもの（落ちたのではない）:\n{}\n",
+        items.iter().map(|u| format!("  - {}", u.line())).collect::<Vec<_>>().join("\n")
+    )
+}
+
+/// 置かれなかったので確かめられなかった回の、台本の側の詰まりの発見（`kind: stuck`・`from: watcher`）を
+/// 台本の `state/findings/` に置く。置いた発見の id を返す。詳しい説明は 1 行にする。
+fn place_unplaced_finding(root: &Path, sc: &str, items: &[Unplaced]) -> Result<String, String> {
+    use crate::redact::RedactedWrites;
+    let mut project = notice::open_project(root)?;
+    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    let fid = notice::stuck::next_finding_id(&project, Some(sc), &today);
+    let ids = items.iter().map(|u| u.check.as_str()).collect::<Vec<_>>().join(", ");
+    let lines = items.iter().map(Unplaced::line).collect::<Vec<_>>().join(" / ");
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "kantoku_auto_fix_unplaced".into(),
+        serde_json::json!({ "scenario": sc, "checks": items.iter().map(|u| &u.check).collect::<Vec<_>>() }),
+    );
+    let check = match items {
+        [one] => one.check.split_once('/').map(|(_, c)| c.to_string()),
+        _ => None,
+    };
+    let finding = daihon_core::Finding {
+        daihon: 2,
+        id: fid.clone(),
+        at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        from: daihon_core::FindingFrom::Watcher,
+        kind: "stuck".into(),
+        summary: format!(
+            "{UNPLACED_PHRASE}: {ids} は確かめられなかった（落ちたのではない。製品を直しても通らないので、台本か道具の側の詰まり）"
+        ),
+        detail: Some(format!(
+            "Kantoku のデーモンが回した {sc} の修正ループで、担当のシナリオの自動のチェックのうち通っていないのは、{UNPLACED_PHRASE}ので確かめられなかったものだけでした: {lines}。入れられずに終わった回には数えていません。残した下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決め、triage.md で仕分けてください。仕分けるまで、デーモンはこのシナリオを選びません。相談: sakka consult --finding {fid}"
+        )),
+        suggestion: None,
+        scenario: Some(sc.into()),
+        check,
+        spike: None,
+        persona: None,
+        rehearsal: None,
+        extra,
+    };
+    project.add_finding_redacted(finding).map_err(|e| e.to_string())?;
+    Ok(fid)
 }
 
 fn short(sha: &str) -> String {
@@ -2035,6 +2249,35 @@ mod tests {
         };
         assert!(still.describe().contains("まだいまのソースと違います"));
         assert!(still.describe().contains("built"));
+    }
+
+    #[test]
+    fn count_unplaced_defaults_to_false_and_can_be_turned_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s"}"#).unwrap();
+        let l = load_limits(dir.path()).unwrap();
+        assert!(!l.count_unplaced);
+        assert!(serde_json::to_value(&l).unwrap().get("count_unplaced").is_none());
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s","count_unplaced":true}"#).unwrap();
+        assert!(load_limits(dir.path()).unwrap().count_unplaced);
+    }
+
+    #[test]
+    fn unplaced_checks_are_read_from_the_closing_list_of_the_scenario_only() {
+        let v = serde_json::json!({ "unverified": [
+            { "check": "a/s1-c3", "unplaced": true, "draft": ".kantoku/verify/unplaced/a/s1-c3-1.sh", "hit_lines": ["5 行目: P=~/w"] },
+            { "check": "a/s1-c4", "reason": "モデルが要る" },
+            { "check": "b/s1-c1", "unplaced": true, "draft": ".kantoku/verify/unplaced/b/s1-c1-1.sh" }
+        ]});
+        let u = unplaced_of(&v, "a");
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].check, "a/s1-c3");
+        let line = u[0].line();
+        assert!(line.starts_with("a/s1-c3: 確かめられなかった（再実行用スクリプトが置かれなかった。"), "{line}");
+        assert!(line.contains(".kantoku/verify/unplaced/a/s1-c3-1.sh") && line.contains("P=~/w"), "{line}");
+        assert!(!line.contains("落ち") && !line.contains("検証待ち"), "{line}");
+        assert!(unplaced_section(&[]).is_empty());
+        assert!(unplaced_of(&serde_json::json!({}), "a").is_empty());
     }
 
     #[test]

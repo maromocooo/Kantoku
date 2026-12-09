@@ -42,12 +42,39 @@ pub struct UnverifiedCheck {
     /// モデル待ち・スクリプトが古いだけのものは件数の 1 行と `needs_model` に任せる）。
     #[serde(skip)]
     pub errored: bool,
+    /// 強いモデルが書いた再実行用スクリプトが、置く前の検査（絶対パス・書き直しの上限）に当たって
+    /// 置かれなかったので確かめられなかったか（落ちたのでも、検証待ちのまま強いモデルを使わなかったのでもない）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unplaced: bool,
+    /// 置かれなかった下書きを残した場所（リポジトリのルートからの相対パス。`.kantoku/verify/…`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// 絶対パスで置かれなかったときの、当たった行（伏せ字。`<n> 行目: <行>`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hit_lines: Vec<String>,
+}
+
+impl UnverifiedCheck {
+    /// 確かめられなかった理由だけのもの（置かれなかったのではない）。
+    pub fn new(check: impl Into<String>, reason: Option<String>, errored: bool) -> Self {
+        Self { check: check.into(), reason, errored, unplaced: false, draft: None, hit_lines: Vec::new() }
+    }
+}
+
+/// 見張りの結果 1 つが、再実行用スクリプトが置かれなかったので確かめられなかったものか。
+fn is_unplaced(c: &CheckOutcome) -> bool {
+    is_unverified_result(c.result) && (c.kept_draft.is_some() || c.rewrites_exhausted.is_some())
 }
 
 /// 確かめられずに終わった見張りの結果か（モデルが要る・スクリプトが古い・この環境で実行できない・誤り）。
 fn is_unverified_result(r: CheckResult) -> bool {
     matches!(r, CheckResult::NeedsModel | CheckResult::StaleScript | CheckResult::Skipped | CheckResult::Error)
 }
+
+/// 置かれなかったので確かめられなかったチェックに添える言葉。
+pub const UNVERIFIED_JA: &str = "確かめられなかった";
+/// 再実行用スクリプトが置かれなかったことを言う言葉。
+pub const UNPLACED_JA: &str = "再実行用スクリプトが置かれなかった";
 
 /// 見張りの結果 1 つの、確かめられなかった理由（1 行）。
 fn unverified_reason(c: &CheckOutcome) -> String {
@@ -57,6 +84,15 @@ fn unverified_reason(c: &CheckOutcome) -> String {
         CheckResult::Skipped => "この環境では実行できない",
         _ => "見張りで誤りが出た",
     };
+    if is_unplaced(c) {
+        // 「落ちた」とも「検証待ち」とも言わない。下書きの場所は切り詰めで消えないよう前に置く。
+        let kept = c.kept_draft.as_deref().map(|p| format!("。残した下書き: {p} ")).unwrap_or_default();
+        let head = format!("{UNVERIFIED_JA}（{UNPLACED_JA}{kept}）");
+        return match c.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => one_line(&format!("{head}: {s}"), FAILED_REASON_MAX),
+            None => head,
+        };
+    }
     match c.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => one_line(&format!("{}: {s}", c.result.label_ja()), FAILED_REASON_MAX),
         None => fallback.to_string(),
@@ -73,6 +109,9 @@ pub fn unverified_of(checks: &[CheckOutcome]) -> Vec<UnverifiedCheck> {
             check: format!("{}/{}", c.scenario, c.check),
             reason: Some(unverified_reason(c)),
             errored: c.result == CheckResult::Error,
+            unplaced: is_unplaced(c),
+            draft: if is_unplaced(c) { c.kept_draft.clone() } else { None },
+            hit_lines: if is_unplaced(c) { c.hit_lines.clone() } else { Vec::new() },
         })
         .collect()
 }
@@ -93,10 +132,20 @@ fn finalize_unverified(
     for it in items {
         match merged.iter_mut().find(|m| m.check == it.check) {
             Some(m) => {
-                if m.reason.is_none() {
+                m.errored |= it.errored;
+                if it.unplaced && !m.unplaced {
+                    // 置かれなかったと分かった理由のほうを残す（「落ちた」「検証待ち」と言わないため）。
+                    m.unplaced = true;
+                    m.reason = it.reason;
+                } else if m.reason.is_none() {
                     m.reason = it.reason;
                 }
-                m.errored |= it.errored;
+                if m.unplaced && m.draft.is_none() {
+                    m.draft = it.draft;
+                }
+                if m.unplaced && m.hit_lines.is_empty() {
+                    m.hit_lines = it.hit_lines;
+                }
             }
             None => merged.push(it),
         }
@@ -764,7 +813,23 @@ pub fn judge_merge_with_tools(
     progress: &(dyn Fn(&str) + Sync),
     tools: &dyn Fn() -> Vec<ToolCheck>,
 ) -> Result<Option<MergeReport>, String> {
-    let report = judge_merge_inner(root, outcome, baseline, recheck, progress, tools)?;
+    judge_merge_full(root, outcome, &[], baseline, recheck, progress, tools)
+}
+
+/// [`judge_merge_with_tools`] に、開発役を呼ぶ前に確かめた見張りで確かめられなかったチェック
+/// （`earlier`。[`super::fix::PendingReport::loop_unverified`]）を足したもの。締めの一覧の前に並べ、
+/// 再実行用スクリプトが置かれなかったので確かめられなかったチェックは、判定の行と次の一手で
+/// 「落ちた」「検証待ち」と分けて言う。
+pub fn judge_merge_full(
+    root: &Path,
+    outcome: &FixOutcome,
+    earlier: &[UnverifiedCheck],
+    baseline: &Baseline,
+    recheck: Arc<dyn WatchRunner>,
+    progress: &(dyn Fn(&str) + Sync),
+    tools: &dyn Fn() -> Vec<ToolCheck>,
+) -> Result<Option<MergeReport>, String> {
+    let report = judge_merge_inner(root, outcome, earlier, baseline, recheck, progress, tools)?;
     Ok(report.map(|mut m| {
         if m.target.is_empty() {
             m.target = outcome_scenario(outcome);
@@ -772,16 +837,33 @@ pub fn judge_merge_with_tools(
         // 見張り直さなかったときも、試行の見張りで確かめられなかったチェックを締めに出す。
         if !m.rechecked {
             if let Ok(project) = crate::notice::open_project(root) {
-                m.unverified = finalize_unverified(&project, &m.target, attempts_unverified(outcome), &[]);
+                let mut items = earlier.to_vec();
+                items.extend(attempts_unverified(outcome));
+                m.unverified = finalize_unverified(&project, &m.target, items, &[]);
             }
         }
         m
     }))
 }
 
+/// 置かれなかったので確かめられなかったチェックの、次の一手（残した下書きの場所を入れる）。
+fn unplaced_next_step(scenario: &str, items: &[&UnverifiedCheck]) -> String {
+    let drafts: Vec<&str> = items.iter().filter_map(|u| u.draft.as_deref()).collect();
+    let ids = items.iter().map(|u| u.check.as_str()).collect::<Vec<_>>().join(", ");
+    let place = if drafts.is_empty() {
+        "下書きは残せなかった".to_string()
+    } else {
+        format!("残した下書き: {} ", drafts.join(" / "))
+    };
+    format!(
+        "次の一手: 再実行用スクリプトが置かれなかったチェック（{ids}。{place}）の下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決める（製品を直しても、打ち直しても同じところで止まる。直したら kantoku fix --scenario {scenario} --yes）"
+    )
+}
+
 fn judge_merge_inner(
     root: &Path,
     outcome: &FixOutcome,
+    earlier: &[UnverifiedCheck],
     baseline: &Baseline,
     recheck: Arc<dyn WatchRunner>,
     progress: &(dyn Fn(&str) + Sync),
@@ -954,29 +1036,44 @@ fn judge_merge_inner(
     };
     let (mut merge, mut merge_reason) = (merge, merge_reason);
     let mut next_step = None;
-    if let FixOutcome::PendingLeft { pending, .. } = outcome {
-        let ids = pending.iter().map(|c| format!("{scenario}/{c}")).collect::<Vec<_>>().join(", ");
-        // 名指ししたシナリオの検証待ちが確かめられないまま残ったら、merge しない（判定の頭は 2 つのまま）。
-        // 台本全体の見張り直しと、前から落ちていたチェックを順番待ちに入れることは今までどおり行う。
-        if merge == Merge::Ok {
-            merge = Merge::Blocked;
-            merge_reason = format!("名指しした {scenario} の検証待ち（{ids}）が残っていて、確かめていない。{merge_reason}");
-        } else {
-            merge_reason.push_str(&format!("。名指しした {scenario} の検証待ち（{ids}）は確かめていない"));
-        }
-        next_step = Some(format!(
-            "次の一手: 強いモデルを使える打ち方で kantoku fix --scenario {scenario} --yes を打ち直して、検証待ちを確かめる"
-        ));
-    }
-    // 対象のシナリオの自動のチェックが 1 つでも通っていなければ（落ちている・検証待ち・見張りで
-    // 確かめられなかった）、開発役を呼んだか、強いモデルを使えたかによらず merge しない。
-    // 人の確認（manual）は数えない。対象のシナリオの外のものは判定を変えない。
     let errored: Vec<String> = verify
         .checks
         .iter()
         .filter(|c| c.result == CheckResult::Error)
         .map(|c| format!("{}/{}", c.scenario, c.check))
         .collect();
+    // 締めの「確かめられなかったチェック」の一覧（開発役を呼ぶ前の見張り → 試行の見張り → 見張り直しの順）。
+    let mut loop_items = earlier.to_vec();
+    loop_items.extend(attempts_unverified(outcome));
+    loop_items.extend(unverified_of(&verify.checks));
+    let unverified = finalize_unverified(&project, &scenario, loop_items, &errored);
+    // 担当のシナリオで、再実行用スクリプトが置かれなかったので確かめられなかったチェック。
+    // 判定の行と次の一手では、id を「落ちた」「検証待ち」と並べず、件数と下書きの場所で言う。
+    let prefix = format!("{scenario}/");
+    let unplaced: Vec<&UnverifiedCheck> =
+        unverified.iter().filter(|u| u.unplaced && !scenario.is_empty() && u.check.starts_with(&prefix)).collect();
+    let is_unplaced = |id: &str| unplaced.iter().any(|u| u.check == id);
+    if let FixOutcome::PendingLeft { pending, .. } = outcome {
+        let ids: Vec<String> =
+            pending.iter().map(|c| format!("{scenario}/{c}")).filter(|id| !is_unplaced(id)).collect();
+        // 名指ししたシナリオの検証待ちが確かめられないまま残ったら、merge しない（判定の頭は 2 つのまま）。
+        // 台本全体の見張り直しと、前から落ちていたチェックを順番待ちに入れることは今までどおり行う。
+        if !ids.is_empty() {
+            let ids = ids.join(", ");
+            if merge == Merge::Ok {
+                merge = Merge::Blocked;
+                merge_reason = format!("名指しした {scenario} の検証待ち（{ids}）が残っていて、確かめていない。{merge_reason}");
+            } else {
+                merge_reason.push_str(&format!("。名指しした {scenario} の検証待ち（{ids}）は確かめていない"));
+            }
+            next_step = Some(format!(
+                "次の一手: 強いモデルを使える打ち方で kantoku fix --scenario {scenario} --yes を打ち直して、検証待ちを確かめる"
+            ));
+        }
+    }
+    // 対象のシナリオの自動のチェックが 1 つでも通っていなければ（落ちている・検証待ち・見張りで
+    // 確かめられなかった）、開発役を呼んだか、強いモデルを使えたかによらず merge しない。
+    // 人の確認（manual）は数えない。対象のシナリオの外のものは判定を変えない。
     if !scenario.is_empty() {
         let already_named: Vec<String> = match outcome {
             FixOutcome::PendingLeft { pending, .. } => pending.iter().map(|c| format!("{scenario}/{c}")).collect(),
@@ -984,7 +1081,7 @@ fn judge_merge_inner(
         };
         let left: Vec<(String, &str)> = target_not_passed(&project, &scenario, &errored)
             .into_iter()
-            .filter(|(id, _)| !already_named.contains(id))
+            .filter(|(id, _)| !already_named.contains(id) && !is_unplaced(id))
             .collect();
         if !left.is_empty() {
             let list = left.iter().map(|(id, why)| format!("{id}（{why}）")).collect::<Vec<_>>().join(", ");
@@ -1008,9 +1105,26 @@ fn judge_merge_inner(
             }
         }
     }
-    let mut loop_items = attempts_unverified(outcome);
-    loop_items.extend(unverified_of(&verify.checks));
-    let unverified = finalize_unverified(&project, &scenario, loop_items, &errored);
+    if !unplaced.is_empty() {
+        // 置かれなかったので確かめられなかったチェックが担当のシナリオに残った: 今までどおり merge しない。
+        // 製品を直しても通らないので、次の一手は下書きを見て台本か道具のどちらを直すかを決めること。
+        let what = format!(
+            "担当の {scenario} の自動のチェック {} 件（{}）は、{UNPLACED_JA}ため{UNVERIFIED_JA}（上の「確かめられなかったチェック」の一覧）",
+            unplaced.len(),
+            unplaced.iter().map(|u| u.check.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        if merge == Merge::Ok {
+            merge = Merge::Blocked;
+            merge_reason = format!("{what}。{merge_reason}");
+        } else {
+            merge_reason.push_str(&format!("。{what}"));
+        }
+        let step = unplaced_next_step(&scenario, &unplaced);
+        next_step = Some(match next_step {
+            Some(other) => format!("{step}。あわせて、{}", other.trim_start_matches("次の一手: ")),
+            None => step,
+        });
+    }
     // 前から落ちていた自動のチェックは、merge してよいかに関わらず順番待ちに入れる。
     let mut queue_errors = Vec::new();
     let queued = enqueue_already(&mut project, &already, &mut queue_errors);
@@ -1156,8 +1270,8 @@ mod tests {
         r.merge_reason = "担当の a の自動のチェックに通っていないものがある: a/s1-c1（検証待ち）".into();
         r.next_step = Some("次の一手: 強いモデルを使える打ち方で kantoku fix --scenario a --yes を打ち直して".into());
         r.unverified = vec![
-            UnverifiedCheck { check: "a/s1-c1".into(), reason: Some("強いモデルを使わなかった".into()), errored: false },
-            UnverifiedCheck { check: "b/s2-c1".into(), reason: None, errored: true },
+            UnverifiedCheck::new("a/s1-c1", Some("強いモデルを使わなかった".into()), false),
+            UnverifiedCheck::new("b/s2-c1", None, true),
         ];
         let t = r.render_text();
         let lines: Vec<&str> = t.trim_end().lines().collect();
@@ -1175,6 +1289,47 @@ mod tests {
         let none = report(0, &[]);
         assert!(!none.render_text().contains("確かめられなかったチェック"));
         assert_eq!(serde_json::to_value(&none).unwrap()["unverified"], serde_json::json!([]));
+    }
+
+    fn check_outcome(result: CheckResult, summary: &str, kept: Option<&str>) -> CheckOutcome {
+        CheckOutcome {
+            scenario: "a".into(),
+            check: "s1-c3".into(),
+            result,
+            via: "model".into(),
+            recorded_by: None,
+            exit_code: None,
+            summary: Some(summary.into()),
+            script: None,
+            diagnosis: None,
+            repair: None,
+            rewrites_exhausted: None,
+            kept_draft: kept.map(str::to_string),
+            hit_lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unplaced_script_is_told_apart_with_the_kept_draft_and_never_called_failed() {
+        let draft = ".kantoku/verify/unplaced/a/s1-c3-20261209-000000.sh";
+        let u = unverified_of(&[check_outcome(CheckResult::Error, "置かなかった（通ったにしない）", Some(draft))]);
+        assert_eq!(u.len(), 1);
+        assert!(u[0].unplaced);
+        assert_eq!(u[0].draft.as_deref(), Some(draft));
+        let reason = u[0].reason.clone().unwrap();
+        assert!(reason.starts_with("確かめられなかった（再実行用スクリプトが置かれなかった。残した下書き: "), "{reason}");
+        assert!(reason.contains(draft) && !reason.contains("落ち") && !reason.contains("検証待ち"), "{reason}");
+        let v = serde_json::to_value(&u[0]).unwrap();
+        assert_eq!(v["unplaced"], serde_json::json!(true));
+        assert_eq!(v["draft"], serde_json::json!(draft));
+        // ほかの理由で確かめられなかったものには unplaced も draft も無い。
+        let other = unverified_of(&[check_outcome(CheckResult::NeedsModel, "モデルが要る", None)]);
+        assert!(!other[0].unplaced);
+        let v = serde_json::to_value(&other[0]).unwrap();
+        assert!(v.get("unplaced").is_none() && v.get("draft").is_none(), "{v}");
+        // 次の一手は下書きの場所を入れ、強いモデルで打ち直すことを言わない。
+        let step = unplaced_next_step("a", &[&u[0]]);
+        assert!(step.starts_with("次の一手: ") && step.contains(draft) && !step.contains("強いモデルを使える打ち方"), "{step}");
     }
 
     fn tool(name: &str, check: &str, commit: Option<&str>, source: Option<&str>) -> ToolCheck {

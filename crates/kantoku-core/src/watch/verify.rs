@@ -438,7 +438,9 @@ impl Run<'_> {
         if project.reload().is_err() {
             return;
         }
-        if self.runner.stuck_notices && project.script.version == Version::V2 {
+        // デーモンが回す修正ループの中では、詰まりの知らせと発見を出さない（デーモンが回した 1 本の
+        // 終わりに、数え方を決めて出す）。
+        if self.runner.stuck_notices && project.script.version == Version::V2 && !crate::auto_fix::in_daemon_run() {
             let cfg = crate::notice::NoticeConfig::load_for_root(self.root);
             let now = chrono::Local::now().fixed_offset();
             // 書き直しを打ち切ったチェックは、落ち続けを待たずにチェックごとに知らせる（下）。
