@@ -499,6 +499,35 @@ pub fn leftover_request(runs: &[DraftRun], private_path: bool) -> String {
     s
 }
 
+/// The lines that carried an absolute path, in one line (for the watch
+/// output and the stuck notice). `hits` are already masked
+/// (`<n> 行目: <line>` with the paths replaced by `~`, `$TMPDIR`, `.`).
+pub fn abspath_one_line(hits: &[String]) -> String {
+    if hits.is_empty() {
+        "絶対パスが入っていた".to_string()
+    } else {
+        format!("絶対パスが当たった行（伏せ字）: {}", hits.join(" / "))
+    }
+}
+
+/// The section added to the prompt when the draft carried a home / temp /
+/// repository absolute path. `hits` are already masked: the real path never
+/// goes back to the model.
+pub fn abspath_request(hits: &[String]) -> String {
+    let mut s = String::from(
+        "前に書いたスクリプトには、ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスが入っていたため、使っていません（置いていません）。\n\
+         再実行用スクリプトは公開の台本ディレクトリにそのまま置かれるので、絶対パスを書かないように直したスクリプトを、もう一度同じ場所に書き直してください。手順を踏み直す必要はありません。\n\n\
+         絶対パスが当たった行（絶対パスは伏せ字にしてある。`~` はホームディレクトリ、`$TMPDIR` は一時フォルダ、`.` はリポジトリのルート）:\n",
+    );
+    for h in hits {
+        s.push_str(&format!("- {h}\n"));
+    }
+    s.push_str("\n決まり:\n");
+    s.push_str("- ホームディレクトリ・一時フォルダ・リポジトリのルートの絶対パスを書かない（絶対パスが入ったスクリプトは置かれない）。\n");
+    s.push_str("- ホームディレクトリは `$HOME` で、一時フォルダは `mktemp -d` で作ったものを変数に入れて、リポジトリの中はリポジトリのルートからの相対パスで書く（スクリプトはリポジトリのルートで走る）。\n");
+    s
+}
+
 /// Run both checks on `text`. `scratch` is a directory under `.kantoku/`
 /// where the text is written for `bash -n` (and removed afterwards).
 pub fn lint_script(text: &str, scratch: &Path) -> Vec<LintIssue> {

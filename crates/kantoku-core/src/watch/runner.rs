@@ -153,6 +153,9 @@ pub enum RewriteReason {
     /// A run before placing left processes behind after the script itself
     /// ended.
     Leftover,
+    /// The draft carried an absolute path (home directory, temporary folder or
+    /// repository root).
+    AbsPath,
 }
 
 impl RewriteReason {
@@ -163,6 +166,7 @@ impl RewriteReason {
             RewriteReason::Rerun => "続けて 2 回走らせた結果が同じにならなかった",
             RewriteReason::Slow => "置く前に走らせたときにかかった時間が上限を超えた",
             RewriteReason::Leftover => "置く前に走らせたときにスクリプト本体が終わったあとも裏にプロセスが残った",
+            RewriteReason::AbsPath => "絶対パス（ホームディレクトリ・一時フォルダ・リポジトリのルート）が入っていた",
         }
     }
 }

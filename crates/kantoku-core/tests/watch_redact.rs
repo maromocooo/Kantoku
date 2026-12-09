@@ -134,3 +134,72 @@ fn state_files_carry_no_absolute_paths() {
     let summary = r["evidence"]["summary"].as_str().unwrap();
     assert!(summary.contains(". で hello を実行した"), "{summary}");
 }
+
+/// A draft with an absolute path is sent back within the same watch, with the
+/// line that hit (masked) and the rule; the clean rewrite is placed (#82).
+#[test]
+fn a_draft_with_an_absolute_path_is_rewritten_within_the_same_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let seen = std::sync::Mutex::new(std::collections::HashMap::<String, usize>::new());
+    let mock = Arc::new(MockStrongModel::new(move |req| {
+        let n = {
+            let mut m = seen.lock().unwrap();
+            let e = m.entry(req.check.clone()).or_default();
+            *e += 1;
+            *e
+        };
+        let u = "Users";
+        let body = if n == 1 {
+            format!("#!/usr/bin/env bash\nset -euo pipefail\nP=/{u}/someone/w\nprintf '%s\\n' \"$P\" >/dev/null\necho ok\n")
+        } else {
+            "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n".to_string()
+        };
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: format!("{} の {n} 回目", req.check),
+            script: Some(body),
+            cause: None,
+        })
+    }));
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c2").unwrap();
+    assert_eq!(c.result, CheckResult::Passed, "{c:?}");
+    let summary = c.summary.as_deref().unwrap_or("");
+    assert!(summary.contains("絶対パス") && summary.contains("書き直させた"), "{summary}");
+    let placed = std::fs::read_to_string(root.join("daihon/state/scripts/hello/s1-c2.sh")).unwrap();
+    assert!(!placed.contains("/Users/") && !placed.contains("someone"), "{placed}");
+    let reqs: Vec<_> = mock.seen().into_iter().filter(|r| r.check == "s1-c2").collect();
+    assert_eq!(reqs.len(), 2);
+    let fb = reqs[1].lint_feedback.as_deref().unwrap();
+    assert!(fb.contains("P=~/w") && fb.contains("絶対パス") && fb.contains("$HOME") && !fb.contains("someone"), "{fb}");
+}
+
+/// A draft that keeps carrying an absolute path is given up after the
+/// rewrite limit, within the same watch (not left to the next watch).
+#[test]
+fn a_draft_that_keeps_an_absolute_path_is_given_up_at_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = v2_repo(dir.path());
+    let mock = Arc::new(MockStrongModel::new(|_req| {
+        let u = "Users";
+        Ok(StrongReply {
+            actor: "mock-strong".into(),
+            verdict: StrongVerdict::Passed,
+            summary: "絶対パス".into(),
+            script: Some(format!("#!/usr/bin/env bash\nset -euo pipefail\nP=/{u}/someone/w\necho ok\n")),
+            cause: None,
+        })
+    }));
+    let s = tick(&root, CoreWatchRunner::new().with_strong(mock.clone()));
+    let c = s.checks.iter().find(|c| c.check == "s1-c2").unwrap();
+    assert_ne!(c.result, CheckResult::Passed, "{c:?}");
+    let ex = c.rewrites_exhausted.as_ref().expect("given up");
+    assert_eq!(ex.reason, kantoku_core::watch::RewriteReason::AbsPath);
+    let summary = c.summary.as_deref().unwrap_or("");
+    assert!(summary.contains("2 回書き直させても") && !summary.contains("次の見張り"), "{summary}");
+    assert!(c.hit_lines.iter().any(|l| l.contains("P=~/w")), "{c:?}");
+    assert_eq!(mock.seen().iter().filter(|r| r.check == "s1-c2").count(), 1 + kantoku_core::watch::verify::LINT_REWRITE_LIMIT);
+    assert!(!root.join("daihon/state/scripts/hello/s1-c2.sh").exists());
+}
