@@ -2042,7 +2042,10 @@ fn dispose(
     let closing = closing.cloned().unwrap_or_default();
     if closing.is_empty() {
         return match am::merge_into_dev(&top, &branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}）")) {
-            Ok(merge) => Disposal::Merged { branch, merge },
+            Ok(merge) => {
+                refresh_merged_baseline(root, sc);
+                Disposal::Merged { branch, merge }
+            }
             Err(e) => Disposal::Kept { branch, error: Some(e) },
         };
     }
@@ -2050,6 +2053,14 @@ fn dispose(
     match place_decision(root, sc, &branch, &items) {
         Ok(finding) => Disposal::Decision { branch, finding, items },
         Err(e) => Disposal::Kept { branch, error: Some(format!("判断待ちの発見を置けませんでした: {e}")) },
+    }
+}
+
+/// 直しのブランチを dev に入れたあと、最後に merge した時点の控えを入れた時点に新しくする
+/// （書けなければ記録だけ残して進む）。
+fn refresh_merged_baseline(root: &Path, sc: &str) {
+    if let Err(e) = crate::agent_runs::recheck::refresh_merged_baseline(root) {
+        log(&format!("{sc} の直しを dev に入れたあと、最後に merge した時点の控えを新しくできません: {e}"));
     }
 }
 
@@ -2130,6 +2141,9 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
                         let r = am::eligibility(&root)
                             .map_err(|ne| ne.describe())
                             .and_then(|top| am::merge_into_dev(&top, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）")));
+                        if r.is_ok() {
+                            refresh_merged_baseline(&root, sc);
+                        }
                         match r {
                             Ok(merge) => (
                                 "merged",

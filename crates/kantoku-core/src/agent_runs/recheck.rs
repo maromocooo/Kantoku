@@ -262,13 +262,7 @@ impl Baseline {
             // git の管理下にない: 何が merge 済みか分からないので、今までどおり。
             None => {}
             Some(changes) if changes.is_empty() => {
-                let m = MergedBaseline { at: chrono::Local::now().to_rfc3339(), failed: b.failed.clone() };
-                if let Ok(text) = serde_json::to_string_pretty(&m) {
-                    if let Some(dir) = path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let _ = std::fs::write(&path, text + "\n");
-                }
+                let _ = write_merged_baseline_file(root, &b.failed);
             }
             Some(_) => {
                 b.merged = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<MergedBaseline>(&t).ok());
@@ -287,6 +281,25 @@ impl Baseline {
     fn same_record(&self, id: &str, at: &Option<String>) -> bool {
         self.failed.contains_key(id) && self.recorded_at.get(id).is_none_or(|a| a == at)
     }
+}
+
+/// 最後に merge した時点の控え（[`MERGED_BASELINE_FILE`]）を、いまの日時と `failed` で書く。
+fn write_merged_baseline_file(root: &Path, failed: &BTreeMap<String, String>) -> Result<(), String> {
+    let path = root.join(MERGED_BASELINE_FILE);
+    let m = MergedBaseline { at: chrono::Local::now().to_rfc3339(), failed: failed.clone() };
+    let text = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, text + "\n").map_err(|e| e.to_string())
+}
+
+/// 修正ループの直しのブランチを dev に入れたあとに呼び、最後に merge した時点の控えを、
+/// 入れた時点（いまの日時と、いま落ちているチェック）に新しくする。次の修正ループの締めの一覧が、
+/// 入れた時点までに通ったチェックを「今回足した・変えたもの」に数えないようにする。
+pub fn refresh_merged_baseline(root: &Path) -> Result<(), String> {
+    let project = Project::open(root).map_err(|e| format!("台本を開けません: {e}"))?;
+    write_merged_baseline_file(root, &Baseline::capture(&project).failed)
 }
 
 /// merge していない変更（git の作業中のフォルダの、commit していない変更と追跡していない
