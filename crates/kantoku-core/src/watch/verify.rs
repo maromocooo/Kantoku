@@ -2069,6 +2069,11 @@ fn is_executable(path: &Path) -> bool {
 /// `timeout` is stopped (the whole group); its log ends with the line
 /// `時間切れ（上限 N 秒）…`, [`ScriptRun::timed_out`] is set and the exit code
 /// is [`EXIT_TIMED_OUT`].
+///
+/// When starting the script is refused with "Text file busy" (ETXTBSY), it
+/// is retried up to [`process::BUSY_SPAWN_RETRIES`] times with short waits
+/// ([`process::spawn_retrying_busy`]); if it is still refused, the error says
+/// "Text file busy" and how many tries were made.
 pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptRun {
     let mut spec = if is_executable(path) {
         CommandSpec::new(path.to_string_lossy().into_owned())
@@ -2080,7 +2085,11 @@ pub(crate) fn run_script(path: &Path, root: &Path, timeout: Duration) -> ScriptR
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env_remove(crate::workers::DEVELOPER_MARK_ENV)
         .env_remove(crate::workers::INSIDE_RUN_ENV)
-        .kill_leftovers(true);
+        .kill_leftovers(true)
+        // A script written a moment ago can be refused to start with
+        // "Text file busy" on Linux while another thread forks; only that
+        // start is retried (a few times, under 2 s), never the run itself.
+        .retry_busy_spawn(true);
     let join = |out: &process::ProcessOutput| {
         let mut log = out.stdout.trim_end().to_string();
         if !out.stderr.trim().is_empty() {

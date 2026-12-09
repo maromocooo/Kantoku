@@ -335,6 +335,13 @@ pub struct CommandSpec {
     /// (background children that would otherwise hold the output pipes open).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kill_leftovers: bool,
+    /// When starting the program is refused with "Text file busy" (ETXTBSY:
+    /// a file written a moment ago, still open for writing in a process
+    /// forked by another thread), wait a little and try again
+    /// ([`spawn_retrying_busy`]). Only the watcher's re-run scripts set this;
+    /// other programs (agent CLIs) start exactly once as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_busy_spawn: bool,
 }
 
 impl CommandSpec {
@@ -347,6 +354,7 @@ impl CommandSpec {
             env_remove: Vec::new(),
             stdin: None,
             kill_leftovers: false,
+            retry_busy_spawn: false,
         }
     }
 
@@ -393,6 +401,13 @@ impl CommandSpec {
     /// output pipes (re-run scripts).
     pub fn kill_leftovers(mut self, on: bool) -> Self {
         self.kill_leftovers = on;
+        self
+    }
+
+    /// Retry starting the program while it is refused with "Text file busy"
+    /// (see [`spawn_retrying_busy`]). Only the start is retried, never the run.
+    pub fn retry_busy_spawn(mut self, on: bool) -> Self {
+        self.retry_busy_spawn = on;
         self
     }
 
@@ -444,6 +459,62 @@ pub enum ProcessError {
         program: String,
         source: std::io::Error,
     },
+    /// Starting the program was refused with "Text file busy" on every try
+    /// ([`CommandSpec::retry_busy_spawn`]).
+    #[error("failed to launch `{program}`: Text file busy（{attempts} 回試したが、起動が断られ続けた）: {source}")]
+    SpawnBusy {
+        program: String,
+        attempts: u32,
+        source: std::io::Error,
+    },
+}
+
+/// How many times starting is retried after a "Text file busy" refusal.
+pub const BUSY_SPAWN_RETRIES: u32 = 5;
+/// The waits before each retry (50 + 100 + 200 + 400 + 800 = 1.55 s in total,
+/// within 2 s).
+const BUSY_SPAWN_WAITS_MS: [u64; BUSY_SPAWN_RETRIES as usize] = [50, 100, 200, 400, 800];
+/// The OS error number of "Text file busy" (ETXTBSY; 26 on Linux and macOS).
+#[cfg(unix)]
+const ETXTBSY: i32 = 26;
+
+/// Whether starting a program was refused because its file is busy
+/// ("Text file busy": `ErrorKind::ExecutableFileBusy` / ETXTBSY).
+pub fn is_text_file_busy(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Start something with `spawn`; when it is refused with "Text file busy",
+/// call `sleep` with a short wait and try again, at most
+/// [`BUSY_SPAWN_RETRIES`] times (waits under 2 s in total). Any other error
+/// is returned at once without retrying. On failure the error comes with the
+/// number of tries made. `spawn` and `sleep` are passed in so tests can play
+/// the OS (a fake starter that refuses a few times).
+pub fn spawn_retrying_busy<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<T, (std::io::Error, u32)> {
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match spawn() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_text_file_busy(&e) && attempts <= BUSY_SPAWN_RETRIES => {
+                sleep(Duration::from_millis(BUSY_SPAWN_WAITS_MS[(attempts - 1) as usize]));
+            }
+            Err(e) => return Err((e, attempts)),
+        }
+    }
 }
 
 /// Live notification while a process started by [`run_with_progress`] runs.
@@ -536,10 +607,27 @@ fn run_with_policy(
         cmd.process_group(0);
     }
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|source| ProcessError::Spawn {
-        program: spec.program.clone(),
-        source,
-    })?;
+    let mut child = if spec.retry_busy_spawn {
+        spawn_retrying_busy(|| cmd.spawn(), &mut std::thread::sleep).map_err(|(source, attempts)| {
+            if is_text_file_busy(&source) {
+                ProcessError::SpawnBusy {
+                    program: spec.program.clone(),
+                    attempts,
+                    source,
+                }
+            } else {
+                ProcessError::Spawn {
+                    program: spec.program.clone(),
+                    source,
+                }
+            }
+        })?
+    } else {
+        cmd.spawn().map_err(|source| ProcessError::Spawn {
+            program: spec.program.clone(),
+            source,
+        })?
+    };
     let _active_guard = ACTIVE_GROUPS.register(child.id());
     if let (Some(input), Some(mut pipe)) = (spec.stdin.clone(), child.stdin.take()) {
         std::thread::spawn(move || {
@@ -725,6 +813,118 @@ pub fn tail_lines(s: &str, max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn busy_error() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy)
+    }
+
+    #[test]
+    fn text_file_busy_start_is_retried_until_the_fake_starter_lets_it_start() {
+        let mut calls = 0u32;
+        let mut waited = Vec::new();
+        let got = spawn_retrying_busy(
+            || {
+                calls += 1;
+                if calls <= 3 { Err(busy_error()) } else { Ok("started") }
+            },
+            &mut |d| waited.push(d),
+        );
+        assert_eq!(got.unwrap(), "started");
+        assert_eq!(calls, 4, "refused 3 times, started on the 4th try");
+        assert_eq!(waited.len(), 3, "waited once before each retry");
+        // The OS error number counts as busy too, not only the error kind.
+        #[cfg(unix)]
+        assert!(is_text_file_busy(&std::io::Error::from_raw_os_error(26)));
+    }
+
+    #[test]
+    fn text_file_busy_forever_gives_up_after_5_retries_within_2_seconds() {
+        let mut calls = 0u32;
+        let mut total = Duration::ZERO;
+        let got: Result<(), _> = spawn_retrying_busy(
+            || {
+                calls += 1;
+                Err(busy_error())
+            },
+            &mut |d| total += d,
+        );
+        let (err, attempts) = got.unwrap_err();
+        assert!(is_text_file_busy(&err));
+        assert_eq!(attempts, 1 + BUSY_SPAWN_RETRIES);
+        assert_eq!(calls, 1 + BUSY_SPAWN_RETRIES, "at most 5 retries");
+        assert!(total <= Duration::from_secs(2), "waited {total:?} in total");
+        let msg = ProcessError::SpawnBusy { program: "s.sh".into(), attempts, source: err }.to_string();
+        assert!(msg.contains("Text file busy"), "{msg}");
+        assert!(msg.contains(&format!("{attempts} 回試した")), "{msg}");
+    }
+
+    #[test]
+    fn text_file_busy_retry_does_not_retry_other_start_errors() {
+        for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::PermissionDenied] {
+            let mut calls = 0u32;
+            let mut waits = 0u32;
+            let got: Result<(), _> = spawn_retrying_busy(
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from(kind))
+                },
+                &mut |_| waits += 1,
+            );
+            let (err, attempts) = got.unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert_eq!((calls, attempts, waits), (1, 1, 0), "{kind:?} is not retried");
+        }
+        // A missing program with the retry on is a plain start error, tried once.
+        let spec = CommandSpec::new("/definitely/not/here/kantoku-xyz").retry_busy_spawn(true);
+        match run(&spec, Duration::from_secs(5)) {
+            Err(ProcessError::Spawn { .. }) => {}
+            other => panic!("expected a plain spawn error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_file_busy_retry_does_not_rerun_a_script_that_ran_and_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        let script = format!("echo x >> '{}'; exit 3", count.display());
+        let spec = CommandSpec::new("sh").arg("-c").arg(script).retry_busy_spawn(true);
+        let out = run(&spec, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.exit_code, Some(3));
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1, "ran exactly once");
+    }
+
+    /// On Linux, a file still open for writing cannot be executed (ETXTBSY).
+    /// Close it while the start is being retried: the start then succeeds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn text_file_busy_on_linux_starts_once_the_writer_closes_the_file() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.sh");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"#!/bin/sh\necho started\n").unwrap();
+        file.flush().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Without the retry the start is refused while the file is open.
+        let refused = Command::new(&path).stdout(Stdio::null()).spawn();
+        match refused {
+            Err(e) => assert!(is_text_file_busy(&e), "refused for another reason: {e}"),
+            Ok(mut c) => {
+                let _ = c.wait();
+                panic!("a file open for writing was started");
+            }
+        }
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(file);
+        });
+        let spec = CommandSpec::new(path.to_string_lossy().into_owned()).retry_busy_spawn(true);
+        let out = run(&spec, Duration::from_secs(10)).unwrap();
+        closer.join().unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout.trim(), "started");
+    }
 
     #[test]
     fn captures_output_exit_code_and_stdin() {
