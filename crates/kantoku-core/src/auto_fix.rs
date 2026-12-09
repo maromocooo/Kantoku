@@ -533,6 +533,7 @@ fn reason_ja(reason: &str) -> &'static str {
         "left" => "直しを作業中のフォルダに残して待っている",
         "merge_failed" => "dev に入れられなかった",
         "requeued" => "修正ループの順番待ちに戻した",
+        "sakka_writing" => "Sakka が台本を書き終えるのを待っている（.kantoku/sakka-writing.json）",
         _ => "",
     }
 }
@@ -970,6 +971,12 @@ fn tick(s: &Shared) {
             if let Some(stp) = &stopped {
                 set_live(s, &reg.root, waiting(&stp.reason));
                 memo.notified = Some(stp.reason.clone());
+                continue;
+            }
+            // Sakka が台本を書いているあいだ（印の pid が動いているあいだ）は、始めずに待つ。
+            // 知らせは書かず、数えもしない（次に見るとき、印が無くなるか古くなれば続ける）。印には触らない。
+            if crate::sakka_writing::live(&root).is_some() {
+                set_live(s, &reg.root, waiting("sakka_writing"));
                 continue;
             }
             let Some(project) = project else {

@@ -38,6 +38,7 @@ pub mod orchestrator;
 pub mod process;
 pub mod redact;
 pub mod runtime_log;
+pub mod sakka_writing;
 pub mod settings;
 pub mod watch;
 pub mod workers;

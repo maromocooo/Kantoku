@@ -254,7 +254,7 @@ fn fix_loop_running(root: &Path) -> Option<&'static str> {
 }
 
 /// `pid` のプロセスが動いているか（権限が無くて送れないのも、プロセスがある印）。
-fn pid_alive(pid: u64) -> bool {
+pub(crate) fn pid_alive(pid: u64) -> bool {
     if pid == 0 || pid > i32::MAX as u64 {
         return false;
     }
