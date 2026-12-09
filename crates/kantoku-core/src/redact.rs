@@ -102,7 +102,7 @@ impl Redactor {
                 i += 1;
                 continue;
             }
-            if let Some((len, to)) = self.match_at(s, i) {
+            if let Some((len, to)) = self.match_at(s, i, home_start_ok(s, i)) {
                 out.push_str(&s[copied..i]);
                 out.push_str(to);
                 i += len;
@@ -120,7 +120,9 @@ impl Redactor {
         self.text(s) != s
     }
 
-    fn match_at(&self, s: &str, i: usize) -> Option<(usize, &'static str)> {
+    /// `home_ok` が偽のとき（変数の展開やコマンドの置き換えのすぐあと）は、ホームディレクトリの形
+    /// （`/Users/<名前>`・`/home/<名前>`）だけを当てない。一時フォルダ・リポジトリの当て方は変えない。
+    fn match_at(&self, s: &str, i: usize, home_ok: bool) -> Option<(usize, &'static str)> {
         let rest = &s[i..];
         for (lit, to) in &self.literals {
             if rest.starts_with(lit.as_str()) && end_ok(rest, lit.len()) {
@@ -147,6 +149,9 @@ impl Redactor {
             }
         }
         for prefix in ["/Users/", "/home/"] {
+            if !home_ok {
+                break;
+            }
             if let Some(after) = rest.strip_prefix(prefix) {
                 let n = name_len(after);
                 if n > 0 {
@@ -253,6 +258,13 @@ fn start_ok(s: &str, i: usize) -> bool {
         Some(b'/') => before.ends_with("://"),
         Some(b) => !(is_name_byte(*b) || matches!(b, b'~' | b'$')),
     }
+}
+
+/// ホームディレクトリの形（`/Users/<名前>`・`/home/<名前>`）の始まりとして区切れているか。
+/// 直前が閉じ波かっこ `}` か閉じかっこ `)` なら、`"${d}/home/x"`・`"$(pwd)/Users/x"` のように
+/// 変数の展開やコマンドの置き換えに続くパスの途中なので、ホームの形としては当てない。
+fn home_start_ok(s: &str, i: usize) -> bool {
+    !matches!(s.as_bytes()[..i].last(), Some(b'}' | b')'))
 }
 
 /// 台本の状態への書き込み。どれも、書く直前に [`Redactor::for_repo`] で伏せ字にする。
@@ -427,6 +439,33 @@ mod tests {
             assert!(!r.has_private_path(s), "{s}");
         }
         assert!(r.has_private_path("cat /Users/someone/.netrc"));
+    }
+
+    #[test]
+    fn home_shape_after_expansion_is_part_of_a_path() {
+        let r = r();
+        // 変数の展開・コマンドの置き換えのすぐあとは、パスの途中として当てない。
+        for s in [
+            r#"mkdir -p "${d}/home/alice" "$(cd "$d" && pwd)/Users/alice""#,
+            "x=$(pwd)/home/bob",
+        ] {
+            assert_eq!(r.text(s), s);
+            assert!(!r.has_private_path(s), "{s}");
+        }
+        // 行の頭・空白・引用符・`=`・`(` のあとは、今までどおり当てる。
+        for s in [
+            "/home/alice/x",
+            "cat /home/alice/x",
+            r#"X="/home/alice/x""#,
+            "X=/Users/alice",
+            "(/Users/alice)",
+            "'/home/alice'",
+        ] {
+            assert!(r.has_private_path(s), "{s}");
+        }
+        // 一時フォルダ・リポジトリのルートの当て方は変えない。
+        assert_eq!(r.text("${d}/var/folders/ab/cd12ef/T/x"), "${d}$TMPDIR/x");
+        assert_eq!(r.text("$(x)/Users/someone/work/proj/a"), "$(x)./a");
     }
 
     #[test]
