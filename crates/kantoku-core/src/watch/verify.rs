@@ -1522,16 +1522,33 @@ impl Run<'_> {
             let uses_script = req.purpose != StrongPurpose::Diagnose
                 || (reply.cause == Some(FailureCause::Script) && reply.verdict == StrongVerdict::Passed);
             let Some(body) = reply.script.as_deref().filter(|b| uses_script && !b.trim().is_empty()) else {
-                return Ok(Linted { reply, rewrites, rejected: None, checked: None });
+                return Ok(Linted { reply, rewrites, rejected: None, checked: None, hit_lines: Vec::new() });
             };
             let text = with_header(body, sid, &check.id, &check.def_hash);
+            // The script goes into the (public) script directory as it is:
+            // Kantoku never rewrites it, so one carrying a home / temp /
+            // repository absolute path is never placed. Checked after the
+            // other checks (their reasons come first); the lines that hit go
+            // back to the model masked, with the rule.
+            let redactor = project.redactor();
+            let hit_lines = if redactor.has_private_path(body) {
+                let hits = private_path_lines(&redactor, &text);
+                if hits.is_empty() {
+                    // The path spans lines: still name the rule.
+                    vec![format!("（行に分けられなかった）{}", one_line(&redactor.text(body)))]
+                } else {
+                    hits
+                }
+            } else {
+                Vec::new()
+            };
             let issues = lint::lint_script(&text, &self.state_dir.join("verify").join("lint"));
             let (reason, shown, feedback) = if issues.is_empty() {
                 // A script that calls a real model runs once, not twice (r18).
                 let times = if limits::calls_real_model(&text) { 1 } else { 2 };
                 let (runs, run) = self.run_drafts(&text, sid, &check.id, times);
                 let limit = self.limits.pre_place;
-                let private = project.redactor().has_private_path(body);
+                let private = !hit_lines.is_empty();
                 if runs.iter().any(|r| r.elapsed > limit) {
                     (RewriteReason::Slow, lint::slow_one_line(&runs, limit), lint::slow_request(&runs, limit, private))
                 } else if runs.iter().any(|r| r.leftovers) {
@@ -1544,11 +1561,19 @@ impl Run<'_> {
                 } else if runs.len() == 2 && runs[0].class() != runs[1].class() {
                     let (first, second) = (&runs[0], &runs[1]);
                     (RewriteReason::Rerun, lint::rerun_one_line(first, second), lint::rerun_request(first, second, private))
+                } else if private {
+                    (RewriteReason::AbsPath, lint::abspath_one_line(&hit_lines), lint::abspath_request(&hit_lines))
                 } else {
-                    return Ok(Linted { reply, rewrites, rejected: None, checked: Some(run) });
+                    return Ok(Linted { reply, rewrites, rejected: None, checked: Some(run), hit_lines: Vec::new() });
                 }
             } else {
-                (RewriteReason::Lint, lint::one_line(&issues), lint::rewrite_request(&issues))
+                let mut request = lint::rewrite_request(&issues);
+                if !hit_lines.is_empty() {
+                    // Not run: the absolute path goes back with the lint, masked.
+                    request.push('\n');
+                    request.push_str(&lint::abspath_request(&hit_lines));
+                }
+                (RewriteReason::Lint, lint::one_line(&issues), request)
             };
             let drops_mark = reason == RewriteReason::Lint && !lint::mark_issues(&issues).is_empty();
             let what = match reason {
@@ -1559,6 +1584,7 @@ impl Run<'_> {
                 RewriteReason::Rerun => format!("続けて 2 回走らせた結果が違った: {shown}"),
                 RewriteReason::Slow => format!("時間が上限を超えた: {shown}"),
                 RewriteReason::Leftover => format!("裏にプロセスが残った: {shown}"),
+                RewriteReason::AbsPath => format!("絶対パスが入っていた: {shown}"),
             };
             if rewrites.len() >= LINT_REWRITE_LIMIT {
                 self.note(&format!(
@@ -1583,6 +1609,7 @@ impl Run<'_> {
                     }),
                     rewrites,
                     checked: None,
+                    hit_lines: if reason == RewriteReason::AbsPath { hit_lines } else { Vec::new() },
                 });
             }
             rewrites.push(what);
@@ -1594,6 +1621,9 @@ impl Run<'_> {
                 RewriteReason::Rerun => "続けて 2 回走らせた結果が違った".to_string(),
                 RewriteReason::Slow => "かかった時間が置く前の時間の上限を超えた".to_string(),
                 RewriteReason::Leftover => "本体が終わったあとに裏にプロセスを残した".to_string(),
+                RewriteReason::AbsPath => {
+                    "絶対パス（ホームディレクトリ・一時フォルダ・リポジトリのルート）が入っていた".to_string()
+                }
             };
             self.note(&format!(
                 "{sid}/{}: 強いモデルが書いたスクリプトが{why}ため、置かずに書き直させています（{} 回目）: {shown}",
@@ -1692,16 +1722,25 @@ impl Run<'_> {
             }
         };
         let lint_note = linted.note().unwrap_or_default();
-        let Linted { reply, rejected, checked, .. } = linted;
+        let Linted { reply, rejected, checked, hit_lines, .. } = linted;
         if let Some(ex) = rejected {
             // Never placed, never recorded: the check is not "passed".
-            o.summary = Some(format!(
-                "強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置かなかった（通ったにしない）: {}{}",
-                ex.reason.failed_ja(),
-                ex.last,
-                ex.kept_note()
-            ));
+            o.summary = Some(if ex.reason == RewriteReason::AbsPath {
+                format!(
+                    "{SCRIPT_HAS_ABSOLUTE_PATH}ため、{LINT_REWRITE_LIMIT} 回書き直させても置かなかった（通ったにしない）: {}{}",
+                    ex.last,
+                    ex.kept_note()
+                )
+            } else {
+                format!(
+                    "強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置かなかった（通ったにしない）: {}{}",
+                    ex.reason.failed_ja(),
+                    ex.last,
+                    ex.kept_note()
+                )
+            });
             o.kept_draft = ex.kept_draft.clone();
+            o.hit_lines = hit_lines;
             o.rewrites_exhausted = Some(ex);
             return o;
         }
@@ -1710,9 +1749,10 @@ impl Run<'_> {
             // The script goes into the (public) script directory as it is:
             // Kantoku never rewrites it, so one carrying a home / temp /
             // repository absolute path is not placed at all.
+            // ask_linted already sends such a draft back; kept as a safety net.
             if project.redactor().has_private_path(body) {
                 let (kept, hits, note) = self.keep_abspath_draft(project, sid, check, body);
-                o.summary = Some(format!("{SCRIPT_HAS_ABSOLUTE_PATH}（置かなかった。次の見張りで強いモデルに書き直させる）{note}"));
+                o.summary = Some(format!("{SCRIPT_HAS_ABSOLUTE_PATH}（置かなかった）{note}"));
                 o.kept_draft = kept;
                 o.hit_lines = hits;
                 return o;
@@ -1831,6 +1871,9 @@ struct Linted {
     rejected: Option<RewritesExhausted>,
     /// The second of the two runs of the script that passed the checks.
     checked: Option<ScriptRun>,
+    /// When the last draft was given up for an absolute path: the lines that
+    /// hit, masked (`<n> 行目: <line>`).
+    hit_lines: Vec<String>,
 }
 
 impl Linted {
