@@ -129,6 +129,15 @@ pub struct CheckOutcome {
     /// placing (lint, run-twice or the time limit): not placed, not passed, raised as stuck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrites_exhausted: Option<RewritesExhausted>,
+    /// A draft of the re-run script that was not placed (an absolute path in
+    /// it, or the rewrites given up), kept as it was under `.kantoku/verify/`
+    /// (relative to the repository root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_draft: Option<String>,
+    /// The lines of that draft that carried an absolute path (`<n> 行目: <line>`),
+    /// with the absolute paths replaced as in the state (`~`, `$TMPDIR`, `.`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hit_lines: Vec<String>,
 }
 
 /// Which pre-placement check a script kept failing.
@@ -169,6 +178,33 @@ pub struct RewritesExhausted {
     pub drafts: Vec<String>,
     /// What the last draft failed on (the offending lines, or the two runs).
     pub last: String,
+    /// Where the last draft was kept as it was (relative to the repository root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_draft: Option<String>,
+}
+
+impl RewritesExhausted {
+    /// Where the last draft was kept, for the one-line reason (empty when it
+    /// could not be kept). A space follows the path so it stands alone.
+    pub fn kept_note(&self) -> String {
+        kept_draft_note(self.kept_draft.as_deref(), &[])
+    }
+}
+
+/// `（置かなかった下書きを残した場所: <path> 。当たった行: …）` for a check's one-line reason.
+pub fn kept_draft_note(kept: Option<&str>, hits: &[String]) -> String {
+    let mut parts = Vec::new();
+    if let Some(p) = kept {
+        parts.push(format!("置かなかった下書きを残した場所: {p} "));
+    }
+    if !hits.is_empty() {
+        parts.push(format!("絶対パスが当たった行（伏せ字）: {}", hits.join(" / ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", parts.join("。"))
+    }
 }
 
 /// What became of rebuilding a wrong re-run script.
