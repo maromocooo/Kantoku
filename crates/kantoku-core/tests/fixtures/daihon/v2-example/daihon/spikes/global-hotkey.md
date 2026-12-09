@@ -1,6 +1,6 @@
 ---
 id: global-hotkey
-deadline: 2026-12-09
+deadline: 2099-12-31
 risk:
   - input-device
   - os-permission

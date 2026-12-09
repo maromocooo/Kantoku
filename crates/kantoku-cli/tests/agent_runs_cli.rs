@@ -311,7 +311,7 @@ fn spike_run_records_no_go_with_evidence_a_finding_and_a_notice() {
     let p = &agents.prompts()[0];
     assert!(p.contains("グローバルなキーボードショートカットを受け取れるか"), "{p}");
     assert!(p.contains("p1: "), "{p}");
-    assert!(p.contains("2026-12-09"), "{p}");
+    assert!(p.contains("2099-12-31"), "{p}");
     assert!(p.contains("prototypes/global-hotkey/"), "{p}");
 
     let st = read_json(&root.join("daihon/state/spikes/global-hotkey.json"));
@@ -431,7 +431,8 @@ fn spike_run_without_the_setting_records_and_prints_the_command() {
 fn spike_run_asks_what_to_do_with_an_overdue_spike_before_running() {
     let (_d, root) = sample_repo();
     let path = root.join("daihon/spikes/global-hotkey.md");
-    let text = std::fs::read_to_string(&path).unwrap().replace("deadline: 2026-12-09", "deadline: 2020-01-01");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("deadline: 2099-12-31\n"), "写しに置き換える元の期限の行がある");
+    let text = std::fs::read_to_string(&path).unwrap().replace("deadline: 2099-12-31", "deadline: 2020-01-01");
     std::fs::write(&path, text).unwrap();
     let agents = Agents::new(|_, _| MockResponse {
         stdout: "KANTOKU_SPIKE_RESULT: go\nKANTOKU_SPIKE_CRITERION: p1 met\nKANTOKU_SPIKE_CRITERION: p2 met\n\

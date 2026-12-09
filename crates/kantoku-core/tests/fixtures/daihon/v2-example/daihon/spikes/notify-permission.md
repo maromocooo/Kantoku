@@ -1,6 +1,6 @@
 ---
 id: notify-permission
-deadline: 2026-12-05
+deadline: 2099-12-31
 risk:
   - os-permission
 ---
