@@ -98,6 +98,18 @@ fn state_files_carry_no_absolute_paths() {
     assert_eq!(c2.result, CheckResult::Error, "{c2:?}");
     assert!(c2.summary.as_deref().unwrap_or("").contains(SCRIPT_HAS_ABSOLUTE_PATH), "{c2:?}");
     assert!(!root.join("daihon/state/scripts/hello/s1-c2.sh").exists(), "the script with an absolute path is not placed");
+    // The draft is kept as it was under `.kantoku/verify/` (not drafts/rerun/lint),
+    // and the line that hit is shown redacted.
+    let kept = c2.kept_draft.as_deref().expect("kept draft");
+    assert!(kept.starts_with(".kantoku/verify/unplaced/hello/s1-c2-") && kept.ends_with(".sh"), "{kept}");
+    let kept_text = std::fs::read_to_string(root.join(kept)).unwrap();
+    assert!(kept_text.contains("# daihon-check: hello/s1-c2"), "{kept_text}");
+    // The model works in the copy of the working folder: its absolute path stays as it was.
+    assert!(kept_text.contains("\ncd /"), "kept as it was: {kept_text}");
+    assert!(c2.hit_lines.iter().any(|l| l.contains("cd .")), "{c2:?}");
+    assert!(!c2.hit_lines.iter().any(|l| l.contains(&root_text)), "{c2:?}");
+    let summary = c2.summary.as_deref().unwrap_or("");
+    assert!(summary.contains(kept) && !summary.contains(&root_text), "{summary}");
     assert!(root.join("daihon/state/scripts/hello/s1-c1.sh").is_file());
 
     let text = std::fs::read_to_string(root.join("daihon/state/scenarios/hello.json")).unwrap();

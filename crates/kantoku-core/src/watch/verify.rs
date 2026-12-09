@@ -645,7 +645,49 @@ impl Run<'_> {
             diagnosis: None,
             repair: None,
             rewrites_exhausted: None,
+            kept_draft: None,
+            hit_lines: Vec::new(),
         }
+    }
+
+    /// Keep a draft that was not placed, as it is (never rewritten), under
+    /// `.kantoku/verify/unplaced/<scenario>/<check>-<time>.sh` of the working
+    /// folder (not the copy the watch runs in, not the script directory). An
+    /// earlier kept draft is never overwritten. Returns the place relative to
+    /// the repository root.
+    fn keep_draft(&self, sid: &str, cid: &str, text: &str) -> Option<String> {
+        use std::io::Write as _;
+        let dir = self.state_dir.join("verify").join("unplaced").join(sid);
+        std::fs::create_dir_all(&dir).ok()?;
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut n = 1u32;
+        let path = loop {
+            let name = if n == 1 { format!("{cid}-{stamp}.sh") } else { format!("{cid}-{stamp}-{n}.sh") };
+            let p = dir.join(name);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(mut f) => {
+                    f.write_all(text.as_bytes()).ok()?;
+                    break p;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+                Err(_) => return None,
+            }
+        };
+        Some(match path.strip_prefix(self.root) {
+            Ok(r) => r.to_string_lossy().into_owned(),
+            Err(_) => crate::redact::Redactor::for_repo(self.root).text(&path.to_string_lossy()),
+        })
+    }
+
+    /// A draft not placed because it carries an absolute path: keep it and
+    /// pick the lines that carried one (redacted). Returns the kept place, the
+    /// lines and the note for the one-line reason.
+    fn keep_abspath_draft(&self, project: &Project, sid: &str, check: &Check, body: &str) -> (Option<String>, Vec<String>, String) {
+        let text = with_header(body, sid, &check.id, &check.def_hash);
+        let kept = self.keep_draft(sid, &check.id, &text);
+        let hits = private_path_lines(&project.redactor(), &text);
+        let note = super::runner::kept_draft_note(kept.as_deref(), &hits);
+        (kept, hits, note)
     }
 
     fn verify_check(
@@ -941,6 +983,7 @@ impl Run<'_> {
                                 summary = format!("{reason}。{note}");
                                 o.diagnosis = Some(diagnosis);
                                 o.repair = repair;
+                                o.kept_draft = exhausted.as_ref().and_then(|e| e.kept_draft.clone());
                                 o.rewrites_exhausted = exhausted;
                             }
                         }
@@ -1040,9 +1083,10 @@ impl Run<'_> {
                 self,
                 RepairOutcome::RewriteFailed,
                 format!(
-                    "スクリプトの作り直しを試したが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置き換えなかった（{}）。強いモデルの見立て: {why}",
+                    "スクリプトの作り直しを試したが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置き換えなかった（{}）{}。強いモデルの見立て: {why}",
                     ex.reason.failed_ja(),
-                    ex.last
+                    ex.last,
+                    ex.kept_note()
                 ),
             );
             if let Diagnosed::Failed { exhausted, .. } = &mut d {
@@ -1062,7 +1106,8 @@ impl Run<'_> {
             );
         }
         if project.redactor().has_private_path(body) {
-            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、{SCRIPT_HAS_ABSOLUTE_PATH}"));
+            let (_, _, note) = self.keep_abspath_draft(project, sid, check, body);
+            return fail(self, RepairOutcome::RewriteFailed, format!("スクリプトの作り直しを試したが、{SCRIPT_HAS_ABSOLUTE_PATH}{note}"));
         }
         // The rewrite already ran twice from `.kantoku/` (the run-twice check);
         // the old script stays until it passes.
@@ -1185,6 +1230,7 @@ impl Run<'_> {
             Some(m) => match self.rewrite_after_first_pass(project, &m, sid, step_title, check, context, rel, &a, &b, &shown) {
                 Ok(done) => return done,
                 Err((note, exhausted)) => {
+                    o.kept_draft = exhausted.as_ref().and_then(|e| e.kept_draft.clone());
                     o.rewrites_exhausted = exhausted;
                     format!("{base}。{note}")
                 }
@@ -1249,9 +1295,10 @@ impl Run<'_> {
         let Linted { reply, rejected, checked, .. } = linted;
         if let Some(ex) = rejected {
             let note = format!(
-                "書き直させたが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置き換えなかった（通ったにしない）: {}",
+                "書き直させたが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置き換えなかった（通ったにしない）: {}{}",
                 ex.reason.failed_ja(),
-                ex.last
+                ex.last,
+                ex.kept_note()
             );
             return Err((note, Some(ex)));
         }
@@ -1259,7 +1306,8 @@ impl Run<'_> {
             return Err((format!("書き直させたが、書き直しがなかった（強いモデルの所見: {}）", one_line(&reply.summary)), None));
         };
         if project.redactor().has_private_path(body) {
-            return Err((format!("書き直させたが、{SCRIPT_HAS_ABSOLUTE_PATH}"), None));
+            let (_, _, note) = self.keep_abspath_draft(project, sid, check, body);
+            return Err((format!("書き直させたが、{SCRIPT_HAS_ABSOLUTE_PATH}{note}"), None));
         }
         let Some(run) = checked else {
             return Err(("書き直させたが、置く前に走らせられなかった".into(), None));
@@ -1520,6 +1568,10 @@ impl Run<'_> {
                 ));
                 let mut drafts = rewrites.clone();
                 drafts.push(what);
+                let kept_draft = self.keep_draft(sid, &check.id, &text);
+                if let Some(p) = &kept_draft {
+                    self.note(&format!("{sid}/{}: 置かなかった最後の下書きを {p} に残しました", check.id));
+                }
                 return Ok(Linted {
                     reply,
                     rejected: Some(RewritesExhausted {
@@ -1527,6 +1579,7 @@ impl Run<'_> {
                         rewrites: rewrites.len() as u32,
                         drafts,
                         last: shown,
+                        kept_draft,
                     }),
                     rewrites,
                     checked: None,
@@ -1643,10 +1696,12 @@ impl Run<'_> {
         if let Some(ex) = rejected {
             // Never placed, never recorded: the check is not "passed".
             o.summary = Some(format!(
-                "強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置かなかった（通ったにしない）: {}",
+                "強いモデルが書いたスクリプトが、{LINT_REWRITE_LIMIT} 回書き直させても{}ため置かなかった（通ったにしない）: {}{}",
                 ex.reason.failed_ja(),
-                ex.last
+                ex.last,
+                ex.kept_note()
             ));
+            o.kept_draft = ex.kept_draft.clone();
             o.rewrites_exhausted = Some(ex);
             return o;
         }
@@ -1656,7 +1711,10 @@ impl Run<'_> {
             // Kantoku never rewrites it, so one carrying a home / temp /
             // repository absolute path is not placed at all.
             if project.redactor().has_private_path(body) {
-                o.summary = Some(format!("{SCRIPT_HAS_ABSOLUTE_PATH}（置かなかった。次の見張りで強いモデルに書き直させる）"));
+                let (kept, hits, note) = self.keep_abspath_draft(project, sid, check, body);
+                o.summary = Some(format!("{SCRIPT_HAS_ABSOLUTE_PATH}（置かなかった。次の見張りで強いモデルに書き直させる）{note}"));
+                o.kept_draft = kept;
+                o.hit_lines = hits;
                 return o;
             }
             let rel = project.script_path(sid, &check.id);
@@ -1846,6 +1904,17 @@ fn draft_run(r: &ScriptRun) -> lint::DraftRun {
         elapsed: r.elapsed,
         leftovers: r.leftovers,
     }
+}
+
+/// The lines of `text` that carry an absolute path to replace, as
+/// `<n> 行目: <line>` with the paths replaced (at most 5, 200 characters each).
+fn private_path_lines(redactor: &crate::redact::Redactor, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| redactor.has_private_path(l))
+        .take(5)
+        .map(|(i, l)| format!("{} 行目: {}", i + 1, one_line(&redactor.text(l))))
+        .collect()
 }
 
 /// One line of at most 200 characters.
