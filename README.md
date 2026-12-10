@@ -303,6 +303,31 @@ dev に入れる
 - Each wait, stop and failed run is written once to `<REPO>/.kantoku/notifications.jsonl` with `kind: auto_fix` and `data.reason` (nothing is sent outside). While a fix loop runs, `<REPO>/.kantoku/auto-fix-running.json` holds its `pid`, `scenario`, `started_at` and `ends_by`.
 - With `DAIHON_AGENT` set, `--enable`, `--disable`, `--release` and `--resume` are refused (an agent does not turn this on for itself).
 
+### Investigating a stopped scenario (`kantoku investigate`)
+
+```bash
+kantoku investigate [--root REPO] SCENARIO [--investigator claude|none|cmd:<command line>] [--json]
+```
+
+`kantoku investigate` hands a stopped scenario to an investigator, which only reads, and gets back its cause sorted into one of four kinds, with evidence and a place to fix:
+
+| `cause` | Meaning | Example |
+|---|---|---|
+| `tool` | the tools (Kantoku, Daihon, Sakka) | the lint before placing a script matched too much |
+| `script` | the script: check definitions, re-run scripts or the testbed originals disagree with the product | a check asks for wording no requirement has |
+| `product` | the product under development lacks or breaks a feature | the subcommand in the requirements does not exist yet |
+| `environment` | outside the code: machine, network, credentials, tool versions | a needed tool is not on `PATH` |
+
+- Materials: the newest untriaged stuck finding of the scenario and the places it lists, up to 3 newest run records (`.kantoku/auto-fix/runs/`), the fix loop tasks and transcripts of up to 3 newest runs (`.kantoku/tasks/`), unplaced drafts, the scenario detail, and a summary of up to 10 newest run records of other scenarios. With neither a task nor a run record, the investigator is not called and the command exits non-zero.
+- The answer is the last JSON object on the investigator's standard output (or the `structured_output` of the last line whose `type` is `result`), with the required keys `cause`, `kind`, `diagnosis`, `evidence`, `how_to_confirm`, `fix_target`, `request` (a draft request for the entry point) and `check_proposal` (a check that fails on the code before the fix), and the optional `outlook`, `overreach` and `refused`. A missing or empty key, or an unknown `cause`, is reported as malformed with the key names.
+- Read-only: the prompt tells the investigator not to write files, not to read outside the project and `tool_sources` (not even to see whether a settings or credentials file exists), not to run reproduction steps or tests, and not to record human checks. Kantoku compares the working tree (untracked files too, except `.kantoku/` and `.daihon/`) and the files under `tool_sources` before and after the call; if anything changed, the answer is discarded (`discarded`) and the changed files are named. They are not reverted or removed.
+- The full text of every call (status, prompt, output, result, the command and arguments actually started, `missing`, `changed`, `denials`) is kept, unredacted, in `.kantoku/investigations/<YYYYMMDD-HHMMSS>-<scenario>.json`; nothing is written to the script directory. What is printed (`--json` too) has absolute paths redacted (home to `~`, temporary folders to `$TMPDIR`, the repository root to `.`). The exit code is 0 only for `ok`.
+- The investigator is chosen by `--investigator`, then `KANTOKU_INVESTIGATOR`, then `investigator` in the settings, then Claude Code. `cmd:<command line>` gets the prompt on standard input and in `KANTOKU_PROMPT_FILE`, and runs at the repository root (`KANTOKU_ROOT`). `none` calls nothing and exits non-zero. The investigator process gets `DAIHON_AGENT=kantoku-investigator` and `GEKIDAN_INSIDE_RUN` (the parent's value, else `kantoku-investigate`). With `GEKIDAN_INSIDE_RUN` set in the environment, `kantoku investigate` refuses (it cannot be called from inside a fix loop or an investigator); `DAIHON_AGENT` alone is accepted.
+- Settings: `investigate.json` in the daemon state dir (`KANTOKU_STATE_DIR`), all optional: `tool_sources` (folders of tool sources the investigator may read), `timeout` (default `10m`; past it the investigator and its children are stopped, status `timeout`), `per_day` (default `6` calls per project per local day, counting calls by hand and by the daemon whatever the result), `investigator`, `claude_command` and `claude_args`.
+- Default Claude Code call: the command name and argument list live in one place in Kantoku (`DEFAULT_CLAUDE_ARGS`): `claude -p --restricted --tools Read,Grep,Glob --add-dir {tool_sources} --permission-prompts none --strict-mcp-config --no-session-persistence --disable-slash-commands --output-format stream-json --verbose --json-schema {schema}`, with the prompt on standard input at the repository root. Only the Read, Grep and Glob tools; reading is limited to the current directory and `tool_sources`; user, project and MCP settings are not loaded; operations that need approval are refused with nobody answering. Do not drop `--restricted`. `{tool_sources}` becomes one element per folder (with none, it and the element before it are dropped) and `{schema}` the answer form as one-line JSON Schema.
+- Replacing the call: `claude_command` (a string, default `claude`) and `claude_args` (a list of strings, with the same `{tool_sources}` and `{schema}` elements) in `investigate.json`. When replaced, the human output says `claude_args`. The file comparison, the time and daily limits, the redaction and the full-text record still apply. Refused operations (`permission_denials`) are counted as `denials` and do not by themselves discard the answer.
+- Verified with Claude Code 2.1.340 on macOS. Not yet verified (untested): the behavior on Linux, and how a user `CLAUDE.md` is treated.
+
 ## Typical Workflow
 
 1. Add a project in the sidebar (**+**) with its name and local repository path.
