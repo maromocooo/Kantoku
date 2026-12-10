@@ -91,9 +91,57 @@ pub enum SpikeRunResult {
     Overdue { spike: String, deadline: Option<String>, prompt: String, choices: Vec<String> },
     /// もう結果がある（やり直すなら `force`）。
     AlreadyDecided { spike: String, result: String },
-    /// 強いモデルが決められなかった（何も記録していない）。
-    Undecided { spike: String, evidence: String, transcript: Option<String> },
+    /// 強いモデルが決められなかった（結果も発見も知らせも置いていない）。
+    /// 試作の箱があれば作業中のフォルダに残し、人が箱を見て記録するコマンドを `next` に出す。
+    Undecided(Box<SpikeUndecidedReport>),
     Recorded(Box<SpikeRunReport>),
+}
+
+/// 強いモデルが決められなかった回の報告（`--json` では `outcome: undecided` の中身）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpikeUndecidedReport {
+    pub spike: String,
+    pub evidence: String,
+    pub transcript: Option<String>,
+    /// 作業中のフォルダに残した試作の箱（`prototypes/<id>/`）。無ければ `null`。
+    pub r#box: Option<String>,
+    /// 人が箱を見て自分の端末で記録するコマンド（箱が無ければ空）。
+    pub next: Vec<String>,
+    pub notes: Vec<String>,
+    /// 試作の箱だけの commit（`.daihon.toml` の `[commit] spikes`。箱を残したときだけ）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<SpikeCommit>,
+}
+
+impl SpikeUndecidedReport {
+    pub fn render_text(&self) -> String {
+        let mut o = format!(
+            "先行調査 {}: 強いモデルは決められませんでした（結果は記録していません）\n  根拠: {}\n",
+            self.spike, self.evidence
+        );
+        match &self.r#box {
+            Some(b) => o.push_str(&format!("  試作の箱: {b}（作業中のフォルダに残しました。箱を見て、自分で結果を記録してください）\n")),
+            None => o.push_str("  試作の箱はありません（強いモデルは箱を作りませんでした）\n"),
+        }
+        for n in &self.notes {
+            o.push_str(&format!("  注意: {n}\n"));
+        }
+        if let Some(t) = &self.transcript {
+            o.push_str(&format!("  やりとり: {t}\n"));
+        }
+        for n in &self.next {
+            o.push_str(&format!("  次（箱を見た人が自分の端末で）: {n}\n"));
+        }
+        if let Some(c) = &self.commit {
+            o.push_str(&c.render_text_box_only());
+        }
+        o
+    }
+}
+
+/// 人が箱を見て自分の端末で先行調査の結果を記録するコマンド。
+pub fn human_record_command(spike: &str, box_rel: &str) -> String {
+    format!("daihon check spike {spike} --go|--conditional <条件>|--no-go --reason <根拠> --box {box_rel}")
 }
 
 /// 強いモデルに渡すプロンプト。
@@ -267,18 +315,48 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
         )
     })?;
     let evidence = reply.evidence.clone().unwrap_or_default();
+    let box_rel = box_dir(&spike);
+    // 試作の箱の外で変わったファイル（作業中のフォルダには持ち込まない）。
+    let outside: Vec<String> = result
+        .changed_files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|p| !p.starts_with(&box_rel))
+        .collect();
+    let outside_note =
+        (!outside.is_empty()).then(|| format!("試作の箱の外のファイルが変わりました（戻していません）: {}", outside.join(", ")));
     let Some(verdict) = reply.result else {
-        return Ok(SpikeRunResult::Undecided {
+        // 決められなかった回も、強いモデルが作った試作の箱は作業中のフォルダに残す（結果は記録しない）。
+        let made_box = work.join(&box_rel).is_dir();
+        if made_box && work != root {
+            crate::watch::snapshot::copy_back(&work.join(&box_rel), &root.join(&box_rel))
+                .map_err(|e| format!("試作の箱を作業中のフォルダに書き戻せません: {e}"))?;
+        }
+        let mut notes = snapshot_notes;
+        notes.extend(outside_note);
+        let (next, commit) = if made_box {
+            let commit = spike_commit::commit_spike(
+                root,
+                &SpikeWrites::undecided_box(&spike, &box_rel),
+            );
+            (vec![human_record_command(&spike, &box_rel)], Some(commit))
+        } else {
+            (Vec::new(), None)
+        };
+        return Ok(SpikeRunResult::Undecided(Box::new(SpikeUndecidedReport {
             spike,
-            evidence: if evidence.is_empty() { "（根拠の行なし）".into() } else { evidence },
+            evidence: if evidence.trim().is_empty() { "（根拠の行なし）".into() } else { evidence },
             transcript,
-        });
+            r#box: made_box.then_some(box_rel),
+            next,
+            notes,
+            commit,
+        })));
     };
     if evidence.trim().is_empty() {
         return Err(format!("強いモデルの答えに根拠（`{EVIDENCE_MARKER}`）がないため、記録しません"));
     }
     let mut notes = snapshot_notes;
-    let box_rel = box_dir(&spike);
     if work != root && work.join(&box_rel).is_dir() {
         // 試作の箱は、写しから作業中のフォルダへ書き戻す。
         crate::watch::snapshot::copy_back(&work.join(&box_rel), &root.join(&box_rel))
@@ -292,15 +370,7 @@ pub fn run_spike(root: &Path, runner: &dyn WorkerRunner, opts: &SpikeRunOptions)
     if !unknown.is_empty() {
         notes.push(format!("定義にない合格条件の答えは捨てました: {}", unknown.join(", ")));
     }
-    let outside: Vec<String> = result
-        .changed_files
-        .iter()
-        .map(|f| f.path.clone())
-        .filter(|p| !p.starts_with(&format!("prototypes/{spike}/")))
-        .collect();
-    if !outside.is_empty() {
-        notes.push(format!("試作の箱の外のファイルが変わりました（戻していません）: {}", outside.join(", ")));
-    }
+    notes.extend(outside_note);
     let has_box = root.join(&box_rel).is_dir();
     let actor = runner.name();
     project

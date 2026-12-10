@@ -428,6 +428,88 @@ fn spike_run_without_the_setting_records_and_prints_the_command() {
 }
 
 #[test]
+fn an_undecided_spike_run_keeps_the_box_and_commits_only_the_box_when_the_setting_is_on() {
+    let (_d, root) = sample_repo();
+    let cfg = std::fs::read_to_string(root.join(".daihon.toml")).unwrap_or_default();
+    std::fs::write(root.join(".daihon.toml"), format!("{cfg}\n[commit]\nspikes = true\n")).unwrap();
+    std::fs::write(root.join("memo.txt"), "base\n").unwrap();
+    commit_all(&root);
+    git(&root, &["config", "user.name", "runner"]);
+    git(&root, &["config", "user.email", "runner@example.invalid"]);
+    std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+    git(&root, &["add", "notes.txt"]);
+    std::fs::write(root.join("memo.txt"), "base\nedit\n").unwrap();
+    let findings_before = std::fs::read_dir(root.join("daihon/state/findings")).map(|d| d.count()).unwrap_or(0);
+
+    let agents = spike_agents("undecided");
+    let deps = CliDeps::default().with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey", "--force"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let subject = git_out(&root, &["log", "-1", "--format=%s"]);
+    assert!(subject.contains("kantoku spike run global-hotkey") && subject.contains("undecided"), "{subject}");
+    let mut files: Vec<String> =
+        git_out(&root, &["show", "--name-only", "--format=", "HEAD"]).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    files.sort();
+    assert_eq!(files, vec!["prototypes/global-hotkey/.gitignore".to_string(), "prototypes/global-hotkey/README.md".to_string()]);
+    let st = git_out(&root, &["status", "--porcelain"]);
+    assert!(st.lines().any(|l| l == "A  notes.txt"), "{st}");
+    assert!(st.lines().any(|l| l == " M memo.txt"), "{st}");
+    assert!(!st.lines().any(|l| l[3..].starts_with("daihon/") || l[3..].starts_with("prototypes/")), "{st}");
+    assert!(!root.join("daihon/state/spikes/global-hotkey.json").exists());
+    assert_eq!(std::fs::read_dir(root.join("daihon/state/findings")).map(|d| d.count()).unwrap_or(0), findings_before);
+    let short = git_out(&root, &["rev-parse", "--short=7", "HEAD"]);
+    for want in ["記録していません", "prototypes/global-hotkey/", "daihon check spike global-hotkey", "--box", short.trim()] {
+        assert!(out.contains(want), "{want}:\n{out}");
+    }
+}
+
+#[test]
+fn an_undecided_spike_run_without_the_setting_leaves_the_box_and_prints_the_commands() {
+    let (_d, root) = sample_repo();
+    let head = git_out(&root, &["rev-parse", "HEAD"]);
+    let agents = spike_agents("undecided");
+    let deps = CliDeps::default().with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey", "--force", "--json"]);
+    assert_eq!(code, EXIT_OK, "{out}\n{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["outcome"], "undecided", "{out}");
+    assert_eq!(v["box"], "prototypes/global-hotkey/", "{out}");
+    let next = v["next"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect::<Vec<_>>().join(" ");
+    assert!(next.contains("daihon check spike global-hotkey") && next.contains("--box"), "{out}");
+    assert_eq!(v["commit"]["made"], false, "{out}");
+    let cmd = v["commit"]["command"].as_str().unwrap();
+    assert!(cmd.contains("git commit") && cmd.contains("prototypes/global-hotkey/") && !cmd.contains("daihon/"), "{cmd}");
+    assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), head);
+    assert!(root.join("prototypes/global-hotkey/README.md").is_file());
+    assert!(!root.join("daihon/state/spikes/global-hotkey.json").exists());
+}
+
+#[test]
+fn an_undecided_spike_run_without_a_box_still_fails_and_says_so() {
+    let (_d, root) = sample_repo();
+    let head = git_out(&root, &["rev-parse", "HEAD"]);
+    let agents = Agents::new(|_, _| MockResponse {
+        stdout: "KANTOKU_SPIKE_RESULT: undecided\nKANTOKU_SPIKE_EVIDENCE: 見られないので決められない\n".into(),
+        writes: vec![("outside.txt".into(), "outside\n".into())],
+        ..Default::default()
+    });
+    let deps = CliDeps::default().with_agents(agents.factory());
+    let (code, out, err) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey", "--force"]);
+    assert_eq!(code, EXIT_FAILED, "{out}\n{err}");
+    for want in ["記録していません", "試作の箱はありません", "試作の箱の外のファイルが変わりました（戻していません）", "outside.txt"] {
+        assert!(out.contains(want), "{want}:\n{out}");
+    }
+    assert!(!root.join("outside.txt").exists());
+    let (code, out, _) = run_cli(&deps, &["spike", "run", "--root", s(&root), "global-hotkey", "--force", "--json"]);
+    assert_eq!(code, EXIT_FAILED, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["box"], serde_json::Value::Null, "{out}");
+    assert_eq!(v["next"], serde_json::json!([]), "{out}");
+    assert!(v.get("commit").is_none(), "{out}");
+    assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
 fn spike_run_asks_what_to_do_with_an_overdue_spike_before_running() {
     let (_d, root) = sample_repo();
     let path = root.join("daihon/spikes/global-hotkey.md");

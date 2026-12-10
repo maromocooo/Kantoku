@@ -193,11 +193,8 @@ pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _
             SpikeRunResult::AlreadyDecided { spike, result } => {
                 let _ = writeln!(out, "先行調査 {spike} にはもう結果があります（{result}）。やり直すなら --force");
             }
-            SpikeRunResult::Undecided { spike, evidence, transcript } => {
-                let _ = writeln!(out, "先行調査 {spike}: 強いモデルは決められませんでした（記録していません）\n  {evidence}");
-                if let Some(t) = transcript {
-                    let _ = writeln!(out, "  やりとり: {t}");
-                }
+            SpikeRunResult::Undecided(rep) => {
+                let _ = write!(out, "{}", rep.render_text());
             }
             SpikeRunResult::Recorded(rep) => {
                 let _ = write!(out, "{}", rep.render_text());
@@ -206,7 +203,9 @@ pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _
     }
     Ok(match r {
         SpikeRunResult::Overdue { .. } | SpikeRunResult::AlreadyDecided { .. } => EXIT_REFUSED,
-        SpikeRunResult::Undecided { .. } => EXIT_FAILED,
+        // 決められなかった回は、試作の箱を残したときだけ 0（人が箱を見て記録する）。
+        SpikeRunResult::Undecided(rep) if rep.r#box.is_some() => EXIT_OK,
+        SpikeRunResult::Undecided(_) => EXIT_FAILED,
         SpikeRunResult::NothingToRun { .. } | SpikeRunResult::Recorded(_) => EXIT_OK,
     })
 }
