@@ -297,6 +297,7 @@ kantoku daemon status [--json]                        # auto_fix: limits・day�
 
 ```bash
 kantoku investigate [--root REPO] SCENARIO [--investigator claude|none|cmd:<コマンド行>] [--json]
+kantoku investigate [--root REPO] --counts [--json]
 ```
 
 `kantoku investigate` は、止まった行を調べ役に渡し、原因を 4 つに仕分けた答えを、根拠と直す先つきの決まった型で受け取ります。調べ役は読むだけです。
@@ -316,6 +317,8 @@ kantoku investigate [--root REPO] SCENARIO [--investigator claude|none|cmd:<コ�
 - 設定: デーモンの状態のフォルダ（`KANTOKU_STATE_DIR`）の `investigate.json`。どれも任意です: `tool_sources`（読める道具のソースのフォルダの並び）・`timeout`（既定 `10m`。過ぎたら調べ役とその子のプロセスを止めて `timeout`）・`per_day`（既定 `6`。1 つのプロジェクトで手元の日付の 1 日に呼べる回数。手で呼んだ分とデーモンが呼んだ分を合わせ、結果によらず数える）・`investigator`・`claude_command`・`claude_args`。
 - 既定の Claude Code の呼び方は、Kantoku の中の 1 か所（`DEFAULT_CLAUDE_ARGS`）に置いています: `claude -p --restricted --tools Read,Grep,Glob --add-dir {tool_sources} --permission-prompts none --strict-mcp-config --no-session-persistence --disable-slash-commands --output-format stream-json --verbose --json-schema {schema}`。頼みの文は標準入力で渡し、カレントディレクトリはリポジトリのルートです。読む道具は Read・Grep・Glob だけ、読める範囲はカレントディレクトリと `tool_sources`、ユーザーとプロジェクトの設定と MCP の設定は読み込まず、確認が要る操作は誰も答えずに断られます。`--restricted` は外さないでください。`{tool_sources}` は場所 1 つに 1 要素（空なら、その要素と直前の要素を除く）、`{schema}` は答えの型を 1 行の JSON Schema にしたものに置き換えます。
 - 差し替え: `investigate.json` の `claude_command`（文字列。既定 `claude`）と `claude_args`（文字列の並び。`{tool_sources}`・`{schema}` も使える）。差し替えたときは画面に `claude_args` と出ます。差し替えても、ファイルの比べ・時間と 1 日の上限・伏せ字・全文の置き場はそのまま効きます。断られた操作（`permission_denials`）は `denials` として数え、それだけで答えを捨てません。
+- 同じ種類が続いたとき: `kantoku_investigation.status` が `ok` の発見（仕分け済みも含む）を、`kind`（前後の空白を除き、英字の大文字と小文字を区別しない）で数えます。デーモンが調べ役の結果が `ok` の詰まりの発見を置くとき、同じ種類の前の発見があれば、カードの詳しい説明に `同じ種類が <n> 回め（前の発見: <id>, …）`（id は古い順）の 1 行が入り、`kantoku_investigation.repeat` が `<n>` になります。手で呼んで `ok` のときも、`これまでのカードで同じ種類: <数> 件（<id>, …）` の 1 行が出て、`--json` に `repeat` が入ります。前に同じ種類が無ければ、この 1 行も `repeat` もありません。
+- 原因ごとの数: `kantoku investigate --counts`（`--root` を付けなければ今いるフォルダ）は、調べ役の結果が `ok` の発見を数え、原因（道具の側・台本の側・製品の側・環境）ごとの数と、細かい種類ごとの数・原因・発見の id を、数の多い順に出します。`--json` では `causes`（`tool`・`script`・`product`・`environment` をキーにした数。0 も出す）と `kinds`（`kind`・`cause`・`count`・`findings` の並び）を出します。調べ役は呼ばず、1 日の上限（`per_day`）にも数えません。
 - 確かめた版は Claude Code 2.1.340（macOS）です。まだ確かめていない（未確認）こと: Linux での挙動と、ユーザーの CLAUDE.md があるときの扱い。
 
 ## 基本の使い方

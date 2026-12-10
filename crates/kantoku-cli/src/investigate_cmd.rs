@@ -2,12 +2,13 @@
 //!
 //! ```text
 //! kantoku investigate [--root REPO] SCENARIO [--investigator claude|none|cmd:<コマンド行>] [--json]
+//! kantoku investigate [--root REPO] --counts [--json]
 //! ```
 //!
 //! 中身は [`kantoku_core::investigate`]。ここは表示（伏せ字にする）と終了コードだけ。
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use kantoku_core::daemon;
@@ -24,8 +25,11 @@ pub(crate) struct InvestigateArgs {
     #[arg(long, value_name = "DIR", default_value = ".")]
     root: PathBuf,
     /// Scenario whose stop to investigate.
-    #[arg(value_name = "SCENARIO")]
-    scenario: String,
+    #[arg(value_name = "SCENARIO", required_unless_present = "counts", conflicts_with = "counts")]
+    scenario: Option<String>,
+    /// Count findings already investigated (status ok) by cause and by kind. Does not call the investigator.
+    #[arg(long)]
+    counts: bool,
     /// Investigator: claude, none or cmd:<command line> (default: $KANTOKU_INVESTIGATOR, else
     /// `investigator` in <daemon state dir>/investigate.json, else claude).
     #[arg(long, value_name = "INVESTIGATOR")]
@@ -39,15 +43,19 @@ pub(crate) struct InvestigateArgs {
 
 pub(crate) fn run(a: &InvestigateArgs, out: &mut dyn Write, err: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
-    let (_, state_dir) = daemon::resolve_daemon_paths(None, a.state_dir.clone());
     let redactor = Redactor::for_repo(&root);
-    let opts = Options { scenario: a.scenario.clone(), investigator: a.investigator.clone(), state_dir };
+    if a.counts {
+        return run_counts(&root, a.json, &redactor, out, err);
+    }
+    let scenario = a.scenario.clone().unwrap_or_default();
+    let (_, state_dir) = daemon::resolve_daemon_paths(None, a.state_dir.clone());
+    let opts = Options { scenario: scenario.clone(), investigator: a.investigator.clone(), state_dir };
     match investigate::investigate(&root, &opts) {
         Err(refusal) => {
             let msg = redactor.text(refusal.message());
             let _ = writeln!(err, "kantoku investigate: {msg}");
             if a.json {
-                print_json(out, &json!({ "status": "refused", "reason": refusal.code(), "message": msg, "scenario": a.scenario }));
+                print_json(out, &json!({ "status": "refused", "reason": refusal.code(), "message": msg, "scenario": scenario }));
             }
             Ok(match refusal {
                 investigate::Refusal::Usage(_) => EXIT_USAGE,
@@ -56,14 +64,75 @@ pub(crate) fn run(a: &InvestigateArgs, out: &mut dyn Write, err: &mut dyn Write)
             })
         }
         Ok(o) => {
+            let previous = previous_same_kind(&root, &o);
             if a.json {
-                print_json(out, &outcome_json(&o, &redactor));
+                let mut v = outcome_json(&o, &redactor);
+                if !previous.is_empty() {
+                    v["repeat"] = json!(previous.len() + 1);
+                }
+                print_json(out, &v);
             } else {
-                print_human(&o, &redactor, out);
+                print_human(&o, &previous, &redactor, out);
             }
             Ok(if o.status == "ok" { EXIT_OK } else { EXIT_FAILED })
         }
     }
+}
+
+/// 結果が `ok` のとき、調べ役が付けた細かい種類と同じ種類の、前の発見の id（古い順。stuck-cause-repeat の r3）。
+fn previous_same_kind(root: &Path, o: &Outcome) -> Vec<String> {
+    if o.status != "ok" {
+        return Vec::new();
+    }
+    let Some(kind) = o.result.as_ref().and_then(|r| r.get("kind")).and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    match kantoku_core::notice::open_project(root) {
+        Ok(p) => investigate::same_kind_findings(&p, kind),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `kantoku investigate --counts`（stuck-cause-repeat の r4）。調べ役は呼ばず、1 日の上限にも数えない。
+fn run_counts(root: &Path, as_json: bool, r: &Redactor, out: &mut dyn Write, err: &mut dyn Write) -> CmdResult {
+    let project = match kantoku_core::notice::open_project(root) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = r.text(&e);
+            let _ = writeln!(err, "kantoku investigate: {msg}");
+            if as_json {
+                print_json(out, &json!({ "status": "refused", "reason": "usage", "message": msg }));
+            }
+            return Ok(EXIT_FAILED);
+        }
+    };
+    let c = investigate::counts(&project);
+    if as_json {
+        let mut v = c.to_json();
+        r.json(&mut v);
+        print_json(out, &v);
+        return Ok(EXIT_OK);
+    }
+    let total: usize = c.causes.iter().map(|x| x.1).sum();
+    let mut s = format!("調べ役の仕分けが付いた発見: {total} 件\n原因ごと:\n");
+    for (k, n) in &c.causes {
+        s.push_str(&format!("  {}（{k}）: {n} 件\n", investigate::cause_label(k)));
+    }
+    s.push_str("細かい種類ごと（数の多い順）:\n");
+    if c.kinds.is_empty() {
+        s.push_str("  （無し）\n");
+    }
+    for k in &c.kinds {
+        s.push_str(&format!(
+            "  {}: {} 件（{}）: {}\n",
+            k.kind,
+            k.count,
+            investigate::cause_label(&k.cause),
+            k.findings.join(", ")
+        ));
+    }
+    let _ = write!(out, "{}", r.text(&s));
+    Ok(EXIT_OK)
 }
 
 fn outcome_json(o: &Outcome, r: &Redactor) -> Value {
@@ -101,7 +170,7 @@ fn field(res: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
     }
 }
 
-fn print_human(o: &Outcome, r: &Redactor, out: &mut dyn Write) {
+fn print_human(o: &Outcome, previous: &[String], r: &Redactor, out: &mut dyn Write) {
     let mut s = String::new();
     match o.status.as_str() {
         "ok" => {
@@ -113,6 +182,9 @@ fn print_human(o: &Outcome, r: &Redactor, out: &mut dyn Write) {
                 investigate::cause_label(&cause),
                 field(&res, "kind").unwrap_or_default()
             ));
+            if !previous.is_empty() {
+                s.push_str(&format!("これまでのカードで同じ種類: {} 件（{}）\n", previous.len(), previous.join(", ")));
+            }
             for (k, label) in [
                 ("diagnosis", "見立て"),
                 ("evidence", "根拠"),

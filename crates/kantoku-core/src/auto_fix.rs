@@ -2302,11 +2302,24 @@ fn add_investigation_to_finding(
     detail: &mut String,
     extra: &mut serde_json::Map<String, serde_json::Value>,
     inv: Option<&crate::investigate::Summary>,
+    project: &daihon_core::Project,
 ) {
     if let Some(i) = inv {
         detail.push('\n');
         detail.push_str(&i.finding_line());
-        extra.insert(crate::investigate::FINDING_KEY.into(), i.to_json());
+        let mut v = i.to_json();
+        // 同じ細かい種類の前の発見があれば、1 行と repeat を足す（stuck-cause-repeat の r1・r2）。
+        if i.is_ok() {
+            if let Some(k) = &i.kind {
+                let prev = crate::investigate::same_kind_findings(project, k);
+                if let Some(line) = crate::investigate::repeat_line(&prev) {
+                    detail.push('\n');
+                    detail.push_str(&line);
+                    v["repeat"] = serde_json::json!(prev.len() + 1);
+                }
+            }
+        }
+        extra.insert(crate::investigate::FINDING_KEY.into(), v);
     }
 }
 
@@ -2402,7 +2415,7 @@ fn place_unplaced_finding(
     let mut detail = format!(
         "Kantoku のデーモンが回した {sc} の修正ループで、担当のシナリオの自動のチェックのうち通っていないのは、{UNPLACED_PHRASE}ので確かめられなかったものだけでした: {lines}。入れられずに終わった回には数えていません。残した下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決め、triage.md で仕分けてください。仕分けるまで、デーモンはこのシナリオを選びません。相談: sakka consult --finding {fid}"
     );
-    add_investigation_to_finding(&mut detail, &mut extra, inv);
+    add_investigation_to_finding(&mut detail, &mut extra, inv, &project);
     let finding = daihon_core::Finding {
         daihon: 2,
         id: fid.clone(),
@@ -2579,7 +2592,7 @@ fn place_stopped_finding(
     let mut detail = format!(
         "Kantoku のデーモンが自動で回した {sc} の修正ループを止めました（{why}）。数えが 0 に戻ってから止まるまでに数えた回ごとに、時刻・結果・判定と、調べるのに要る記録の場所（リポジトリのルートから）を並べます。\n\n{sections}\n止めを外すには kantoku auto-fix --release {sc} を打ちます。相談: sakka consult --finding {fid}"
     );
-    add_investigation_to_finding(&mut detail, &mut extra, inv);
+    add_investigation_to_finding(&mut detail, &mut extra, inv, &project);
     let finding = daihon_core::Finding {
         daihon: 2,
         id: fid.clone(),

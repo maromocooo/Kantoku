@@ -939,6 +939,99 @@ pub fn normalize_kind(raw: &str) -> Option<String> {
     ok.then_some(k)
 }
 
+/// 種類の名前の比べ方（stuck-cause-repeat の r1）。前後の空白を除き、英字の大文字と小文字を区別しない。
+fn kind_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+/// 台本の発見のうち、調べ役の結果が `ok` のものの `(id, at, cause, kind)`（仕分け済みも含む）。
+fn ok_investigated(project: &daihon_core::Project) -> Vec<(String, String, String, String)> {
+    let mut v: Vec<(String, String, String, String)> = project
+        .script
+        .state
+        .findings
+        .iter()
+        .filter_map(|f| {
+            let inv = f.extra.get(FINDING_KEY)?.as_object()?;
+            if inv.get("status").and_then(Value::as_str).map(str::trim) != Some("ok") {
+                return None;
+            }
+            let kind = kind_key(inv.get("kind").and_then(Value::as_str)?);
+            if kind.is_empty() {
+                return None;
+            }
+            let cause = inv.get("cause").and_then(Value::as_str).map(|c| c.trim().to_string()).unwrap_or_default();
+            Some((f.id.clone(), f.at.clone(), cause, kind))
+        })
+        .collect();
+    // 古い順（時刻、同じなら id）。
+    v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// 調べ役が `ok` で同じ細かい種類 `kind` を付けた、前の発見の id（古い順。stuck-cause-repeat の r1）。
+pub fn same_kind_findings(project: &daihon_core::Project, kind: &str) -> Vec<String> {
+    let k = kind_key(kind);
+    if k.is_empty() {
+        return Vec::new();
+    }
+    ok_investigated(project).into_iter().filter(|x| x.3 == k).map(|x| x.0).collect()
+}
+
+/// 発見の詳しい説明に入れる、同じ種類が続いていることの 1 行（stuck-cause-repeat の r2）。前が無ければ `None`。
+pub fn repeat_line(previous: &[String]) -> Option<String> {
+    (!previous.is_empty()).then(|| format!("同じ種類が {} 回め（前の発見: {}）", previous.len() + 1, previous.join(", ")))
+}
+
+/// 細かい種類ごとの数（`kantoku investigate --counts`）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct KindCount {
+    pub kind: String,
+    pub cause: String,
+    pub count: usize,
+    pub findings: Vec<String>,
+}
+
+/// 原因ごとと細かい種類ごとの数（stuck-cause-repeat の r4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counts {
+    /// [`CAUSES`] の順の `(cause, 数)`。
+    pub causes: Vec<(String, usize)>,
+    /// 数の多い順（同じなら種類の名前の順）。
+    pub kinds: Vec<KindCount>,
+}
+
+impl Counts {
+    pub fn to_json(&self) -> Value {
+        let mut c = serde_json::Map::new();
+        for (k, n) in &self.causes {
+            c.insert(k.clone(), json!(n));
+        }
+        json!({ "causes": Value::Object(c), "kinds": self.kinds })
+    }
+}
+
+/// そのプロジェクトの、調べ役の結果が `ok` の発見を数える（調べ役は呼ばない）。
+pub fn counts(project: &daihon_core::Project) -> Counts {
+    let all = ok_investigated(project);
+    let mut causes: Vec<(String, usize)> = CAUSES.iter().map(|c| (c.to_string(), 0)).collect();
+    let mut kinds: Vec<KindCount> = Vec::new();
+    for (id, _, cause, kind) in all {
+        if let Some(e) = causes.iter_mut().find(|e| e.0 == cause) {
+            e.1 += 1;
+        }
+        match kinds.iter_mut().find(|k| k.kind == kind) {
+            Some(k) => {
+                k.count += 1;
+                k.findings.push(id);
+            }
+            None => kinds.push(KindCount { kind, cause, count: 1, findings: vec![id] }),
+        }
+    }
+    kinds.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.kind.cmp(&b.kind)));
+    Counts { causes, kinds }
+}
+
 /// デーモンが残す、調べの結果の要点（台本の発見と知らせの `data` に入れてよいものだけ）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -1192,6 +1285,16 @@ mod tests {
         let (_, a) = claude_command_line(&cfg, &[]);
         assert!(!a.contains(&"--add-dir".to_string()));
         assert!(!a.iter().any(|s| s == TOOL_SOURCES_SLOT));
+    }
+
+    #[test]
+    fn repeat_line_counts_previous_plus_one() {
+        assert_eq!(repeat_line(&[]), None);
+        assert_eq!(
+            repeat_line(&["f-1".to_string(), "f-2".to_string()]).as_deref(),
+            Some("同じ種類が 3 回め（前の発見: f-1, f-2）")
+        );
+        assert_eq!(kind_key(" Lint-Overmatch "), "lint-overmatch");
     }
 
     #[test]
