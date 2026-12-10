@@ -268,6 +268,10 @@ pub struct ScenarioMemo {
     /// 前に数えた「入れられずに終わった回」の理由の控え。数えが 0 に戻るときに消える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reason: Option<FailReason>,
+    /// 数えた回（数えが 0 に戻ってから）の、回の記録の場所（`.kantoku/auto-fix/runs/…json`。古い順）。
+    /// 数えが 0 に戻るときに消える。止めたときに置く詰まりの発見に並べる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counted_runs: Vec<String>,
 }
 
 /// 入れられずに終わった回の理由（[`ScenarioMemo::last_reason`]）。
@@ -492,6 +496,7 @@ pub fn release(state_dir: &Path, root: &Path, scenario: &str) -> Result<Option<(
             s.stopped = false;
             s.unplaced_finding = None;
             s.last_reason = None;
+            s.counted_runs.clear();
         }
         if memo.notified.as_deref() == Some("scenario_stopped") {
             memo.notified = None;
@@ -1076,6 +1081,7 @@ fn tick(s: &Shared) {
                         sm.failures = 0;
                         sm.stopped = false;
                         sm.last_reason = None;
+                        sm.counted_runs.clear();
                     }
                     sm.def = cur;
                 }
@@ -1232,6 +1238,14 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
     set_live(s, &root_key, Live { state: "running", reason: None, running: Some(running) });
     log(&format!("{} の {} を回します（{} まで）", c.root.display(), c.scenario, ends_by_s));
 
+    // 回の記録（.kantoku/auto-fix/runs/）に残す、始めたときの HEAD と、その回に使う道具の作ったときの様子。
+    let meta = RunMeta {
+        started_at: started_at.clone(),
+        stamp: started.format("%Y%m%d-%H%M%S").to_string(),
+        head: git_head(&c.root),
+        kantoku: build_info(&s.fix_exe),
+        tools: path_tools(),
+    };
     let deadline = Instant::now() + run_time;
     // 回し始める時点で commit していなかった変更（台本の `state/` の人の記録など）。直しのブランチに入れず、戻しもしない。
     let before = crate::auto_merge::toplevel(&c.root).map(|t| crate::auto_merge::changed_paths(&t)).unwrap_or_default();
@@ -1281,7 +1295,168 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
     if let Ok(mut g) = s.child.lock() {
         *g = None;
     }
-    finish(s, c, end, rebuild, &before);
+    finish(s, c, end, rebuild, &before, &meta);
+}
+
+/// 回の記録を置くフォルダ（`<リポジトリ>/` からの相対パス）。
+pub const RUNS_DIR: &str = ".kantoku/auto-fix/runs";
+/// 回の記録を、プロジェクトごとに新しいものからいくつまで残すか。
+pub const KEEP_RUNS: usize = 100;
+/// `build-info --json` を聞く道具（デーモンの `PATH` から探す）。
+const PATH_TOOLS: [&str; 3] = ["daihon", "sakka", "gekidan"];
+
+/// 回し始めたときに控える、回の記録の中身の一部。
+struct RunMeta {
+    started_at: String,
+    /// 回の記録のファイルの名前の頭（`YYYYMMDD-HHMMSS`）。
+    stamp: String,
+    head: Option<String>,
+    kantoku: serde_json::Value,
+    tools: serde_json::Map<String, serde_json::Value>,
+}
+
+/// 作業中のフォルダの HEAD の commit（取れなければ `None`）。
+fn git_head(root: &Path) -> Option<String> {
+    let out = git_no_locks(root)
+        .args(["rev-parse", "HEAD"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+/// `<exe> build-info --json` の答え（JSON のオブジェクト）。答えないか 10 秒で終わらなければ `null`。
+fn build_info(exe: &Path) -> serde_json::Value {
+    let mut cmd = Command::new(exe);
+    cmd.args(["build-info", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return serde_json::Value::Null;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return serde_json::Value::Null;
+            }
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut text);
+    }
+    match serde_json::from_str::<serde_json::Value>(text.trim()) {
+        Ok(v) if v.is_object() => v,
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// デーモンの `PATH` にある `daihon`・`sakka`・`gekidan` のうち、`build-info --json` に答えたものの答え（名前がキー）。
+fn path_tools() -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    let Some(path) = std::env::var_os("PATH") else {
+        return out;
+    };
+    for name in PATH_TOOLS {
+        let Some(exe) = std::env::split_paths(&path)
+            .map(|d| d.join(name))
+            .find(|p| is_executable(p))
+        else {
+            continue;
+        };
+        let v = build_info(&exe);
+        if !v.is_null() {
+            out.insert(name.to_string(), v);
+        }
+    }
+    out
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        m.is_file()
+    }
+}
+
+/// 回の記録を `.kantoku/auto-fix/runs/<YYYYMMDD-HHMMSS>-<シナリオ>.json` に置き（前の回は上書きしない）、
+/// 新しいものから [`KEEP_RUNS`] 個より古いものを消す。置いた場所（リポジトリのルートからの相対パス）を返す。
+fn write_run_record(
+    root: &Path,
+    sc: &str,
+    meta: &RunMeta,
+    outcome: &str,
+    branch: Option<&str>,
+    fix: Option<serde_json::Value>,
+) -> Option<String> {
+    let dir = root.join(RUNS_DIR);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log(&format!("{} を作れません: {e}", dir.display()));
+        return None;
+    }
+    let base = format!("{}-{sc}", meta.stamp);
+    let name = (1..)
+        .map(|n| {
+            if n == 1 {
+                format!("{base}.json")
+            } else {
+                format!("{base}-{n}.json")
+            }
+        })
+        .find(|n| !dir.join(n).exists())
+        .unwrap_or_else(|| format!("{base}.json"));
+    let record = serde_json::json!({
+        "scenario": sc,
+        "started_at": meta.started_at,
+        "finished_at": now_rfc3339(),
+        "outcome": outcome,
+        "branch": branch,
+        "head": meta.head,
+        "fix": fix,
+        "kantoku": meta.kantoku,
+        "tools": meta.tools,
+    });
+    if let Err(e) = write_json(&dir.join(&name), &record) {
+        log(&format!("回の記録を書けません: {e}"));
+        return None;
+    }
+    prune_runs(&dir, KEEP_RUNS);
+    Some(format!("{RUNS_DIR}/{name}"))
+}
+
+/// 回の記録を、名前（始めた時刻が頭）の新しいものから `keep` 個だけ残す。
+fn prune_runs(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".json"))
+        .collect();
+    names.sort();
+    let extra = names.len().saturating_sub(keep);
+    for n in &names[..extra] {
+        let _ = std::fs::remove_file(dir.join(n));
+    }
 }
 
 /// 作り直しのコマンドの終わり方。
@@ -1582,7 +1757,14 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, before: &std::collections::BTreeSet<String>) {
+fn finish(
+    s: &Shared,
+    c: &Candidate,
+    end: RunEnd,
+    rebuild: Option<Rebuild>,
+    before: &std::collections::BTreeSet<String>,
+    meta: &RunMeta,
+) {
     let root = &c.root;
     let sc = c.scenario.as_str();
     // 作り直して、開発役を呼ばずに判定を出し直したか。
@@ -1595,6 +1777,8 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     let mut closing: Option<crate::auto_merge::ClosingList> = None;
     // 担当のシナリオで、再実行用スクリプトが置かれなかったので確かめられなかったチェック（判定の締めの一覧から）。
     let mut unplaced_items: Vec<Unplaced> = Vec::new();
+    // その回の `kantoku fix --json` の出力（判定を出さずに終わったときは無し）。回の記録に残す。
+    let mut fix_json: Option<serde_json::Value> = None;
     let outcome: String = match end {
         RunEnd::Interrupted => {
             log(&format!("{sc} はデーモンを止めたので途中で止めました（数えません）"));
@@ -1630,6 +1814,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                 "worker_failed".into()
             }
             Ok(v) => {
+                fix_json = Some(v.clone());
                 unplaced_items = unplaced_of(&v, sc);
                 if v.get("merge").and_then(|m| m.as_str()) == Some("ok") {
                     verdict = "merge してよい".into();
@@ -1734,8 +1919,24 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
         Disposal::Decision { .. } => "decision".into(),
     };
     let branch = disposal.branch();
+    // 回の記録の結果（知らせの data.reason と同じ名前）。数えた回・デーモン全体を止めた回・置かれなかった回は
+    // その結果、ほかは直しの行き先の知らせの名前。
+    let record_outcome = if counted || global.is_some() || unplaced_finding.is_some() {
+        outcome.clone()
+    } else {
+        match &disposal {
+            Disposal::Nothing | Disposal::Kept { error: None, .. } => outcome.clone(),
+            Disposal::Left(_) => "fix_left".into(),
+            Disposal::Merged { .. } => "merged".into(),
+            Disposal::Kept { error: Some(_), .. } => "merge_failed".into(),
+            Disposal::Decision { .. } => "owner_decision".into(),
+        }
+    };
+    let run_record = write_run_record(root, sc, meta, &record_outcome, branch.as_deref(), fix_json);
     let now = now_rfc3339();
     let mut notices: Vec<(String, String, String, serde_json::Value)> = Vec::new();
+    // 止めたときの、数えた回の記録の場所（古い順）と、scenario_stopped の知らせの位置。
+    let mut stopped_runs: Option<(Vec<String>, usize, String)> = None;
     let result = update(&s.state_dir, |_, st| {
         let memo = st.repos.entry(c.reg.root.clone()).or_default();
         memo.last = Some(LastRun {
@@ -1750,6 +1951,9 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             let sm = memo.scenario_mut(sc);
             sm.failures += 1;
             sm.def = def.clone();
+            if let Some(r) = &run_record {
+                sm.counted_runs.push(r.clone());
+            }
             let n = sm.failures;
             // 前に数えた回と理由を比べる（結果の種類と、通っていない自動のチェックの集まり）。
             let mut reason = FailReason::new(&outcome, unpassed.as_deref(), &now);
@@ -1823,6 +2027,16 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             let stop_same = same_reason_stop && prev_at.is_some() && streak >= 2;
             if (n >= MAX_FAILURES || stop_same) && !sm.stopped {
                 sm.stopped = true;
+                let why = if stop_same && n < MAX_FAILURES {
+                    format!(
+                        "前の回（{}）と同じ理由で {streak} 回め入れられずに終わった",
+                        prev_at.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    format!("{n} 回入れられずに終わった")
+                };
+                // scenario_stopped の知らせは、すぐ下で notices の末尾に足す。
+                stopped_runs = Some((sm.counted_runs.clone(), notices.len(), why));
                 let body = if stop_same && n < MAX_FAILURES {
                     format!(
                         "{sc} が前の回（{}）と同じ理由で {streak} 回め入れられずに終わったので、{MAX_FAILURES} 回を待たずに止めました。このシナリオはもう選びません。チェックの定義が変わるか、kantoku auto-fix --release {sc} を打つと、数えが 0 に戻って止めも外れます（同じ理由で止めずに {MAX_FAILURES} 回まで数えるには、auto-fix.json に \"same_reason_stop\": false を書きます）。\n",
@@ -1947,6 +2161,20 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     });
     if let Err(e) = result {
         log(&e);
+    }
+    // シナリオを止めたら、数えた回ごとの記録の場所をまとめた詰まりの発見を 1 つ置き、知らせに id を入れる。
+    if let Some((runs, idx, why)) = stopped_runs {
+        match place_stopped_finding(root, sc, &runs, &why) {
+            Ok(fid) => {
+                if let Some(n) = notices.get_mut(idx).filter(|n| n.0 == "scenario_stopped") {
+                    n.3["finding"] = serde_json::Value::String(fid.clone());
+                    n.2.push_str(&format!(
+                        "数えた回の記録の場所を、詰まりの発見 {fid} にまとめました（相談: sakka consult --finding {fid}）。\n"
+                    ));
+                }
+            }
+            Err(e) => log(&format!("{sc} を止めたときの詰まりの発見を置けません: {e}")),
+        }
     }
     for (reason, title, body, mut extra) in notices {
         if let Some(o) = extra.as_object_mut() {
@@ -2078,6 +2306,183 @@ fn place_unplaced_finding(root: &Path, sc: &str, items: &[Unplaced]) -> Result<S
         extra,
     };
     project.add_finding_redacted(finding).map_err(|e| e.to_string())?;
+    Ok(fid)
+}
+
+/// 止めたときの詰まりの発見に付ける、定義していないキー（`scenario` と、数えた回の記録の場所の並び `runs`）。
+pub const STOPPED_MARK: &str = "kantoku_auto_fix_stopped";
+
+/// 数えた回 1 つを、回の記録（[`RUNS_DIR`]）から読んで、詳しい説明の節にする。
+fn stopped_run_section(root: &Path, sc: &str, n: usize, record: &str) -> String {
+    let v: serde_json::Value = std::fs::read_to_string(root.join(record))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let at = v
+        .get("started_at")
+        .and_then(|x| x.as_str())
+        .unwrap_or("時刻不明");
+    let outcome = v.get("outcome").and_then(|x| x.as_str()).unwrap_or("不明");
+    let fix = v.get("fix").filter(|f| f.is_object());
+    let verdict = match fix {
+        Some(f) => {
+            let word = if f.get("merge").and_then(|m| m.as_str()) == Some("ok") {
+                "merge してよい"
+            } else {
+                "merge しない"
+            };
+            match f
+                .get("merge_reason")
+                .and_then(|r| r.as_str())
+                .map(|r| crate::agent_runs::one_line(r, 200))
+                .filter(|r| !r.is_empty())
+            {
+                Some(r) => format!("{word}（{r}）"),
+                None => word.to_string(),
+            }
+        }
+        None => "判定なし（kantoku fix が判定を出さずに終わった）".to_string(),
+    };
+    let mut o = format!(
+        "{n}. {at} 結果: {outcome}（{}） 判定: {verdict}\n",
+        reason_ja(outcome)
+    );
+    o.push_str(&format!("   - 回の記録: {record} \n"));
+    let mut tasks: Vec<String> = Vec::new();
+    let mut logs: Vec<String> = Vec::new();
+    if let Some(f) = fix {
+        let attempts = f
+            .get("attempts")
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for a in &attempts {
+            if let Some(t) = a
+                .get("task")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+            {
+                if !tasks.iter().any(|x| x == t) {
+                    tasks.push(t.to_string());
+                }
+            }
+            if let Some(t) = a
+                .get("transcript")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+            {
+                if !logs.iter().any(|x| x == t) {
+                    logs.push(t.to_string());
+                }
+            }
+        }
+        if let Some(t) = f
+            .pointer("/task/path")
+            .and_then(|t| t.as_str())
+            .filter(|t| !t.is_empty())
+        {
+            if !tasks.iter().any(|x| x == t) {
+                tasks.push(t.to_string());
+            }
+        }
+    }
+    for t in &tasks {
+        o.push_str(&format!("   - 修正ループのタスク: {t} \n"));
+    }
+    for t in &logs {
+        o.push_str(&format!("   - 開発役とのやりとりの記録: {t} \n"));
+    }
+    if tasks.is_empty() && logs.is_empty() {
+        o.push_str("   - 修正ループのタスクとやりとりの記録: なし（開発役を呼ぶ前に終わった）\n");
+    }
+    if let Some(f) = fix {
+        for u in unplaced_of(f, sc) {
+            match &u.draft {
+                Some(d) => o.push_str(&format!("   - 置かれなかった下書き（{}）: {d} \n", u.check)),
+                None => o.push_str(&format!(
+                    "   - 置かれなかった下書き（{}）: 残せなかった\n",
+                    u.check
+                )),
+            }
+        }
+    }
+    let commit_of = |x: Option<&serde_json::Value>| {
+        x.and_then(|b| b.get("commit"))
+            .and_then(|c| c.as_str())
+            .filter(|c| !c.is_empty())
+            .map(short)
+    };
+    let mut tools = vec![format!(
+        "kantoku {}",
+        commit_of(v.get("kantoku")).unwrap_or_else(|| "（分からない）".into())
+    )];
+    if let Some(t) = v.get("tools").and_then(|t| t.as_object()) {
+        for (name, b) in t {
+            tools.push(format!(
+                "{name} {}",
+                commit_of(Some(b)).unwrap_or_else(|| "（分からない）".into())
+            ));
+        }
+    }
+    o.push_str(&format!(
+        "   - 使った道具（名前と作ったときの commit）: {}\n",
+        tools.join("、")
+    ));
+    o
+}
+
+/// シナリオを止めたときの詰まりの発見（`kind: stuck`・`from: watcher`）を台本の `state/findings/` に置く。
+/// 詳しい説明に、数えた回ごとの時刻・結果・判定と記録の場所、使った道具を並べる。置いた発見の id を返す。
+fn place_stopped_finding(
+    root: &Path,
+    sc: &str,
+    runs: &[String],
+    why: &str,
+) -> Result<String, String> {
+    use crate::redact::RedactedWrites;
+    let mut project = notice::open_project(root)?;
+    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    let fid = notice::stuck::next_finding_id(&project, Some(sc), &today);
+    let sections = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| stopped_run_section(root, sc, i + 1, r))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sections = if sections.is_empty() {
+        "（回の記録は残っていません）\n".to_string()
+    } else {
+        sections
+    };
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        STOPPED_MARK.into(),
+        serde_json::json!({ "scenario": sc, "runs": runs }),
+    );
+    let finding = daihon_core::Finding {
+        daihon: 2,
+        id: fid.clone(),
+        at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+        from: daihon_core::FindingFrom::Watcher,
+        kind: "stuck".into(),
+        summary: format!(
+            "Kantoku のデーモンが {sc} を止めました（{why}）。調べるのに要る、数えた {} 回の記録の場所を詳しい説明に並べています",
+            runs.len()
+        ),
+        detail: Some(format!(
+            "Kantoku のデーモンが自動で回した {sc} の修正ループを止めました（{why}）。数えが 0 に戻ってから止まるまでに数えた回ごとに、時刻・結果・判定と、調べるのに要る記録の場所（リポジトリのルートから）を並べます。\n\n{sections}\n止めを外すには kantoku auto-fix --release {sc} を打ちます。相談: sakka consult --finding {fid}"
+        )),
+        suggestion: None,
+        scenario: Some(sc.into()),
+        check: None,
+        spike: None,
+        persona: None,
+        rehearsal: None,
+        extra,
+    };
+    project
+        .add_finding_redacted(finding)
+        .map_err(|e| e.to_string())?;
     Ok(fid)
 }
 
@@ -2418,6 +2823,131 @@ mod tests {
         let sm = st.repos["/r"].scenario("a").unwrap();
         assert_eq!(sm.failures, 0);
         assert!(sm.last_reason.is_none());
+    }
+
+    #[test]
+    fn release_forgets_the_counted_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        update(dir.path(), |_, st| {
+            let sm = st.repos.entry("/r".into()).or_default().scenario_mut("a");
+            sm.failures = 2;
+            sm.stopped = true;
+            sm.counted_runs = vec![
+                format!("{RUNS_DIR}/x-a.json"),
+                format!("{RUNS_DIR}/y-a.json"),
+            ];
+        })
+        .unwrap();
+        release(dir.path(), Path::new("/r"), "a").unwrap();
+        assert!(load_state(dir.path()).repos["/r"]
+            .scenario("a")
+            .unwrap()
+            .counted_runs
+            .is_empty());
+    }
+
+    fn meta(stamp: &str) -> RunMeta {
+        let mut tools = serde_json::Map::new();
+        tools.insert(
+            "daihon".into(),
+            serde_json::json!({ "name": "daihon", "commit": "abcdef0123456789" }),
+        );
+        RunMeta {
+            started_at: "2026-12-10T10:00:00+09:00".into(),
+            stamp: stamp.into(),
+            head: Some("1111111111111111111111111111111111111111".into()),
+            kantoku: serde_json::json!({ "name": "kantoku", "commit": "0123456789abcdef" }),
+            tools,
+        }
+    }
+
+    #[test]
+    fn run_records_are_not_overwritten_and_keep_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fix = serde_json::json!({ "merge": "blocked", "scenario": "a" });
+        let a = write_run_record(
+            root,
+            "a",
+            &meta("20261210-100000"),
+            "merge_blocked",
+            None,
+            Some(fix.clone()),
+        )
+        .unwrap();
+        let b = write_run_record(
+            root,
+            "a",
+            &meta("20261210-100000"),
+            "merge_blocked",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(a, format!("{RUNS_DIR}/20261210-100000-a.json"));
+        assert_ne!(a, b);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(&a)).unwrap()).unwrap();
+        assert_eq!(v["scenario"], "a");
+        assert_eq!(v["outcome"], "merge_blocked");
+        assert_eq!(v["fix"], fix);
+        assert_eq!(v["kantoku"]["commit"], "0123456789abcdef");
+        assert_eq!(v["tools"]["daihon"]["commit"], "abcdef0123456789");
+        let w: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(&b)).unwrap()).unwrap();
+        assert!(w["fix"].is_null());
+
+        let runs = root.join(RUNS_DIR);
+        for i in 0..5 {
+            std::fs::write(runs.join(format!("20261209-00000{i}-z.json")), "{}").unwrap();
+        }
+        prune_runs(&runs, 3);
+        let mut left: Vec<String> = std::fs::read_dir(&runs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "20261209-000004-z.json",
+                "20261210-100000-a-2.json",
+                "20261210-100000-a.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn stopped_section_lists_the_record_task_log_drafts_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fix = serde_json::json!({
+            "merge": "blocked",
+            "merge_reason": "担当の a が通っていない",
+            "attempts": [{ "task": ".kantoku/tasks/t-a.md", "transcript": ".kantoku/tasks/t-a-attempt1.log" }],
+            "unverified": [{ "check": "a/s1-c1", "unplaced": true, "draft": ".kantoku/verify/unplaced/a/s1-c1.sh" }],
+        });
+        let rec = write_run_record(
+            root,
+            "a",
+            &meta("20261210-100000"),
+            "merge_blocked",
+            None,
+            Some(fix),
+        )
+        .unwrap();
+        let s = stopped_run_section(root, "a", 1, &rec);
+        for want in [
+            rec.as_str(),
+            ".kantoku/tasks/t-a.md ",
+            ".kantoku/tasks/t-a-attempt1.log ",
+            ".kantoku/verify/unplaced/a/s1-c1.sh ",
+            "merge しない（担当の a が通っていない）",
+            "kantoku 0123456",
+            "daihon abcdef0",
+        ] {
+            assert!(s.contains(want), "{want} が無い: {s}");
+        }
     }
 
     #[test]
