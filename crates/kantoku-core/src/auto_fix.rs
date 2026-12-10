@@ -88,6 +88,15 @@ pub struct Limits {
     /// （数えずに `script_unplaced` で 1 回だけ知らせ、詰まりの発見を置いて仕分けを待つ）。【仮決め】
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub count_unplaced: bool,
+    /// 入れられずに終わった回が、同じシナリオの前に数えた回と同じ理由で 2 回めになったら、
+    /// 3 回を待たずにその場でそのシナリオを止めるか。無ければ `true`（`false` なら今までどおり
+    /// 3 回まで数え、知らせの本文で「同じ理由で <n> 回め」と言い分けるだけ）。【仮決め】
+    #[serde(default = "default_true")]
+    pub same_reason_stop: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `agent_limit_patterns` のキーが無いときの上限の文（机の上の調べからの候補で、本物の CLI ではまだ確かめていない）。
@@ -157,7 +166,16 @@ pub fn load_limits(state_dir: &Path) -> Option<Limits> {
             None => (DEFAULT_AGENT_LIMIT_PATTERNS.iter().map(|s| s.to_string()).collect(), default_source()),
         };
     let count_unplaced = v.get("count_unplaced").and_then(|b| b.as_bool()).unwrap_or(false);
-    Some(Limits { runs_per_day, run_time, poll, agent_limit_patterns, agent_limit_patterns_source, count_unplaced })
+    let same_reason_stop = v.get("same_reason_stop").and_then(|b| b.as_bool()).unwrap_or(true);
+    Some(Limits {
+        runs_per_day,
+        run_time,
+        poll,
+        agent_limit_patterns,
+        agent_limit_patterns_source,
+        count_unplaced,
+        same_reason_stop,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +265,51 @@ pub struct ScenarioMemo {
     /// 仕分けるまで、このシナリオは選ばない（仕分けたら消す）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unplaced_finding: Option<String>,
+    /// 前に数えた「入れられずに終わった回」の理由の控え。数えが 0 に戻るときに消える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<FailReason>,
+}
+
+/// 入れられずに終わった回の理由（[`ScenarioMemo::last_reason`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailReason {
+    /// 結果の種類（`merge_blocked`・`run_time`）。
+    pub outcome: String,
+    /// `merge_blocked` のときの、担当のシナリオの通っていない自動のチェック（並べ替え済み）。
+    /// 台本を開けなかったときは `null`（同じ理由とは言わない）。`run_time` のときは空。
+    #[serde(default)]
+    pub unpassed: Option<Vec<String>>,
+    /// その回の時刻（RFC 3339）。
+    pub at: String,
+    /// 同じ理由が続いた回の数（1 から）。
+    #[serde(default = "one")]
+    pub streak: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl FailReason {
+    /// 結果の種類と通っていないチェックの集まりから、理由の控えを作る（並びは問わない）。
+    pub fn new(outcome: &str, unpassed: Option<&[String]>, at: &str) -> Self {
+        let unpassed = if outcome == "run_time" {
+            Some(Vec::new())
+        } else {
+            unpassed.map(|u| {
+                let mut v: Vec<String> = u.to_vec();
+                v.sort();
+                v.dedup();
+                v
+            })
+        };
+        FailReason { outcome: outcome.to_string(), unpassed, at: at.to_string(), streak: 1 }
+    }
+
+    /// 前の回と同じ理由か（結果の種類と、通っていないチェックの集まりが同じ。数えられなかったときは違うとみなす）。
+    pub fn same_as(&self, prev: &FailReason) -> bool {
+        self.outcome == prev.outcome && self.unpassed.is_some() && self.unpassed == prev.unpassed
+    }
 }
 
 /// 直しが残って待っているときの中身。
@@ -428,6 +491,7 @@ pub fn release(state_dir: &Path, root: &Path, scenario: &str) -> Result<Option<(
             s.failures = 0;
             s.stopped = false;
             s.unplaced_finding = None;
+            s.last_reason = None;
         }
         if memo.notified.as_deref() == Some("scenario_stopped") {
             memo.notified = None;
@@ -556,7 +620,7 @@ fn reason_ja(reason: &str) -> &'static str {
         "merge_blocked" => "判定が「merge しない」だったか、担当のシナリオの自動のチェックに通っていないものがあった",
         "script_unplaced" => "再実行用スクリプトが置かれなかったので確かめられなかった（数えずに、仕分けを待つ）",
         "run_time" => "1 本の時間の上限を超えた",
-        "scenario_stopped" => "同じシナリオが 3 回入れられずに終わったので止めた",
+        "scenario_stopped" => "同じシナリオが 3 回入れられずに終わったか、同じ理由で 2 回めになったので止めた",
         "worker_failed" => "開発役の CLI が 0 でない終了コードで終わった",
         "agent_limit" => "エージェントの使用量の上限",
         "tool_stale" => "道具がいまのソースと違う",
@@ -1011,6 +1075,7 @@ fn tick(s: &Shared) {
                     if !sm.def.is_empty() && sm.def != cur {
                         sm.failures = 0;
                         sm.stopped = false;
+                        sm.last_reason = None;
                     }
                     sm.def = cur;
                 }
@@ -1631,6 +1696,8 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
     // 既定では入れられずに終わった回に数えず、台本の側の詰まりの発見を 1 つ置いて、仕分けを待つ
     // （auto-fix.json の count_unplaced が true なら、今までどおり merge_blocked として数える）。
     let count_unplaced = load_limits(&s.state_dir).is_some_and(|l| l.count_unplaced);
+    // 同じ理由で 2 回めになったら、3 回を待たずに止めるか（設定が無ければ止める）。
+    let same_reason_stop = load_limits(&s.state_dir).is_none_or(|l| l.same_reason_stop);
     let only_unplaced = outcome == "merge_blocked"
         && global.is_none()
         && !unplaced_items.is_empty()
@@ -1684,6 +1751,21 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             sm.failures += 1;
             sm.def = def.clone();
             let n = sm.failures;
+            // 前に数えた回と理由を比べる（結果の種類と、通っていない自動のチェックの集まり）。
+            let mut reason = FailReason::new(&outcome, unpassed.as_deref(), &now);
+            let prev_at = match &sm.last_reason {
+                Some(p) if reason.same_as(p) => {
+                    reason.streak = p.streak.max(1) + 1;
+                    Some(p.at.clone())
+                }
+                _ => None,
+            };
+            let streak = reason.streak;
+            sm.last_reason = Some(reason);
+            let same_line = match &prev_at {
+                Some(at) => format!("前の回（{at}）と同じ理由で {streak} 回めです。\n"),
+                None => String::new(),
+            };
             let kept = match &branch {
                 Some(b) => format!("直しはブランチ {b} に残し、作業中のフォルダを dev の先頭に戻しました。"),
                 None => String::new(),
@@ -1692,7 +1774,7 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                 (
                     format!("自動の修正ループ: {sc} が時間の上限で終わりました"),
                     format!(
-                        "{sc} の修正ループが 1 本の時間の上限（run_time）を超えたので、開発役と修正ループを止めました。{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                        "{sc} の修正ループが 1 本の時間の上限（run_time）を超えたので、開発役と修正ループを止めました。{kept}{same_line}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
                     ),
                 )
             } else {
@@ -1709,14 +1791,14 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
                     (
                         format!("自動の修正ループ: {sc} は自動のチェックが全部通っていないので入れませんでした"),
                         format!(
-                            "{sc} の修正ループの判定は「merge してよい」でしたが、担当のシナリオの自動のチェックが全部通っていないので、dev に入れませんでした。\n{left}{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                            "{sc} の修正ループの判定は「merge してよい」でしたが、担当のシナリオの自動のチェックが全部通っていないので、dev に入れませんでした。\n{left}{kept}{same_line}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
                         ),
                     )
                 } else {
                     (
                         format!("自動の修正ループ: {sc} は「merge しない」でした"),
                         format!(
-                            "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。\n{left}{kept}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
+                            "{sc} の修正ループの判定は「merge しない」でした（詰まりと台本の側の食い違いを含む）。\n{left}{kept}{same_line}入れられずに終わった回: {n}/{MAX_FAILURES}。次のシナリオに進みます。\n"
                         ),
                     )
                 }
@@ -1732,17 +1814,32 @@ fn finish(s: &Shared, c: &Candidate, end: RunEnd, rebuild: Option<Rebuild>, befo
             if let Some(b) = &branch {
                 extra["branch"] = serde_json::Value::String(b.clone());
             }
+            if let Some(at) = &prev_at {
+                extra["same_reason"] = serde_json::Value::Bool(true);
+                extra["same_reason_count"] = serde_json::json!(streak);
+                extra["previous_at"] = serde_json::Value::String(at.clone());
+            }
             notices.push((outcome.clone(), title, body, extra));
-            if n >= MAX_FAILURES && !sm.stopped {
+            let stop_same = same_reason_stop && prev_at.is_some() && streak >= 2;
+            if (n >= MAX_FAILURES || stop_same) && !sm.stopped {
                 sm.stopped = true;
-                notices.push((
-                    "scenario_stopped".into(),
-                    format!("自動の修正ループ: {sc} を止めました"),
+                let body = if stop_same && n < MAX_FAILURES {
                     format!(
-                        "{sc} が {n} 回入れられずに終わったので、このシナリオはもう選びません。チェックの定義が変わるか、kantoku auto-fix --release {sc} を打つと、数えが 0 に戻って止めも外れます。\n"
-                    ),
-                    serde_json::json!({ "failures": n }),
-                ));
+                        "{sc} が前の回（{}）と同じ理由で {streak} 回め入れられずに終わったので、{MAX_FAILURES} 回を待たずに止めました。このシナリオはもう選びません。チェックの定義が変わるか、kantoku auto-fix --release {sc} を打つと、数えが 0 に戻って止めも外れます（同じ理由で止めずに {MAX_FAILURES} 回まで数えるには、auto-fix.json に \"same_reason_stop\": false を書きます）。\n",
+                        prev_at.as_deref().unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "{sc} が {n} 回入れられずに終わったので、このシナリオはもう選びません。{same_line}チェックの定義が変わるか、kantoku auto-fix --release {sc} を打つと、数えが 0 に戻って止めも外れます。\n"
+                    )
+                };
+                let mut data = serde_json::json!({ "failures": n });
+                if let Some(at) = &prev_at {
+                    data["same_reason"] = serde_json::Value::Bool(true);
+                    data["same_reason_count"] = serde_json::json!(streak);
+                    data["previous_at"] = serde_json::Value::String(at.clone());
+                }
+                notices.push(("scenario_stopped".into(), format!("自動の修正ループ: {sc} を止めました"), body, data));
             }
         }
         if let Some(fid) = &unplaced_finding {
@@ -2274,6 +2371,53 @@ mod tests {
         assert!(serde_json::to_value(&l).unwrap().get("count_unplaced").is_none());
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s","count_unplaced":true}"#).unwrap();
         assert!(load_limits(dir.path()).unwrap().count_unplaced);
+    }
+
+    #[test]
+    fn same_reason_stop_defaults_to_true_and_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s"}"#).unwrap();
+        assert!(load_limits(dir.path()).unwrap().same_reason_stop);
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"runs_per_day":5,"run_time":"40s","same_reason_stop":false}"#)
+            .unwrap();
+        assert!(!load_limits(dir.path()).unwrap().same_reason_stop);
+    }
+
+    #[test]
+    fn same_reason_compares_the_outcome_and_the_set_of_unpassed_checks() {
+        let ab = vec!["a/s1-c1".to_string(), "a/s2-c1".to_string()];
+        let ba = vec!["a/s2-c1".to_string(), "a/s1-c1".to_string()];
+        let first = FailReason::new("merge_blocked", Some(&ab), "2026-12-10T10:00:00+09:00");
+        // 並びは問わない。
+        assert!(FailReason::new("merge_blocked", Some(&ba), "t").same_as(&first));
+        // 集まりが違えば違う。
+        assert!(!FailReason::new("merge_blocked", Some(&ab[..1]), "t").same_as(&first));
+        // 結果の種類が違えば違う。
+        assert!(!FailReason::new("run_time", Some(&ab), "t").same_as(&first));
+        // run_time は時間の上限で終わったことそのものが理由（通っていないチェックは見ない）。
+        let rt = FailReason::new("run_time", Some(&ab), "t");
+        assert!(FailReason::new("run_time", Some(&ab[..1]), "t").same_as(&rt));
+        // 数えられなかった（台本を開けなかった）ときは同じと言わない。
+        let none = FailReason::new("merge_blocked", None, "t");
+        assert!(!FailReason::new("merge_blocked", None, "t").same_as(&none));
+    }
+
+    #[test]
+    fn release_clears_the_previous_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Path::new("/r");
+        update(dir.path(), |_, st| {
+            let sm = st.repos.entry("/r".into()).or_default().scenario_mut("a");
+            sm.failures = 2;
+            sm.stopped = true;
+            sm.last_reason = Some(FailReason::new("run_time", None, "2026-12-10T10:00:00+09:00"));
+        })
+        .unwrap();
+        release(dir.path(), root, "a").unwrap();
+        let st = load_state(dir.path());
+        let sm = st.repos["/r"].scenario("a").unwrap();
+        assert_eq!(sm.failures, 0);
+        assert!(sm.last_reason.is_none());
     }
 
     #[test]
