@@ -554,7 +554,18 @@ pub fn run_with_progress(
     heartbeat: Option<Duration>,
     on_progress: &mut dyn FnMut(ProcessProgress),
 ) -> Result<ProcessOutput, ProcessError> {
-    run_with_policy(spec, TimeoutPolicy::WallClock(timeout), heartbeat, on_progress)
+    run_with_policy(spec, TimeoutPolicy::WallClock(timeout), heartbeat, None, on_progress)
+}
+
+/// Like [`run`], but also stops the program (and its whole process group) as soon as
+/// `cancel` becomes `true`. A cancelled run is reported like a timed-out one
+/// (`timed_out: true`); the caller tells them apart by looking at `cancel`.
+pub fn run_cancellable(
+    spec: &CommandSpec,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<ProcessOutput, ProcessError> {
+    run_with_policy(spec, TimeoutPolicy::WallClock(timeout), None, Some(cancel), &mut |_| {})
 }
 
 /// Like [`run_with_progress`], but uses an **activity-based idle timeout**
@@ -568,13 +579,14 @@ pub fn run_with_idle_timeout(
     heartbeat: Option<Duration>,
     on_progress: &mut dyn FnMut(ProcessProgress),
 ) -> Result<ProcessOutput, ProcessError> {
-    run_with_policy(spec, TimeoutPolicy::Idle(idle_timeout), heartbeat, on_progress)
+    run_with_policy(spec, TimeoutPolicy::Idle(idle_timeout), heartbeat, None, on_progress)
 }
 
 fn run_with_policy(
     spec: &CommandSpec,
     timeout_policy: TimeoutPolicy,
     heartbeat: Option<Duration>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     on_progress: &mut dyn FnMut(ProcessProgress),
 ) -> Result<ProcessOutput, ProcessError> {
     let effective_path: &str = match spec.env.get("PATH") {
@@ -706,7 +718,7 @@ fn run_with_policy(
             TimeoutPolicy::WallClock(limit) => started.elapsed() >= limit,
             TimeoutPolicy::Idle(Some(limit)) => last_activity.elapsed() >= limit,
             TimeoutPolicy::Idle(None) => false,
-        };
+        } || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if exceeded => {

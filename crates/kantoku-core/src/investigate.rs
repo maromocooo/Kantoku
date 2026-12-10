@@ -107,6 +107,9 @@ pub struct Config {
     pub claude_command: Option<String>,
     #[serde(default)]
     pub claude_args: Option<Vec<String>>,
+    /// デーモンが呼ぶ時点（`stop`・`first_failure`）。無ければ両方、空の並びなら呼ばない。
+    #[serde(default)]
+    pub on: Option<Vec<String>>,
 }
 
 impl Config {
@@ -717,6 +720,12 @@ fn stamp_name(root: &Path, scenario: &str) -> (PathBuf, String) {
 
 /// 調べる（r1〜r11・r13・r14）。呼ぶ前に止まったら `Err(Refusal)`。
 pub fn investigate(root: &Path, opts: &Options) -> Result<Outcome, Refusal> {
+    investigate_with(root, opts, None)
+}
+
+/// [`investigate`] に、止めの合図 `cancel` を足したもの（`true` になったら調べ役を子のプロセスごと止め、
+/// `timeout` で終わったのと同じ形で返す）。デーモンが使う。
+pub fn investigate_with(root: &Path, opts: &Options, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Outcome, Refusal> {
     if let Some(why) = inside_refusal() {
         return Err(Refusal::InsideRun(why));
     }
@@ -794,7 +803,10 @@ pub fn investigate(root: &Path, opts: &Options) -> Result<Outcome, Refusal> {
     let at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let started = Instant::now();
     let _ = std::fs::write(&prompt_file, &prompt_text);
-    let run = process::run(&spec, timeout);
+    let run = match cancel {
+        Some(c) => process::run_cancellable(&spec, timeout, c),
+        None => process::run(&spec, timeout),
+    };
     let _ = std::fs::remove_file(&prompt_file);
     let seconds = started.elapsed().as_secs_f64();
     let after = snapshot(root, &tool_sources);
@@ -881,6 +893,253 @@ pub fn investigate(root: &Path, opts: &Options) -> Result<Outcome, Refusal> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// デーモンから呼ぶ（daemon-investigate）
+// ---------------------------------------------------------------------------
+
+/// `on` の値: シナリオを止めたとき。
+pub const ON_STOP: &str = "stop";
+/// `on` の値: 入れられずに終わった回が、数えが 0 に戻ってから 1 回めのとき。
+pub const ON_FIRST_FAILURE: &str = "first_failure";
+/// 発見に付ける、定義していないキー。
+pub const FINDING_KEY: &str = "kantoku_investigation";
+/// 発見に入れる `kind` の長さの上限。
+pub const KIND_MAX: usize = 40;
+
+/// デーモンが呼ぶ時点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Triggers {
+    pub stop: bool,
+    pub first_failure: bool,
+}
+
+/// デーモンが調べ役を呼ぶ時点（r1・r2）。デーモンの状態のフォルダに `investigate.json` が無ければ `None`
+/// （環境に `KANTOKU_INVESTIGATOR` があっても呼ばない）。読めないときは両方（呼んで、読めない理由を結果に残す）。
+pub fn daemon_triggers(state_dir: &Path) -> Option<Triggers> {
+    if !state_dir.join(CONFIG_FILE).is_file() {
+        return None;
+    }
+    let on = Config::load(state_dir).ok().and_then(|c| c.on);
+    Some(match on {
+        None => Triggers { stop: true, first_failure: true },
+        Some(v) => Triggers {
+            stop: v.iter().any(|x| x.trim() == ON_STOP),
+            first_failure: v.iter().any(|x| x.trim() == ON_FIRST_FAILURE),
+        },
+    })
+}
+
+/// 発見に入れてよい形の `kind`（r11）。前後の空白を除いて英字を小文字にし、`^[a-z0-9]+(-[a-z0-9]+)*$` で
+/// 40 文字以内のときだけ返す。
+pub fn normalize_kind(raw: &str) -> Option<String> {
+    let k = raw.trim().to_ascii_lowercase();
+    let ok = !k.is_empty()
+        && k.len() <= KIND_MAX
+        && k.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+    ok.then_some(k)
+}
+
+/// デーモンが残す、調べの結果の要点（台本の発見と知らせの `data` に入れてよいものだけ）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// `ok`・`malformed`・`discarded`・`timeout`・`failed`・`limit`。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// 形の合う `kind`（[`normalize_kind`]）。合わなければ無し。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 調べ役が `kind` を返したが、形が合わなかったか。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kind_rejected: bool,
+    /// 全文の場所（リポジトリのルートから）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// `ok` でないときの理由（Kantoku が決まった文で書く。調べ役の出力は入れない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Summary {
+    pub fn is_ok(&self) -> bool {
+        self.status == "ok"
+    }
+
+    /// 知らせの `data.investigation` と発見の `kantoku_investigation` に入れる値（`status`・`cause`・`kind`・`file`）。
+    pub fn to_json(&self) -> Value {
+        let mut o = serde_json::Map::new();
+        o.insert("status".into(), json!(self.status));
+        if let Some(c) = &self.cause {
+            o.insert("cause".into(), json!(c));
+        }
+        if let Some(k) = &self.kind {
+            o.insert("kind".into(), json!(k));
+        }
+        if let Some(f) = &self.file {
+            o.insert("file".into(), json!(f));
+        }
+        Value::Object(o)
+    }
+
+    /// 発見の詳しい説明に入れる 1 行（r5・r7・r11。Kantoku が決まった文で書く）。
+    pub fn finding_line(&self) -> String {
+        if self.is_ok() {
+            let cause = cause_label(self.cause.as_deref().unwrap_or(""));
+            let kind = match &self.kind {
+                Some(k) => format!("（{k}）"),
+                None => "（細かい種類は形が合わないので入れていない）".to_string(),
+            };
+            let file = self.file.as_deref().unwrap_or("（全文を残せなかった）");
+            format!("調べ役: {cause}{kind}。見立て・根拠・頼む文の案は手元の {file} にある（台本には入れていない）")
+        } else {
+            format!("調べ役: 結果なし（{}）", self.reason.as_deref().unwrap_or(&self.status))
+        }
+    }
+}
+
+/// デーモンが呼んだ調べの結果。
+#[derive(Debug, Clone, Default)]
+pub struct DaemonResult {
+    pub summary: Summary,
+    /// 調べ役の答え（`ok` のときだけ。手元の知らせにだけ使い、台本には入れない）。
+    pub answer: Option<serde_json::Map<String, Value>>,
+    /// `ok` でないときの、手元の知らせに足す詳しい理由。
+    pub detail: Option<String>,
+}
+
+impl DaemonResult {
+    /// 前に `ok` で終わった調べの要点をそのまま使う（呼び直さない）。
+    pub fn reused(summary: Summary) -> Self {
+        DaemonResult { summary, answer: None, detail: None }
+    }
+
+    fn not_ok(status: &str, reason: String, detail: Option<String>, file: Option<String>) -> Self {
+        DaemonResult {
+            summary: Summary { status: status.into(), reason: Some(reason), file, ..Default::default() },
+            answer: None,
+            detail,
+        }
+    }
+
+    /// 手元の知らせ（`.kantoku/` にだけ書かれる）に足す節（r4・r7・r8）。見立てなどは伏せ字にする。
+    pub fn notice_section(&self, root: &Path) -> String {
+        let r = crate::redact::Redactor::for_repo(root);
+        let one = |v: Option<&Value>| -> String {
+            let t = match v {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) | None => String::new(),
+                Some(v) => v.to_string(),
+            };
+            let t = r.text(t.trim());
+            if t.is_empty() {
+                "（無し）".into()
+            } else {
+                t.replace('\n', "\n    ")
+            }
+        };
+        if !self.summary.is_ok() {
+            let mut o = format!("{}\n", self.summary.finding_line());
+            if let Some(d) = self.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                o.push_str(&format!("  詳しく: {}\n", r.text(d.trim()).replace('\n', "\n    ")));
+            }
+            if let Some(f) = &self.summary.file {
+                o.push_str(&format!("  記録: {f}\n"));
+            }
+            return o;
+        }
+        let cause = cause_label(self.summary.cause.as_deref().unwrap_or(""));
+        let kind = match (&self.summary.kind, &self.answer) {
+            (Some(k), _) => k.clone(),
+            (None, Some(a)) => one(a.get("kind")),
+            (None, None) => "細かい種類は形が合わない".into(),
+        };
+        let file = self.summary.file.as_deref().unwrap_or("（全文を残せなかった）");
+        let mut o = format!("調べ役: {cause}（{kind}）\n");
+        match &self.answer {
+            Some(a) => {
+                o.push_str(&format!("  見立て: {}\n", one(a.get("diagnosis"))));
+                o.push_str(&format!("  直す先: {}\n", one(a.get("fix_target"))));
+                o.push_str(&format!("  頼む文の案: {}\n", one(a.get("request"))));
+            }
+            None => o.push_str("  見立て・直す先・頼む文の案: 前の調べの全文にある\n"),
+        }
+        o.push_str(&format!("  全文: {file}\n"));
+        o
+    }
+}
+
+/// デーモンから調べ役を回す（r3・r7・r9）。呼べなかったときも、決まった理由つきの結果を返す。
+/// `cancel`（デーモンの止め）が `true` になったら、調べ役を子のプロセスごと止めて、結果なしにする。
+pub fn run_for_daemon(root: &Path, state_dir: &Path, scenario: &str, cancel: &std::sync::atomic::AtomicBool) -> DaemonResult {
+    use std::sync::atomic::Ordering;
+    const STOPPED: &str = "デーモンを止めたので調べ役を止めた";
+    if cancel.load(Ordering::SeqCst) {
+        return DaemonResult::not_ok("failed", STOPPED.into(), None, None);
+    }
+    let opts = Options { scenario: scenario.to_string(), investigator: None, state_dir: state_dir.to_path_buf() };
+    let per_day = Config::load(state_dir).map(|c| c.per_day()).unwrap_or(DEFAULT_PER_DAY);
+    let o = match investigate_with(root, &opts, Some(cancel)) {
+        Ok(o) => o,
+        Err(Refusal::PerDay(m)) => {
+            return DaemonResult::not_ok(
+                "limit",
+                format!("このプロジェクトで今日はもう 1 日の上限（per_day: {per_day}）まで呼んだので、呼んでいない"),
+                Some(m),
+                None,
+            )
+        }
+        Err(e) => {
+            let reason = match e {
+                Refusal::InsideRun(_) => "中から呼ばれた印があるので、呼べなかった",
+                Refusal::NoInvestigator(_) => "調べ役が none なので、呼べなかった",
+                Refusal::NoMaterials(_) => "材料が無いので、呼べなかった",
+                _ => "設定か台本が読めないので、呼べなかった",
+            };
+            return DaemonResult::not_ok("failed", reason.into(), Some(e.message().to_string()), None);
+        }
+    };
+    let cancelled = cancel.load(Ordering::SeqCst);
+    match o.status.as_str() {
+        "ok" => {
+            let a = o.result.clone().unwrap_or_default();
+            let cause = a.get("cause").and_then(Value::as_str).map(|c| c.trim().to_string());
+            let raw_kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
+            let kind = normalize_kind(raw_kind);
+            DaemonResult {
+                summary: Summary {
+                    status: "ok".into(),
+                    cause,
+                    kind_rejected: kind.is_none(),
+                    kind,
+                    file: o.file.clone(),
+                    reason: None,
+                },
+                answer: Some(a),
+                detail: None,
+            }
+        }
+        "timeout" if cancelled => DaemonResult::not_ok("failed", STOPPED.into(), None, o.file.clone()),
+        "timeout" => {
+            let t = Config::load(state_dir).ok().and_then(|c| c.timeout().ok()).unwrap_or(DEFAULT_TIMEOUT);
+            DaemonResult::not_ok("timeout", format!("時間の上限（{}）を過ぎたので、調べ役を止めた", humanize(t)), None, o.file.clone())
+        }
+        "malformed" => DaemonResult::not_ok(
+            "malformed",
+            "答えが決まった型に合わなかった".into(),
+            Some(format!("欠けているか空のキー: {}", o.missing.join(", "))),
+            o.file.clone(),
+        ),
+        "discarded" => DaemonResult::not_ok(
+            "discarded",
+            "調べ役がファイルを変えたので、答えを捨てた".into(),
+            Some(format!("変わったファイル: {}", o.changed.join(", "))),
+            o.file.clone(),
+        ),
+        "failed" if cancelled => DaemonResult::not_ok("failed", STOPPED.into(), None, o.file.clone()),
+        _ => DaemonResult::not_ok("failed", "調べ役を呼べなかった".into(), o.error.clone(), o.file.clone()),
+    }
+}
+
 fn humanize(d: Duration) -> String {
     let s = d.as_secs();
     if s % 3600 == 0 {
@@ -933,6 +1192,50 @@ mod tests {
         let (_, a) = claude_command_line(&cfg, &[]);
         assert!(!a.contains(&"--add-dir".to_string()));
         assert!(!a.iter().any(|s| s == TOOL_SOURCES_SLOT));
+    }
+
+    #[test]
+    fn kind_is_trimmed_lowercased_and_shape_checked() {
+        assert_eq!(normalize_kind(" Test-Bed-Default ").as_deref(), Some("test-bed-default"));
+        assert_eq!(normalize_kind("lint-overmatch").as_deref(), Some("lint-overmatch"));
+        assert_eq!(normalize_kind("see INV-KIND-77 now"), None);
+        assert_eq!(normalize_kind("a--b"), None);
+        assert_eq!(normalize_kind("-a"), None);
+        assert_eq!(normalize_kind(""), None);
+        assert_eq!(normalize_kind(&"a".repeat(41)), None);
+        assert!(normalize_kind(&"a".repeat(40)).is_some());
+    }
+
+    #[test]
+    fn triggers_need_the_config_file_and_follow_on() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(daemon_triggers(dir.path()), None);
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"timeout":"30s"}"#).unwrap();
+        assert_eq!(daemon_triggers(dir.path()), Some(Triggers { stop: true, first_failure: true }));
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"on":[]}"#).unwrap();
+        assert_eq!(daemon_triggers(dir.path()), Some(Triggers::default()));
+        std::fs::write(dir.path().join(CONFIG_FILE), r#"{"on":["stop"]}"#).unwrap();
+        assert_eq!(daemon_triggers(dir.path()), Some(Triggers { stop: true, first_failure: false }));
+    }
+
+    #[test]
+    fn finding_line_has_only_fixed_text() {
+        let s = Summary {
+            status: "ok".into(),
+            cause: Some("product".into()),
+            kind: Some("test-bed-default".into()),
+            file: Some(".kantoku/investigations/a.json".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.finding_line(),
+            "調べ役: 製品の側（test-bed-default）。見立て・根拠・頼む文の案は手元の .kantoku/investigations/a.json にある（台本には入れていない）"
+        );
+        let s = Summary { kind: None, kind_rejected: true, ..s };
+        assert!(s.finding_line().contains("（細かい種類は形が合わないので入れていない）"));
+        assert!(s.to_json().get("kind").is_none());
+        let s = Summary { status: "limit".into(), reason: Some("1 日の上限".into()), ..Default::default() };
+        assert_eq!(s.finding_line(), "調べ役: 結果なし（1 日の上限）");
     }
 
     #[test]

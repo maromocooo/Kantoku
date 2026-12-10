@@ -272,6 +272,10 @@ pub struct ScenarioMemo {
     /// 数えが 0 に戻るときに消える。止めたときに置く詰まりの発見に並べる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counted_runs: Vec<String>,
+    /// 数えが 0 に戻ってから 1 回めの回（`first_failure`）で、調べ役が `ok` で終えた調べの要点。
+    /// 同じ理由で 2 回めで止めたとき、呼び直さずにこれを発見に入れる。数えが 0 に戻るときに消える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation: Option<crate::investigate::Summary>,
 }
 
 /// 入れられずに終わった回の理由（[`ScenarioMemo::last_reason`]）。
@@ -497,6 +501,7 @@ pub fn release(state_dir: &Path, root: &Path, scenario: &str) -> Result<Option<(
             s.unplaced_finding = None;
             s.last_reason = None;
             s.counted_runs.clear();
+            s.investigation = None;
         }
         if memo.notified.as_deref() == Some("scenario_stopped") {
             memo.notified = None;
@@ -1082,6 +1087,7 @@ fn tick(s: &Shared) {
                         sm.stopped = false;
                         sm.last_reason = None;
                         sm.counted_runs.clear();
+                        sm.investigation = None;
                     }
                     sm.def = cur;
                 }
@@ -1440,6 +1446,18 @@ fn write_run_record(
     }
     prune_runs(&dir, KEEP_RUNS);
     Some(format!("{RUNS_DIR}/{name}"))
+}
+
+/// 書いた回の記録の結果を書き換える（置かれなかった回の発見を置けず、今までどおり数えたとき）。
+fn set_run_outcome(root: &Path, record: &str, outcome: &str) {
+    let path = root.join(record);
+    let Some(mut v) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+        return;
+    };
+    v["outcome"] = serde_json::Value::String(outcome.to_string());
+    if let Err(e) = write_json(&path, &v) {
+        log(&format!("回の記録を書き換えられません: {e}"));
+    }
 }
 
 /// 回の記録を、名前（始めた時刻が頭）の新しいものから `keep` 個だけ残す。
@@ -1889,18 +1907,8 @@ fn finish(
         && unpassed
             .as_ref()
             .is_some_and(|u| !u.is_empty() && u.iter().all(|id| unplaced_items.iter().any(|x| &x.check == id)));
-    let mut unplaced_finding: Option<String> = None;
-    if only_unplaced && !count_unplaced {
-        match place_unplaced_finding(root, sc, &unplaced_items) {
-            Ok(fid) => {
-                unplaced_finding = Some(fid);
-                outcome = "script_unplaced".into();
-                counted = false;
-                blocked_by_unpassed = false;
-            }
-            Err(e) => log(&format!("{sc} の、再実行用スクリプトが置かれなかった詰まりの発見を置けません（今までどおり数えます）: {e}")),
-        }
-    }
+    // 置かれなかったので詰まりの発見を置く回か（置けなかったときは、今までどおり数える）。
+    let place_unplaced = only_unplaced && !count_unplaced;
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
     let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
     // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
@@ -1911,17 +1919,12 @@ fn finish(
     } else {
         dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before)
     };
-    let shown_outcome = match &disposal {
-        Disposal::Nothing => outcome.clone(),
-        Disposal::Left(_) => "left".into(),
-        Disposal::Merged { .. } => "merged".into(),
-        Disposal::Kept { .. } => "kept".into(),
-        Disposal::Decision { .. } => "decision".into(),
-    };
     let branch = disposal.branch();
     // 回の記録の結果（知らせの data.reason と同じ名前）。数えた回・デーモン全体を止めた回・置かれなかった回は
     // その結果、ほかは直しの行き先の知らせの名前。
-    let record_outcome = if counted || global.is_some() || unplaced_finding.is_some() {
+    let record_outcome = if place_unplaced {
+        "script_unplaced".to_string()
+    } else if counted || global.is_some() {
         outcome.clone()
     } else {
         match &disposal {
@@ -1933,10 +1936,48 @@ fn finish(
         }
     };
     let run_record = write_run_record(root, sc, meta, &record_outcome, branch.as_deref(), fix_json);
+    // デーモンが調べ役を呼ぶ時点（investigate.json が無ければ呼ばない）。調べるのは回の記録を書いてから
+    // （その回の記録も材料に入る）。
+    let triggers = crate::investigate::daemon_triggers(&s.state_dir);
+    // 置かれなかったので発見を置く前に回した調べ（置けなかったときは、1 回めの調べとして使い回す）。
+    let mut pre_inv: Option<crate::investigate::DaemonResult> = None;
+    let mut unplaced_finding: Option<String> = None;
+    if place_unplaced {
+        if triggers.is_some_and(|t| t.stop) {
+            pre_inv = Some(investigate_in_daemon(s, root, sc));
+        }
+        match place_unplaced_finding(root, sc, &unplaced_items, pre_inv.as_ref().map(|i| &i.summary)) {
+            Ok(fid) => {
+                unplaced_finding = Some(fid);
+                outcome = "script_unplaced".into();
+                counted = false;
+                blocked_by_unpassed = false;
+            }
+            Err(e) => {
+                log(&format!("{sc} の、再実行用スクリプトが置かれなかった詰まりの発見を置けません（今までどおり数えます）: {e}"));
+                if let Some(r) = &run_record {
+                    set_run_outcome(root, r, &outcome);
+                }
+            }
+        }
+    }
+    let shown_outcome = match &disposal {
+        Disposal::Nothing => outcome.clone(),
+        Disposal::Left(_) => "left".into(),
+        Disposal::Merged { .. } => "merged".into(),
+        Disposal::Kept { .. } => "kept".into(),
+        Disposal::Decision { .. } => "decision".into(),
+    };
     let now = now_rfc3339();
     let mut notices: Vec<(String, String, String, serde_json::Value)> = Vec::new();
     // 止めたときの、数えた回の記録の場所（古い順）と、scenario_stopped の知らせの位置。
     let mut stopped_runs: Option<(Vec<String>, usize, String)> = None;
+    // 数えが 0 に戻ってから 1 回めの回の知らせの位置（first_failure の調べの結果を付ける）。
+    let mut first_idx: Option<usize> = None;
+    // 同じ理由で（3 回を待たずに）止めたか。
+    let mut stopped_by_same = false;
+    // 前の回までに残した、1 回めの調べの要点。
+    let mut prev_inv: Option<crate::investigate::Summary> = None;
     let result = update(&s.state_dir, |_, st| {
         let memo = st.repos.entry(c.reg.root.clone()).or_default();
         memo.last = Some(LastRun {
@@ -2024,6 +2065,10 @@ fn finish(
                 extra["previous_at"] = serde_json::Value::String(at.clone());
             }
             notices.push((outcome.clone(), title, body, extra));
+            if n == 1 {
+                first_idx = Some(notices.len() - 1);
+            }
+            prev_inv = sm.investigation.clone();
             let stop_same = same_reason_stop && prev_at.is_some() && streak >= 2;
             if (n >= MAX_FAILURES || stop_same) && !sm.stopped {
                 sm.stopped = true;
@@ -2037,6 +2082,7 @@ fn finish(
                 };
                 // scenario_stopped の知らせは、すぐ下で notices の末尾に足す。
                 stopped_runs = Some((sm.counted_runs.clone(), notices.len(), why));
+                stopped_by_same = stop_same && n < MAX_FAILURES;
                 let body = if stop_same && n < MAX_FAILURES {
                     format!(
                         "{sc} が前の回（{}）と同じ理由で {streak} 回め入れられずに終わったので、{MAX_FAILURES} 回を待たずに止めました。このシナリオはもう選びません。チェックの定義が変わるか、kantoku auto-fix --release {sc} を打つと、数えが 0 に戻って止めも外れます（同じ理由で止めずに {MAX_FAILURES} 回まで数えるには、auto-fix.json に \"same_reason_stop\": false を書きます）。\n",
@@ -2162,9 +2208,40 @@ fn finish(
     if let Err(e) = result {
         log(&e);
     }
+    // 置かれなかったので置いた発見の知らせに、調べの結果を付ける。
+    if unplaced_finding.is_some() {
+        if let Some(inv) = pre_inv.take() {
+            if let Some(n) = notices.iter_mut().find(|n| n.0 == "script_unplaced") {
+                attach_investigation(n, &inv, root);
+            }
+        }
+    }
+    // 数えが 0 に戻ってから 1 回めの回は、調べ終えてから知らせを書く（first_failure）。
+    if let Some(idx) = first_idx.filter(|_| triggers.is_some_and(|t| t.first_failure)) {
+        let inv = pre_inv.take().unwrap_or_else(|| investigate_in_daemon(s, root, sc));
+        if let Some(n) = notices.get_mut(idx) {
+            attach_investigation(n, &inv, root);
+        }
+        if inv.summary.is_ok() {
+            let summary = inv.summary.clone();
+            if let Err(e) = update(&s.state_dir, |_, st| {
+                st.repos.entry(c.reg.root.clone()).or_default().scenario_mut(sc).investigation = Some(summary);
+            }) {
+                log(&e);
+            }
+        }
+    }
     // シナリオを止めたら、数えた回ごとの記録の場所をまとめた詰まりの発見を 1 つ置き、知らせに id を入れる。
     if let Some((runs, idx, why)) = stopped_runs {
-        match place_stopped_finding(root, sc, &runs, &why) {
+        // 調べ終えてから発見を置く（stop）。同じ理由で 2 回めで止めたときは、1 回めの調べが ok なら呼び直さない。
+        let inv = triggers.filter(|t| t.stop).map(|_| match prev_inv.as_ref() {
+            Some(p) if stopped_by_same && p.is_ok() => crate::investigate::DaemonResult::reused(p.clone()),
+            _ => investigate_in_daemon(s, root, sc),
+        });
+        if let (Some(i), Some(n)) = (&inv, notices.get_mut(idx).filter(|n| n.0 == "scenario_stopped")) {
+            attach_investigation(n, i, root);
+        }
+        match place_stopped_finding(root, sc, &runs, &why, inv.as_ref().map(|i| &i.summary)) {
             Ok(fid) => {
                 if let Some(n) = notices.get_mut(idx).filter(|n| n.0 == "scenario_stopped") {
                     n.3["finding"] = serde_json::Value::String(fid.clone());
@@ -2199,6 +2276,38 @@ fn finish(
     };
     set_live(s, &c.reg.root, live);
     log(&format!("{sc}: {shown_outcome}{}", branch.map(|b| format!("（{b}）")).unwrap_or_default()));
+}
+
+/// デーモンから調べ役を回す（daemon-investigate）。調べているあいだも鍵（gate）を持ったままなので、
+/// 次の修正ループは始まらない。`kantoku daemon stop` は調べ役も止める。
+fn investigate_in_daemon(s: &Shared, root: &Path, sc: &str) -> crate::investigate::DaemonResult {
+    log(&format!("{sc} の原因を調べ役に調べてもらいます"));
+    let r = crate::investigate::run_for_daemon(root, &s.state_dir, sc, &s.stop);
+    log(&format!("{sc} の調べ: {}", r.summary.status));
+    r
+}
+
+/// 知らせ（種類・題・本文・data）に、調べの結果の節と `data.investigation` を付ける。
+fn attach_investigation(
+    n: &mut (String, String, String, serde_json::Value),
+    inv: &crate::investigate::DaemonResult,
+    root: &Path,
+) {
+    n.3["investigation"] = inv.summary.to_json();
+    n.2.push_str(&inv.notice_section(root));
+}
+
+/// 発見の詳しい説明と定義していないキーに、調べの結果（Kantoku が決まった文で書くものだけ）を足す。
+fn add_investigation_to_finding(
+    detail: &mut String,
+    extra: &mut serde_json::Map<String, serde_json::Value>,
+    inv: Option<&crate::investigate::Summary>,
+) {
+    if let Some(i) = inv {
+        detail.push('\n');
+        detail.push_str(&i.finding_line());
+        extra.insert(crate::investigate::FINDING_KEY.into(), i.to_json());
+    }
 }
 
 /// 再実行用スクリプトが置かれなかったことを言う言葉。
@@ -2269,7 +2378,12 @@ fn unplaced_section(items: &[Unplaced]) -> String {
 
 /// 置かれなかったので確かめられなかった回の、台本の側の詰まりの発見（`kind: stuck`・`from: watcher`）を
 /// 台本の `state/findings/` に置く。置いた発見の id を返す。詳しい説明は 1 行にする。
-fn place_unplaced_finding(root: &Path, sc: &str, items: &[Unplaced]) -> Result<String, String> {
+fn place_unplaced_finding(
+    root: &Path,
+    sc: &str,
+    items: &[Unplaced],
+    inv: Option<&crate::investigate::Summary>,
+) -> Result<String, String> {
     use crate::redact::RedactedWrites;
     let mut project = notice::open_project(root)?;
     let today = chrono::Local::now().format("%Y%m%d").to_string();
@@ -2285,6 +2399,10 @@ fn place_unplaced_finding(root: &Path, sc: &str, items: &[Unplaced]) -> Result<S
         [one] => one.check.split_once('/').map(|(_, c)| c.to_string()),
         _ => None,
     };
+    let mut detail = format!(
+        "Kantoku のデーモンが回した {sc} の修正ループで、担当のシナリオの自動のチェックのうち通っていないのは、{UNPLACED_PHRASE}ので確かめられなかったものだけでした: {lines}。入れられずに終わった回には数えていません。残した下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決め、triage.md で仕分けてください。仕分けるまで、デーモンはこのシナリオを選びません。相談: sakka consult --finding {fid}"
+    );
+    add_investigation_to_finding(&mut detail, &mut extra, inv);
     let finding = daihon_core::Finding {
         daihon: 2,
         id: fid.clone(),
@@ -2294,9 +2412,7 @@ fn place_unplaced_finding(root: &Path, sc: &str, items: &[Unplaced]) -> Result<S
         summary: format!(
             "{UNPLACED_PHRASE}: {ids} は確かめられなかった（落ちたのではない。製品を直しても通らないので、台本か道具の側の詰まり）"
         ),
-        detail: Some(format!(
-            "Kantoku のデーモンが回した {sc} の修正ループで、担当のシナリオの自動のチェックのうち通っていないのは、{UNPLACED_PHRASE}ので確かめられなかったものだけでした: {lines}。入れられずに終わった回には数えていません。残した下書きを見て、チェックの文（台本）と置く前の検査（道具）のどちらを直すかを決め、triage.md で仕分けてください。仕分けるまで、デーモンはこのシナリオを選びません。相談: sakka consult --finding {fid}"
-        )),
+        detail: Some(detail),
         suggestion: None,
         scenario: Some(sc.into()),
         check,
@@ -2438,6 +2554,7 @@ fn place_stopped_finding(
     sc: &str,
     runs: &[String],
     why: &str,
+    inv: Option<&crate::investigate::Summary>,
 ) -> Result<String, String> {
     use crate::redact::RedactedWrites;
     let mut project = notice::open_project(root)?;
@@ -2459,6 +2576,10 @@ fn place_stopped_finding(
         STOPPED_MARK.into(),
         serde_json::json!({ "scenario": sc, "runs": runs }),
     );
+    let mut detail = format!(
+        "Kantoku のデーモンが自動で回した {sc} の修正ループを止めました（{why}）。数えが 0 に戻ってから止まるまでに数えた回ごとに、時刻・結果・判定と、調べるのに要る記録の場所（リポジトリのルートから）を並べます。\n\n{sections}\n止めを外すには kantoku auto-fix --release {sc} を打ちます。相談: sakka consult --finding {fid}"
+    );
+    add_investigation_to_finding(&mut detail, &mut extra, inv);
     let finding = daihon_core::Finding {
         daihon: 2,
         id: fid.clone(),
@@ -2469,9 +2590,7 @@ fn place_stopped_finding(
             "Kantoku のデーモンが {sc} を止めました（{why}）。調べるのに要る、数えた {} 回の記録の場所を詳しい説明に並べています",
             runs.len()
         ),
-        detail: Some(format!(
-            "Kantoku のデーモンが自動で回した {sc} の修正ループを止めました（{why}）。数えが 0 に戻ってから止まるまでに数えた回ごとに、時刻・結果・判定と、調べるのに要る記録の場所（リポジトリのルートから）を並べます。\n\n{sections}\n止めを外すには kantoku auto-fix --release {sc} を打ちます。相談: sakka consult --finding {fid}"
-        )),
+        detail: Some(detail),
         suggestion: None,
         scenario: Some(sc.into()),
         check: None,
