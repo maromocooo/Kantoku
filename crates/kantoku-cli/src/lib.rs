@@ -52,6 +52,7 @@ mod agents;
 mod auto_fix_cmd;
 pub mod build_info;
 mod extra;
+mod investigate_cmd;
 mod source_hash;
 // 見本の写しの先行調査の期限が近くないかの確かめ。`tests/` の結合テストより先に回るよう、ライブラリの
 // テストに置く（期限の値に頼る結合テストが先に落ちると、cargo test がそこで止まり、当たったファイルが出ないため）。

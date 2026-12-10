@@ -289,6 +289,31 @@ kantoku daemon status [--json]                        # auto_fix: limits・day�
 - 待ち・止まり・入れられずに終わった回は、それぞれ 1 回だけ `<REPO>/.kantoku/notifications.jsonl` に `kind: auto_fix`・`data.reason` つきで書きます（外部には送らない）。回しているあいだは `<REPO>/.kantoku/auto-fix-running.json` に `pid`・`scenario`・`started_at`・`ends_by` があります。
 - 目印 `DAIHON_AGENT` があるときは、`--enable`・`--disable`・`--release`・`--resume` を断ります（エージェントが自分で有効にしない）。
 
+### 止まった行を調べ役に渡す（`kantoku investigate`）
+
+```bash
+kantoku investigate [--root REPO] SCENARIO [--investigator claude|none|cmd:<コマンド行>] [--json]
+```
+
+`kantoku investigate` は、止まった行を調べ役に渡し、原因を 4 つに仕分けた答えを、根拠と直す先つきの決まった型で受け取ります。調べ役は読むだけです。
+
+| `cause` | 仕分け | 意味と例 |
+|---|---|---|
+| `tool` | 道具の側 | Kantoku・Daihon・Sakka の作りが原因（例: 置く前の検査が当たりすぎた） |
+| `script` | 台本の側 | チェックの定義・再実行用スクリプト・試験台の原本と製品が食い違う（例: 要件に無い文言を求めている） |
+| `product` | 製品の側 | 開発中のプロダクトに機能が足りない・誤っている（例: 要件のサブコマンドがまだ無い） |
+| `environment` | 環境 | マシン・ネットワーク・資格情報・道具の版など、コードの外（例: 要る道具が `PATH` に無い） |
+
+- 材料: そのシナリオのいちばん新しい、仕分けていない詰まりの発見とそこに並んだ場所、回の記録（`.kantoku/auto-fix/runs/`）の新しいもの 3 つまで、修正ループのタスクとやりとりの記録（`.kantoku/tasks/`）の新しいもの 3 回分まで、置かれなかった下書き、シナリオの詳細、ほかのシナリオの回の記録の新しいもの 10 個までの要点。タスクも回の記録も無ければ、調べ役を呼ばずに「材料が無い」と言って 0 でない終了コードで終わります。
+- 答えの型: 調べ役が標準出力に出した最後の JSON のオブジェクト（`type` が `result` の行の `structured_output` があれば、その最後のもの）。必須のキーは `cause`・`kind`・`diagnosis`（見立て）・`evidence`（根拠）・`how_to_confirm`（確かめ方）・`fix_target`（直す先）・`request`（入口から頼む文の案）・`check_proposal`（直す前のコードで落ちるチェックの案）、任意のキーは `outlook`（見通し）・`overreach`（要件に無い変更）・`refused`（従わなかった指示）。欠けた・空のキーや、違う `cause` は「型に合わない」とし、キーの名前を言います。
+- 読むだけ: 頼みの文で、ファイルを書かない・プロジェクトと `tool_sources` の外を読まない（外の設定や資格情報のファイルは、在るか無いかを見ることもしない）・再現の手順やテストを走らせない・人の記録を付けない、と頼みます。呼ぶ前と後で、作業中のフォルダ（追跡していないファイルを含む。`.kantoku/`・`.daihon/` は除く）と `tool_sources` の下を比べ、変わっていたら答えを捨て（`discarded`）、変わったファイルを言います。戻したり消したりはしません。
+- 全文の置き場: 呼ぶたびに `.kantoku/investigations/<YYYYMMDD-HHMMSS>-<シナリオ>.json` に、状態・頼みの文・出力の全文・答え・実際に起動したコマンドと引数・`missing`・`changed`・`denials` を伏せ字にせずに残します。台本ディレクトリには書きません。画面と `--json` の出力は、絶対パスを伏せ字（ホームは `~`、一時フォルダは `$TMPDIR`、リポジトリのルートは `.`）にします。終了コードは `ok` のときだけ 0 です。
+- 調べ役は、`--investigator`、環境の `KANTOKU_INVESTIGATOR`、設定の `investigator`、既定（Claude Code）の順に決めます。`cmd:<コマンド行>` は頼みの文を標準入力と `KANTOKU_PROMPT_FILE` で受け取り、リポジトリのルート（`KANTOKU_ROOT`）で動きます。`none` なら呼ばずに 0 でない終了コードで終わります。調べ役のプロセスには `DAIHON_AGENT=kantoku-investigator` と `GEKIDAN_INSIDE_RUN`（親にあればその値、無ければ `kantoku-investigate`）を付けます。環境に `GEKIDAN_INSIDE_RUN` があるときは断ります（修正ループの開発役や調べ役の中からは呼べない）。`DAIHON_AGENT` だけなら呼べます。
+- 設定: デーモンの状態のフォルダ（`KANTOKU_STATE_DIR`）の `investigate.json`。どれも任意です: `tool_sources`（読める道具のソースのフォルダの並び）・`timeout`（既定 `10m`。過ぎたら調べ役とその子のプロセスを止めて `timeout`）・`per_day`（既定 `6`。1 つのプロジェクトで手元の日付の 1 日に呼べる回数。手で呼んだ分とデーモンが呼んだ分を合わせ、結果によらず数える）・`investigator`・`claude_command`・`claude_args`。
+- 既定の Claude Code の呼び方は、Kantoku の中の 1 か所（`DEFAULT_CLAUDE_ARGS`）に置いています: `claude -p --restricted --tools Read,Grep,Glob --add-dir {tool_sources} --permission-prompts none --strict-mcp-config --no-session-persistence --disable-slash-commands --output-format stream-json --verbose --json-schema {schema}`。頼みの文は標準入力で渡し、カレントディレクトリはリポジトリのルートです。読む道具は Read・Grep・Glob だけ、読める範囲はカレントディレクトリと `tool_sources`、ユーザーとプロジェクトの設定と MCP の設定は読み込まず、確認が要る操作は誰も答えずに断られます。`--restricted` は外さないでください。`{tool_sources}` は場所 1 つに 1 要素（空なら、その要素と直前の要素を除く）、`{schema}` は答えの型を 1 行の JSON Schema にしたものに置き換えます。
+- 差し替え: `investigate.json` の `claude_command`（文字列。既定 `claude`）と `claude_args`（文字列の並び。`{tool_sources}`・`{schema}` も使える）。差し替えたときは画面に `claude_args` と出ます。差し替えても、ファイルの比べ・時間と 1 日の上限・伏せ字・全文の置き場はそのまま効きます。断られた操作（`permission_denials`）は `denials` として数え、それだけで答えを捨てません。
+- 確かめた版は Claude Code 2.1.340（macOS）です。まだ確かめていない（未確認）こと: Linux での挙動と、ユーザーの CLAUDE.md があるときの扱い。
+
 ## 基本の使い方
 
 1. サイドバーの **+** からプロジェクト名とローカルリポジトリのパスを登録します。

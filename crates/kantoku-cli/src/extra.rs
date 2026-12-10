@@ -46,6 +46,10 @@ pub(crate) enum ExtraCommand {
     /// Let the daemon run the fix queue automatically, one at a time, within
     /// the limits in <daemon state dir>/auto-fix.json (off by default).
     AutoFix(crate::auto_fix_cmd::AutoFixArgs),
+    /// Hand a stopped scenario to the investigator (read-only) and get its cause sorted into
+    /// tool / script / product / environment, in a fixed form; the full text goes to
+    /// <ROOT>/.kantoku/investigations/.
+    Investigate(crate::investigate_cmd::InvestigateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -128,6 +132,7 @@ pub(crate) fn run(cmd: ExtraCommand, deps: &crate::CliDeps, out: &mut dyn Write,
         ExtraCommand::Rehearse(a) => crate::agents::run_rehearse(&a, deps, out, err),
         ExtraCommand::Fix(a) => crate::agents::run_fix(&a, deps, out, err),
         ExtraCommand::AutoFix(a) => crate::auto_fix_cmd::run(&a, out, err),
+        ExtraCommand::Investigate(a) => crate::investigate_cmd::run(&a, out, err),
         ExtraCommand::Spike {
             action: SpikeCommand::Run(a),
         } => crate::agents::run_spike(&a, deps, out, err),

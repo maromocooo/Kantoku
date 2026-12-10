@@ -29,6 +29,7 @@ pub mod daemon;
 pub mod daihon;
 pub mod graph;
 pub mod headless;
+pub mod investigate;
 pub mod llm;
 pub mod memory;
 pub mod models;
