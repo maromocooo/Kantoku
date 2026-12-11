@@ -630,6 +630,11 @@ pub struct MergeReport {
     /// `changed_existing` として上の段に並ぶ。
     #[serde(flatten)]
     pub review: Option<super::review_hints::ReviewHints>,
+    /// 足しただけでテストを弱められる直しの見張り（足した行の印と、前からあるテストの関数の中に
+    /// 足した行）。判定には使わない。`--json` では `skip_marks_added`・`lines_added_in_tests` として
+    /// 上の段に並ぶ。
+    #[serde(flatten)]
+    pub test_guard: Option<super::review_hints::TestGuard>,
     /// 判定の前に、道具の実行ファイルをいまのソースと比べた結果（ソースが修正ループのリポジトリの
     /// ルートの中にある道具と、`build-info --json` に答えない道具だけ。当たる道具が無ければ空）。
     pub tools: Vec<ToolCheck>,
@@ -669,6 +674,7 @@ impl MergeReport {
             merged_base_at: None,
             uncommitted_changes: false,
             review: None,
+            test_guard: None,
             tools: Vec::new(),
             next_step: None,
             unverified: Vec::new(),
@@ -789,6 +795,9 @@ impl MergeReport {
         // 判定には使わない手がかりは、判定の行と次の一手の行より前に置く。
         if let Some(h) = &self.review {
             o.push_str(&h.render_text());
+        }
+        if let Some(g) = &self.test_guard {
+            o.push_str(&g.render_text());
         }
         if self.merge == Merge::Ok && self.uncommitted_changes {
             o.push_str(UNCOMMITTED_NOTE);
@@ -1177,6 +1186,7 @@ fn judge_merge_inner(
         merged_base_at: baseline.merged.as_ref().map(|m| m.at.clone()),
         uncommitted_changes: false,
         review: None,
+        test_guard: None,
         tools,
         next_step,
         unverified,

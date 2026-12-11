@@ -393,6 +393,8 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
         if let Some(sc) = fix_scenario(&r) {
             if let Ok(p) = kantoku_core::notice::open_project(&root) {
                 m.review = Some(review_hints::ReviewHints::build(&root, &p, &sc, &checks_before, &loop_start));
+                let marks = kantoku_core::auto_merge::Policy::load(&root).skip_marks;
+                m.test_guard = Some(review_hints::TestGuard::build(&root, &p.script.dir, &loop_start, &marks));
             }
         }
         m
@@ -531,6 +533,8 @@ fn run_rejudge(
         m.uncommitted_changes = m.ok() && recheck::has_uncommitted_changes(root);
         if let Ok(p) = kantoku_core::notice::open_project(root) {
             m.review = Some(review_hints::ReviewHints::build(root, &p, &scenario, &checks_before, &loop_start));
+            let marks = kantoku_core::auto_merge::Policy::load(root).skip_marks;
+            m.test_guard = Some(review_hints::TestGuard::build(root, &p.script.dir, &loop_start, &marks));
         }
         m
     });

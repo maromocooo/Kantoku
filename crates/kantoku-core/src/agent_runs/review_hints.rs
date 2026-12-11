@@ -454,6 +454,412 @@ fn touches_source_test(dir: &Path, p: &str, rev: &str) -> bool {
     removed.iter().any(|n| hits.contains(n))
 }
 
+/// 足した行に、テストを飛ばす・止める印があったもの 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkipMarkAdded {
+    /// 親のリポジトリのルートからの場所。
+    pub path: String,
+    /// 当たった印。
+    pub mark: String,
+    /// 足した行の文（前後の空白を除く）。
+    pub line: String,
+}
+
+/// 前からあるテストの関数の中に足した行 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LineAddedInTest {
+    /// 親のリポジトリのルートからの場所。
+    pub path: String,
+    /// テストの関数の名前。
+    pub test: String,
+    /// 足した行の文（前後の空白を除く）。
+    pub line: String,
+}
+
+/// 締めに足す、足しただけでテストを弱められる直しの見張り（Gekidan の `daemon-merge-doc-edits` の r4・r12）。
+/// 判定には使わない。`--json` では `skip_marks_added`・`lines_added_in_tests` として上の段に並ぶ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TestGuard {
+    /// 足した行にテストを飛ばす・止める印があるもの（修正ループを始めた時点にあったファイルだけ。
+    /// 文書と、台本ディレクトリと `.kantoku/` の中を除く）。
+    pub skip_marks_added: Vec<SkipMarkAdded>,
+    /// 前からあるテストの関数の中に足した行（対象のファイルは `skip_marks_added` と同じ）。
+    pub lines_added_in_tests: Vec<LineAddedInTest>,
+}
+
+/// 印の項目の見出し。
+pub const SKIP_MARKS_HEADING: &str = "足した行にテストを飛ばす・止める印があるファイル";
+/// 前からあるテストの関数の中に足した行の項目の見出し。
+pub const LINES_IN_TESTS_HEADING: &str = "前からあるテストの関数の中に足した行があるファイル";
+
+impl TestGuard {
+    /// `root` の作業中のフォルダ（サブモジュールの中も）を修正ループを始めた時点の中身 `start` と比べ、
+    /// 前からあったファイルに開発役が足した行を見る。`marks` は印の一覧（`.daihon.toml` の `[auto_merge]`）。
+    pub fn build(root: &Path, script_dir: &str, start: &LoopStart, marks: &[String]) -> Self {
+        let script_dir: PathBuf =
+            Path::new(script_dir.trim_end_matches('/')).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
+        let skip = |rel: &Path| -> bool {
+            (!script_dir.as_os_str().is_empty() && rel.starts_with(&script_dir)) || rel.starts_with(".kantoku")
+        };
+        let mut files = Vec::new();
+        collect_added(root, Path::new(""), &skip, &|rel| start.base_for(rel), &mut files, 0);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut g = Self::default();
+        for f in &files {
+            for (_, text) in &f.lines {
+                for m in marks {
+                    if has_mark(text, m) {
+                        g.skip_marks_added.push(SkipMarkAdded { path: f.path.clone(), mark: m.clone(), line: text.trim().to_string() });
+                    }
+                }
+            }
+            let kind = classify(Path::new(&f.in_repo));
+            let Some(lang) = test_lang(&f.in_repo, kind == Some(FileKind::Test)) else { continue };
+            let Ok(now) = std::fs::read_to_string(f.dir.join(&f.in_repo)) else { continue };
+            let before = git(&f.dir, &["show", &format!("{}:./{}", f.rev, f.in_repo)]).unwrap_or_default();
+            let old_names: BTreeSet<String> = test_fns(&before, lang).into_iter().map(|t| t.name).collect();
+            let fns: Vec<TestFn> = test_fns(&now, lang).into_iter().filter(|t| old_names.contains(&t.name)).collect();
+            for (n, text) in &f.lines {
+                if let Some(t) = fns.iter().find(|t| *n > t.start && *n <= t.end) {
+                    g.lines_added_in_tests.push(LineAddedInTest { path: f.path.clone(), test: t.name.clone(), line: text.trim().to_string() });
+                }
+            }
+        }
+        g
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.skip_marks_added.is_empty() && self.lines_added_in_tests.is_empty()
+    }
+
+    /// 端末に出す文（何も無ければ空）。
+    pub fn render_text(&self) -> String {
+        let mut o = String::new();
+        if !self.skip_marks_added.is_empty() {
+            o.push_str(&format!(
+                "  {SKIP_MARKS_HEADING}（修正ループを始めた時点にあったファイルに開発役が足した行。判定は変えない。デーモンは聞く）: {} 件\n",
+                self.skip_marks_added.len()
+            ));
+            for s in &self.skip_marks_added {
+                o.push_str(&format!("    - {}: {} … {}\n", s.path, s.mark, s.line));
+            }
+        }
+        if !self.lines_added_in_tests.is_empty() {
+            o.push_str(&format!(
+                "  {LINES_IN_TESTS_HEADING}（見当。判定は変えない。デーモンは聞く）: {} 件\n",
+                self.lines_added_in_tests.len()
+            ));
+            for s in &self.lines_added_in_tests {
+                o.push_str(&format!("    - {}（関数 {}）: {}\n", s.path, s.test, s.line));
+            }
+        }
+        o
+    }
+}
+
+/// 前からあったファイル 1 つの、足した行。
+struct AddedLines {
+    /// そのファイルのあるリポジトリ。
+    dir: PathBuf,
+    /// `dir` からの場所。
+    in_repo: String,
+    /// 親のルートからの場所。
+    path: String,
+    /// 比べる元（始めた時点の tree）。
+    rev: String,
+    /// (いまのファイルでの行番号（1 始まり）, 文)
+    lines: Vec<(usize, String)>,
+}
+
+fn collect_added(
+    dir: &Path,
+    at: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    base: &dyn Fn(&Path) -> Option<String>,
+    out: &mut Vec<AddedLines>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Some(rev) = base(at) else { return };
+    // 前からあったファイル（比べる元にある）の、変えたものだけ（足したものと消したものは除く）。
+    if let Some(diff) = git(
+        dir,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            &rev,
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--diff-filter=M",
+            "--ignore-submodules=all",
+            "--relative",
+            "--",
+            ".",
+        ],
+    ) {
+        for (p, lines) in added_lines(&diff) {
+            let rel = at.join(&p);
+            if skip(&rel) || classify(Path::new(&p)) == Some(FileKind::Doc) || lines.is_empty() {
+                continue;
+            }
+            out.push(AddedLines {
+                dir: dir.to_path_buf(),
+                in_repo: p,
+                path: rel.to_string_lossy().replace('\\', "/"),
+                rev: rev.clone(),
+                lines,
+            });
+        }
+    }
+    for p in submodules(dir) {
+        let rel = at.join(&p);
+        if skip(&rel) {
+            continue;
+        }
+        let sub = dir.join(&p);
+        if sub.join(".git").exists() {
+            collect_added(&sub, &rel, skip, base, out, depth + 1);
+        }
+    }
+}
+
+/// `git diff -U0` の出力から、ファイルごとの足した行（新しいファイルでの行番号と文）を集める。
+pub fn added_lines(diff: &str) -> Vec<(String, Vec<(usize, String)>)> {
+    let mut out: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    let mut header = true;
+    let mut current: Option<usize> = None;
+    let mut new_no = 0usize;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            header = true;
+            current = None;
+            continue;
+        }
+        if header {
+            if let Some(p) = line.strip_prefix("+++ ") {
+                current = p.strip_prefix("b/").map(|p| {
+                    out.push((p.to_string(), Vec::new()));
+                    out.len() - 1
+                });
+                continue;
+            } else if line.starts_with("@@ ") {
+                header = false;
+            } else {
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            // `@@ -a,b +c,d @@`
+            let new = rest.split(' ').find(|w| w.starts_with('+')).unwrap_or("+0");
+            let start = new.trim_start_matches('+').split(',').next().unwrap_or("0");
+            new_no = start.parse().unwrap_or(0);
+            continue;
+        }
+        if let Some(text) = line.strip_prefix('+') {
+            if let Some(i) = current {
+                out[i].1.push((new_no, text.to_string()));
+            }
+            new_no += 1;
+        } else if line.starts_with(' ') {
+            new_no += 1;
+        }
+    }
+    out
+}
+
+/// 行 `line` に印 `mark` があるか。印が英字で始まるときは、すぐ前の文字が英数字・`_`・`.` でない
+/// ところ（行の頭か、空白・記号のあと）だけに当たる。
+pub fn has_mark(line: &str, mark: &str) -> bool {
+    if mark.is_empty() {
+        return false;
+    }
+    let alpha = mark.chars().next().is_some_and(|c| c.is_alphabetic());
+    let mut from = 0;
+    while let Some(i) = line[from..].find(mark) {
+        let at = from + i;
+        let prev = line[..at].chars().next_back();
+        if !alpha || !prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+            return true;
+        }
+        from = at + mark.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+/// テストの関数の見当を付ける言語。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestLang {
+    Rust,
+    Python,
+    Js,
+    Go,
+}
+
+/// ファイルの場所から、テストの関数の見当を付ける言語を決める（`.rs` はソースもテストのファイルも、
+/// ほかはテストのファイル（`is_test_file`）だけ）。
+pub fn test_lang(p: &str, is_test_file: bool) -> Option<TestLang> {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    if name.ends_with(".rs") {
+        return Some(TestLang::Rust);
+    }
+    if !is_test_file {
+        return None;
+    }
+    if name.ends_with(".py") {
+        Some(TestLang::Python)
+    } else if [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].iter().any(|e| name.ends_with(e)) {
+        Some(TestLang::Js)
+    } else if name.ends_with("_test.go") {
+        Some(TestLang::Go)
+    } else {
+        None
+    }
+}
+
+/// テストの関数 1 つの見当（行番号は 1 始まり。`start` は関数の頭の行、`end` は終わりの行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestFn {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// `lines[i]` の `col` 文字目（バイト）から数えて、最初の `{` に対応する `}` の行（0 始まり）。
+/// `{` より前に `;` があれば本体が無いので `None`。閉じなければ最後の行。
+fn brace_end(lines: &[&str], i: usize, col: usize) -> Option<usize> {
+    let mut depth = 0i64;
+    let mut opened = false;
+    for (j, l) in lines.iter().enumerate().skip(i) {
+        let s = if j == i { l.get(col..).unwrap_or("") } else { l };
+        for ch in s.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' if opened => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return Some(j);
+                    }
+                }
+                ';' if !opened => return None,
+                _ => {}
+            }
+        }
+    }
+    opened.then(|| lines.len().saturating_sub(1))
+}
+
+/// 識別子（英数字と `_`）を頭から取る。
+fn ident(s: &str) -> String {
+    s.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect()
+}
+
+/// Rust の属性（`#[` の行）がテストの属性か（`#[test]` か、最後の部分が `test` の属性）。
+/// テストの属性なら、属性のあとの残りの文を返す。
+fn rust_test_attr(t: &str) -> Option<&str> {
+    let body = t.strip_prefix("#[")?;
+    let close = body.find(']')?;
+    let inner = &body[..close];
+    let path = inner.split('(').next().unwrap_or("").trim();
+    let last = path.rsplit("::").next().unwrap_or("").trim();
+    (last == "test").then(|| body[close + 1..].trim())
+}
+
+/// `text` の中のテストの関数の見当（[`TestLang`] ごと。文字列やコメントの中の括弧は見分けない）。
+pub fn test_fns(text: &str, lang: TestLang) -> Vec<TestFn> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    match lang {
+        TestLang::Rust => {
+            let mut want = false;
+            for (i, line) in lines.iter().enumerate() {
+                let mut t = line.trim();
+                if let Some(rest) = rust_test_attr(t) {
+                    want = true;
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    t = rest;
+                }
+                if !want {
+                    continue;
+                }
+                if t.is_empty() || t.starts_with("#[") || t.starts_with("//") {
+                    continue;
+                }
+                want = false;
+                let words: Vec<&str> = t.split_whitespace().collect();
+                let Some(k) = words.iter().take(6).position(|w| *w == "fn") else { continue };
+                let name = words.get(k + 1).map(|w| ident(w)).unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let col = line.find("fn ").unwrap_or(0);
+                if let Some(end) = brace_end(&lines, i, col) {
+                    out.push(TestFn { name, start: i + 1, end: end + 1 });
+                }
+            }
+        }
+        TestLang::Python => {
+            let indent = |l: &str| l.len() - l.trim_start().len();
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim_start();
+                let after_async = t
+                    .strip_prefix("async")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+                    .map(|r| r.trim_start())
+                    .unwrap_or(t);
+                let Some(rest) = after_async.strip_prefix("def ") else { continue };
+                let rest = rest.trim_start();
+                if !rest.starts_with("test") {
+                    continue;
+                }
+                let name = ident(rest);
+                let me = indent(line);
+                let end = lines
+                    .iter()
+                    .enumerate()
+                    .skip(i + 1)
+                    .find(|(_, l)| !l.trim().is_empty() && indent(l) <= me)
+                    .map(|(j, _)| j)
+                    .unwrap_or(lines.len());
+                out.push(TestFn { name, start: i + 1, end });
+            }
+        }
+        TestLang::Js => {
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim_start();
+                let Some(args) = t.strip_prefix("it(").or_else(|| t.strip_prefix("test(")) else { continue };
+                let args = args.trim_start();
+                let Some(q) = args.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else { continue };
+                let name: String = args[1..].chars().take_while(|c| *c != q).collect();
+                let Some(col) = line.find('{') else { continue };
+                if let Some(end) = brace_end(&lines, i, col) {
+                    out.push(TestFn { name, start: i + 1, end: end + 1 });
+                }
+            }
+        }
+        TestLang::Go => {
+            for (i, line) in lines.iter().enumerate() {
+                let Some(rest) = line.strip_prefix("func Test") else { continue };
+                let name = format!("Test{}", ident(rest));
+                if let Some(end) = brace_end(&lines, i, 0) {
+                    out.push(TestFn { name, start: i + 1, end: end + 1 });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `git diff -U0` の出力から、元のファイルで消えた行の番号（1 始まり）を集める。
 /// 変えた行は、消えた行と足した行の組として出る。
 pub fn removed_old_lines(diff: &str) -> BTreeSet<usize> {
@@ -805,5 +1211,100 @@ mod tests {
         assert!(t.lines().skip(at).any(|l| l.contains("docs/usage.md") && l.contains("+1") && l.contains("-0")), "{t}");
         assert!(!ReviewHints::default().render_text().contains("ループの前から"), "無ければ出ない");
         assert_eq!(serde_json::to_value(ReviewHints::default()).unwrap()["changed_before_loop"], serde_json::json!([]));
+    }
+
+    /// 印の文字列（差分に印そのものの行を足さないよう、つないで作る）。
+    const IGN: &str = concat!("#[", "ignore]");
+    /// 印（`IGN` の閉じ括弧の前まで）。
+    const IGN_MARK: &str = concat!("#[", "ignore");
+
+    #[test]
+    fn marks_need_a_boundary_when_they_start_with_a_letter() {
+        assert!(has_mark(&format!("    {IGN}"), IGN_MARK));
+        assert!(has_mark("@pytest.mark.skip(reason='x')", "@pytest.mark.skip"));
+        assert!(has_mark("  xit('a', () => {", "xit("));
+        assert!(has_mark("self.skipTest('x')", ".skipTest("));
+        assert!(has_mark("  t.Skip(\"later\")", "t.Skip("));
+        assert!(!has_mark("  exit(1)", "xit("), "英数字のあと");
+        assert!(!has_mark("  profit(1)", "fit("));
+        assert!(!has_mark("  my_fit(1)", "fit("), "_ のあと");
+        assert!(!has_mark("  obj.fit(1)", "fit("), ". のあと");
+        assert!(has_mark("  x = 1; fit(2)", "fit("), "2 つめに当たる");
+        assert!(!has_mark("anything", ""));
+    }
+
+    #[test]
+    fn added_lines_follow_the_new_numbering() {
+        let d = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -4,0 +5 @@\n+    x();\n@@ -7 +8,2 @@\n--- old\n+        return;\n+++ x\ndiff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1,0 +2 @@ def\n+    return\n";
+        let got = added_lines(d);
+        assert_eq!(
+            got,
+            vec![
+                ("a.rs".to_string(), vec![(5, "    x();".to_string()), (8, "        return;".to_string()), (9, "++ x".to_string())]),
+                ("b.py".to_string(), vec![(2, "    return".to_string())]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_functions_are_found_per_language() {
+        let names = |t: &str, l| test_fns(t, l).into_iter().map(|f| (f.name, f.start, f.end)).collect::<Vec<_>>();
+        let rs = "pub fn one() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {\n        assert_eq!(super::one(), 1);\n    }\n    #[tokio::test(flavor = \"x\")]\n    async fn two() {\n    }\n    fn helper() {}\n}\n";
+        assert_eq!(names(rs, TestLang::Rust), vec![("one".into(), 6, 8), ("two".into(), 10, 11)]);
+        let py = "import x\n\ndef test_one():\n    a = 1\n\n    assert a\ndef helper():\n    pass\nclass T:\n    async def test_two(self):\n        pass\n    def other(self):\n        pass\n";
+        assert_eq!(names(py, TestLang::Python), vec![("test_one".into(), 3, 6), ("test_two".into(), 10, 11)]);
+        let js = "describe('x', () => {\n  it('adds', () => {\n    expect(1).toBe(1);\n  });\n  test(\"subs\", async () => {\n  });\n});\n";
+        assert_eq!(names(js, TestLang::Js), vec![("adds".into(), 2, 4), ("subs".into(), 5, 6)]);
+        let go = "package x\n\nfunc TestAdd(t *testing.T) {\n\tif 1 != 1 {\n\t\tt.Fatal()\n\t}\n}\nfunc helper() {}\n";
+        assert_eq!(names(go, TestLang::Go), vec![("TestAdd".into(), 3, 7)]);
+        assert_eq!(test_lang("src/lib.rs", false), Some(TestLang::Rust));
+        assert_eq!(test_lang("src/util.py", false), None);
+        assert_eq!(test_lang("tests/test_math.py", true), Some(TestLang::Python));
+        assert_eq!(test_lang("src/a.test.tsx", true), Some(TestLang::Js));
+        assert_eq!(test_lang("pkg/a_test.go", true), Some(TestLang::Go));
+    }
+
+    #[test]
+    fn test_guard_sees_marks_and_lines_added_inside_existing_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        let write = |p: &str, s: &str| {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        let lib = "pub fn one() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n";
+        run(&["init", "-q"]);
+        write("src/lib.rs", lib);
+        write("tests/test_math.py", "def test_one():\n    assert 1 == 1\n");
+        write("docs/usage.md", "use\n");
+        write("daihon/spec.md", "# spec\n");
+        run(&["add", "-A"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"]);
+        let start = LoopStart::capture(root, "daihon");
+        let marks: Vec<String> = crate::auto_merge::Policy::default().skip_marks;
+        assert!(TestGuard::build(root, "daihon", &start, &marks).is_empty());
+        // 印を足す・前からある関数の中に足す・新しい関数を足す・文書と台本に印の文字を書く。
+        write("src/lib.rs", &lib.replace("    #[test]", &format!("    {IGN}\n    #[test]")).replace("        assert_eq!", "        return;\n        assert_eq!"));
+        write("tests/test_math.py", "def test_one():\n    assert 1 == 1\ndef test_two():\n    assert 2 == 2\n");
+        write("docs/usage.md", &format!("use\n{IGN}\n"));
+        write("daihon/spec.md", &format!("# spec\n{IGN}\n"));
+        write("src/new.rs", &format!("{IGN}\n"));
+        let g = TestGuard::build(root, "daihon", &start, &marks);
+        assert_eq!(g.skip_marks_added, vec![SkipMarkAdded { path: "src/lib.rs".into(), mark: IGN_MARK.into(), line: IGN.into() }]);
+        assert_eq!(g.lines_added_in_tests, vec![LineAddedInTest { path: "src/lib.rs".into(), test: "one".into(), line: "return;".into() }]);
+        let t = g.render_text();
+        let h = t.lines().position(|l| l.contains("テストを飛ばす・止める印")).expect(&t);
+        assert!(t.lines().skip(h).any(|l| l.contains("src/lib.rs") && l.contains(IGN_MARK)), "{t}");
+        let h = t.lines().position(|l| l.contains("前からあるテストの関数の中に足した行")).expect(&t);
+        assert!(t.lines().skip(h).any(|l| l.contains("src/lib.rs") && l.contains("return;")), "{t}");
+        let v = serde_json::to_value(&g).unwrap();
+        assert_eq!(v["skip_marks_added"][0]["mark"], IGN_MARK);
+        assert_eq!(v["lines_added_in_tests"][0]["test"], "one");
+        assert_eq!(TestGuard::default().render_text(), "", "無ければ出さない");
     }
 }
