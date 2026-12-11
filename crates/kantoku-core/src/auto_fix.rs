@@ -1263,7 +1263,7 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
         if needs_rebuild(stdout) {
             let r = match &rebuild_cmd {
                 Ok(Some(cmd)) => {
-                    log(&format!("{} の道具がいまのソースと違うので、作り直します: {cmd}", c.scenario));
+                    log(&format!("{} の道具がいまのソースと違う（か比べられない）ので、作り直します: {cmd}", c.scenario));
                     let (status, output) = run_rebuild(s, c, cmd, deadline);
                     Rebuild { command: Some(cmd.clone()), status, output, rejudged: false, error: None }
                 }
@@ -1539,8 +1539,8 @@ impl Rebuild {
     }
 }
 
-/// 回した 1 本が、道具がいまのソースと違うことで、台本全体を見張り直さずに終わったか
-/// （`rechecked` が `false` で、`tools` に `different` がある。開発役の CLI が 0 でない終了コードで
+/// 回した 1 本が、道具がいまのソースと違う（か比べられない）ことで、台本全体を見張り直さずに終わったか
+/// （`rechecked` が `false` で、`tools` に `different` か `unknown` がある。開発役の CLI が 0 でない終了コードで
 /// 終わった回は除く）。
 fn needs_rebuild(stdout: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else { return false };
@@ -1552,13 +1552,14 @@ fn needs_rebuild(stdout: &str) -> bool {
     !rechecked && !failed_worker && !stale_tools(&v).is_empty()
 }
 
-/// `kantoku fix --json` の `tools` のうち、いまのソースと違う道具の名前。
+/// `kantoku fix --json` の `tools` のうち、いまのソースと違うか比べられない道具の名前
+/// （比べられないときも、違うときと同じに扱う）。
 fn stale_tools(v: &serde_json::Value) -> Vec<String> {
     v.get("tools")
         .and_then(|t| t.as_array())
         .map(|t| {
             t.iter()
-                .filter(|x| x.get("source_check").and_then(|c| c.as_str()) == Some("different"))
+                .filter(|x| x.get("source_check").and_then(|c| c.as_str()) != Some("same"))
                 .filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_string))
                 .collect()
         })
@@ -1867,7 +1868,7 @@ fn finish(
                     global = Some((
                         "tool_stale".into(),
                         format!(
-                            "道具がいまのソースと違います: {}。{tried}\n作り直してから kantoku auto-fix --resume を打ちます。",
+                            "道具がいまのソースと違うか、比べられません: {}。{tried}\n作り直してから kantoku auto-fix --resume を打ちます。",
                             stale.join(", ")
                         ),
                     ));
@@ -2872,6 +2873,9 @@ mod tests {
         let worker = r#"{"rechecked":false,"attempts":[{"worker_exit_code":3}],"tools":[{"name":"daihon","source_check":"different"}]}"#;
         assert!(!needs_rebuild(worker), "開発役の CLI が落ちた回は worker_failed を先にする");
         assert!(!needs_rebuild("not json"));
+        let unknown = r#"{"merge":"blocked","rechecked":false,"attempts":[{"worker_exit_code":0}],"tools":[{"name":"daihon","source_check":"unknown"}]}"#;
+        assert!(needs_rebuild(unknown), "比べられないときも、違うときと同じに作り直す");
+        assert_eq!(stale_tools(&serde_json::from_str(unknown).unwrap()), ["daihon"]);
     }
 
     #[test]
