@@ -169,6 +169,11 @@ pub trait WorkerRunner: Send + Sync {
     ) -> ExecOutcome {
         self.execute(task)
     }
+    /// 閉じ込め（`.daihon.toml` の `[confine]`。[`crate::confine`]）を付けた口。
+    /// 付けられない口は `None`（既定。Claude Code だけが付けられる）。
+    fn confined(&self, _launch: &crate::confine::ClaudeLaunch) -> Option<Arc<dyn WorkerRunner>> {
+        None
+    }
 }
 
 /// Run a worker and collect the structured result, including the files this
@@ -322,6 +327,8 @@ pub struct ClaudeWorkerRunner {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub extra_args: Vec<String>,
+    /// 閉じ込めの旗（`None` なら今までどおり）。
+    pub confine: Option<crate::confine::ClaudeLaunch>,
 }
 
 impl ClaudeWorkerRunner {
@@ -331,6 +338,7 @@ impl ClaudeWorkerRunner {
             model: Some("claude-opus-5-5".into()),
             effort: Some("high".into()),
             extra_args: Vec::new(),
+            confine: None,
         }
     }
 
@@ -354,6 +362,9 @@ impl ClaudeWorkerRunner {
         if let Some(e) = &self.effort {
             spec = spec.args(["--effort", e]);
         }
+        if let Some(c) = &self.confine {
+            spec = spec.args(c.args()).env(crate::confine::CLAUDE_MD_ENV, "1");
+        }
         spec.args(self.extra_args.clone()).arg(&task.prompt)
     }
 }
@@ -361,6 +372,11 @@ impl ClaudeWorkerRunner {
 impl WorkerRunner for ClaudeWorkerRunner {
     fn kind(&self) -> WorkerKind {
         WorkerKind::Claude
+    }
+    fn confined(&self, launch: &crate::confine::ClaudeLaunch) -> Option<Arc<dyn WorkerRunner>> {
+        let mut r = self.clone();
+        r.confine = Some(launch.clone());
+        Some(Arc::new(r))
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
         execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, &RuntimeLogger::disabled(), "")
