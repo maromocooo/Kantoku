@@ -214,6 +214,30 @@ kantoku watch --root . --once --rehearse                                    # au
 - `spike list` は、結果が不可の先行調査を「結果待ち」と出しません。待っているシナリオに「先行調査が不可。代替案か見送りを決める」と `sakka consult --spike <id>` の案内を出します。条件つき可は、条件と同じ案内を出します。
 - エージェントとのやりとりは `.kantoku/` に残します（git には載せません）。
 
+### 開発役と先行調査のモデルをプロジェクトの中に閉じ込める（`[confine]`）
+
+修正ループの開発役（`kantoku fix` と、デーモンが回す修正ループ）と、`kantoku spike run` の強いモデルは、プロジェクトのフォルダの中で作業しますが、「外を読まない」は頼みの文にしか書いていませんでした（Issue #88）。プロジェクトの `.daihon.toml` の `[confine]` の表で、起動の指定で閉じられます。効くのはこの 2 つだけで、見張りの強いモデル・通し稽古・判定モデル・調べ役などの起動は変わりません。
+
+```toml
+[confine]
+mode = "files+shell"          # "off"（既定）・"files"・"files+shell"
+read = ["~/my-tools"]         # files+shell: シェルから読めるフォルダを足す（~/ で書ける）
+domains = ["crates.io"]       # files+shell: ネットワークで許すホストを足す（既定は空）
+unconfined = "run"            # "run"（既定）か "refuse"
+```
+
+- `mode` は、表かキーが無ければ `off` です。起動の旗・環境変数・出力は今までどおりです。`off`・`files`・`files+shell` 以外の値（`file+shell` のような書き間違い）のときは、開発役も先行調査のモデルも起こさず、`mode` が読めないことと書き方を出して終わります（書き間違いで黙って閉じないまま動かさないため）。
+- `files`（Claude Code だけ）: いつもの旗に、`--restricted`、`--tools Bash,Read,Edit,Write,Grep,Glob`、作業フォルダ（と Kantoku がわざと足すフォルダ）の `--add-dir`、`--permission-prompts none`、`--strict-mcp-config`、`--disable-slash-commands` を足し、環境変数 `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` を渡します（`--restricted` だけではプロジェクトの `CLAUDE.md` が読み込まれないため）。ファイルの道具は、そのフォルダの中だけになります。
+- `files+shell`: `files` に加えて、Kantoku が設定のファイルを作業フォルダの外（Kantoku の状態の置き場。モデルが書けない場所）に作り、`--settings` で渡します。シェルのコマンドにサンドボックスを付け（`sandbox.enabled`・`failIfUnavailable`・サンドボックスの外で走らせる抜け道なし）、ホームを読めなくして（`denyRead: ["~/"]`）、作業フォルダ・足すフォルダ・`~/.cargo`・`~/.rustup`・Kantoku が自分で使う道具（`daihon`・`sakka`・`gekidan`・`kantoku`。PATH で見つけた場所と、リンクを解いた先のフォルダの両方）・`read` の一覧だけを読めるように開け直します。書けるのは作業フォルダと足すフォルダ（macOS では `getconf DARWIN_USER_TEMP_DIR` のユーザーごとの一時の場所も）です。ネットワークは `domains` の一覧のほかは閉じ（`strictAllowlist`）、git には全体の設定を読ませません（`GIT_CONFIG_GLOBAL=/dev/null`・`core.excludesFile=/dev/null`）。起こす前に、Kantoku は作ったファイルを読み直して、これらのキーと値がそろっていることを確かめます。そろっていなければ、起こさずに理由を出して終わります（`-p` では、検証に落ちた設定のファイルが黙って捨てられ、閉じないまま動くため）。
+- `read` と `domains` は文字列の並びで書きます。並びでない値と、文字列でない要素は無視します。
+- 閉じ込められないとき（開発役か先行調査のモデルが `codex`・`agy`・`cmd:` のとき。`files+shell` で Linux に `bwrap` か `socat` が無いとき）は、既定の `unconfined = "run"` なら閉じられる層だけ付けて起こし（codex・agy・`cmd:` は今までどおり。Linux で `bwrap`・`socat` が無い claude は `files` の形）、締めに `閉じていません` と、閉じていない層と理由を 1 行で出します。`unconfined = "refuse"` なら、起こさずに、`閉じていません` と理由と設定の書き方を出して、0 でない終了コードで終わります（デーモンが回したときは、今までの起こせなかった回と同じ扱い）。
+- `kantoku fix --json` と `kantoku spike run --json` には `confine`（`mode` は設定の値、`applied` は実際に付けた形〔`off`・`files`・`files+shell`〕、`not_confined` は閉じていない層と理由の並び。閉じたときは空）が出ます。人が読む出力にも、`mode` が `off` でないときは、付けた形が 1 行出ます。
+- `mode` が `off` でないプロジェクトで、開発役が `.daihon.toml` を変えた試行は、守るファイルを変えた試行と同じく失格になり、締めにそのことが出ます（開発役が自分で閉じ込めを緩められないように）。
+
+閉じたときに動かなくなること: ネットワークの要るコマンド（クレートやパッケージの取得、push など）、git の全体の設定に頼るもの（別名、資格情報の助け手、全体の除外）、`read` の一覧に無いホームの中の道具。要るフォルダは `read` に、ホストは `domains` に足してください。
+
+最初の版で残る穴: ホームの外の場所（`/tmp` などの一時の場所、ほかのボリューム）は、シェルから読めます。macOS では、ユーザーごとの一時の場所に書けます。確かめていないこと: Linux（サンドボックスに `bwrap` と `socat` が要る）と、codex・agy（読む場所を狭める指定が見当たらないため、閉じません）。
+
 ### モデルの代わりに外部コマンドを差す（`cmd:`）
 
 `KANTOKU_STRONG_MODEL`・`KANTOKU_WORKER`・`fix --worker` は `cmd:<コマンド行>` も受け付けます（`kantoku judge --use cmd:…` と同じ考え方）。本物のモデルを呼ばずに、初回の検証・通し稽古・先行調査・修正ループ・「開発役が台本を書き換えたら取り込まない」を偽のコマンドで観察するため、またローカルのモデルを差すための口です。デーモンは、これまでどおり自分の環境の `KANTOKU_STRONG_MODEL` を読みます。

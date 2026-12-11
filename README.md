@@ -220,6 +220,30 @@ kantoku watch --root . --once --rehearse                                   # reh
 - `spike list` tells a no-go spike apart from one still open: the waiting scenario says that the spike is no-go and that an alternative approach or dropping the scenario must be decided, with `sakka consult --spike <id>`, instead of "waiting for the result"; a conditional one shows its conditions and the same pointer.
 - Transcripts of agent runs are kept under `.kantoku/` (not in git).
 
+### Confining the developer and the spike model to the project (`[confine]`)
+
+The developer of the fix loop (`kantoku fix`, and the fix loop the daemon runs) and the strong model of `kantoku spike run` work inside the project folder, but "do not read outside" used to be only a sentence in the prompt (Issue #88). The `[confine]` table of the project's `.daihon.toml` closes it with launch options instead. It changes nothing else: the strong model of the watch, rehearsals, the judge, the investigator and the other agent runs start as before.
+
+```toml
+[confine]
+mode = "files+shell"          # "off" (default), "files" or "files+shell"
+read = ["~/my-tools"]         # files+shell: more folders the shell may read ("~/" allowed)
+domains = ["crates.io"]       # files+shell: hosts the shell may reach (default: none)
+unconfined = "run"            # "run" (default) or "refuse"
+```
+
+- `mode` is `off` when the table or the key is missing: the launch flags, environment and output stay exactly as before. Any other value than `off`, `files` and `files+shell` (a typo such as `file+shell`) starts nothing: the run ends with a message naming `mode` and how to write it, so a typo never runs an agent unconfined without saying so.
+- `files` (Claude Code only): the usual flags get `--restricted`, `--tools Bash,Read,Edit,Write,Grep,Glob`, `--add-dir` for the working folder (and each folder Kantoku adds on purpose), `--permission-prompts none`, `--strict-mcp-config` and `--disable-slash-commands`, and the environment gets `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` (with `--restricted` alone the project's `CLAUDE.md` is not loaded). The file tools can then only reach those folders.
+- `files+shell`: on top of `files`, Kantoku writes a settings file outside the working folder (in its state directory, where the model cannot write) and passes it with `--settings`. It turns the sandbox on for shell commands (`sandbox.enabled`, `failIfUnavailable`, no unsandboxed escape), denies reading the home folder (`denyRead: ["~/"]`) and opens again only the working folder, the added folders, `~/.cargo`, `~/.rustup`, the folders of the tools Kantoku itself uses (`daihon`, `sakka`, `gekidan`, `kantoku`, both where they are found on `PATH` and where their links lead) and the `read` list. Writing is allowed in the working folder and the added folders (and, on macOS, the per-user temporary folder from `getconf DARWIN_USER_TEMP_DIR`). The network is closed except for the `domains` list (`strictAllowlist`), and git is told not to read the global configuration (`GIT_CONFIG_GLOBAL=/dev/null`, `core.excludesFile=/dev/null`). Before starting the model, Kantoku reads the file back and checks every one of those keys and values; if they are not all there, it starts nothing and says why (in `-p` mode a settings file that fails validation is silently dropped and the model would run unconfined).
+- `read` and `domains` must be arrays of strings; a value that is not an array, and elements that are not strings, are ignored.
+- When an agent cannot be confined (the developer or the spike model is `codex`, `agy` or `cmd:`, or `files+shell` on Linux without `bwrap` or `socat`), the default `unconfined = "run"` starts it with the layers that can be closed (codex, agy and `cmd:` as before; claude on Linux without `bwrap`/`socat` as `files`) and the last lines say the agent is not confined, with the open layer and the reason (in the language of the output). `unconfined = "refuse"` starts nothing, prints the same words, the reason and how to change the setting, and exits non-zero (the daemon treats it like a run whose agent could not be started).
+- `kantoku fix --json` and `kantoku spike run --json` carry `confine` with `mode` (the setting), `applied` (what was actually put on: `off`, `files` or `files+shell`) and `not_confined` (the open layers with reasons; empty when confined). The text output has one line with the applied form whenever `mode` is not `off`.
+- While `mode` is not `off`, a fix-loop attempt in which the developer changed `.daihon.toml` is disqualified, as for the guard file, and the last lines say so (the developer cannot loosen its own confinement).
+
+What stops working when confined: commands that need the network (fetching crates or packages, pushing), anything that relies on the global git configuration (aliases, credential helpers, global ignores), and tools under the home folder that are not on the `read` list. Put such folders in `read` and hosts in `domains`.
+
+Holes that remain in this first version: folders outside the home folder (temporary folders such as `/tmp`, other volumes) can still be read from the shell, and on macOS the per-user temporary folder is writable. Not checked yet: Linux (the sandbox needs `bwrap` and `socat` there), and codex and agy, which have no option found that narrows where they may read, so they are not confined.
+
 ### An external command instead of a model (`cmd:`)
 
 `KANTOKU_STRONG_MODEL`, `KANTOKU_WORKER` and `fix --worker` also take `cmd:<command line>` (like `kantoku judge --use cmd:…`): to watch the first verification, rehearsals, spikes, the fix loop and the script guard with a fake command and no real model, or to plug in a local model. The daemon reads `KANTOKU_STRONG_MODEL` from its environment as before.

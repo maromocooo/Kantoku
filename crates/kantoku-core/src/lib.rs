@@ -25,6 +25,7 @@ pub mod app_state;
 pub mod attachments;
 pub mod auto_fix;
 pub mod auto_merge;
+pub mod confine;
 pub mod daemon;
 pub mod daihon;
 pub mod graph;

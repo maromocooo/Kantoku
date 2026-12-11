@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use kantoku_core::agent_runs::fix::{self, FixOptions, FixOutcome};
+use kantoku_core::confine;
 use kantoku_core::agent_runs::fix_request;
 use kantoku_core::agent_runs::recheck::{self, Baseline, MergeReport};
 use kantoku_core::agent_runs::rehearse::{self, RehearseOptions, RehearseResult};
@@ -165,20 +166,46 @@ fn print_rehearse(r: &RehearseResult, json: bool, out: &mut dyn Write) -> i32 {
 // kantoku spike run
 // ---------------------------------------------------------------------------
 
-pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _err: &mut dyn Write) -> CmdResult {
+pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, err: &mut dyn Write) -> CmdResult {
     let root = check_root(&a.root)?;
     let opts = SpikeRunOptions { spike: a.spike.clone(), force: a.force, timeout: timeout() };
     // 条件（期限切れ・結果あり・走らせるものがない）を先に確かめ、
     // 満たさなければ強いモデルを用意せずに止まる（rehearse と同じ）。
+    let mut confine_report: Option<confine::Report> = None;
     let r = match spike::precheck(&root, &opts)? {
         Err(refused) => refused,
         Ok(_) => {
+            // 閉じ込めの設定（`[confine]`）が読めなければ、強いモデルを起こさずに終わる。
+            let config = confine::load(&root).map_err(Failure::Failed)?;
             let runner = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
-            spike::run_spike(&root, runner.as_ref(), &opts)?
+            let prepared = confine::prepare(&config, runner, &[]).map_err(Failure::Failed)?;
+            confine_report = Some(prepared.report.clone());
+            match spike::run_spike(&root, prepared.runner.as_ref(), &opts) {
+                Ok(r) => r,
+                // 動かしたあとで失敗したときも、--json には閉じ込めの形を出す（理由は今までどおり標準エラーに）。
+                Err(e) if a.json => {
+                    let _ = writeln!(err, "kantoku: {e}");
+                    print_json(
+                        out,
+                        &serde_json::json!({ "outcome": "failed", "error": e, "confine": prepared.report }),
+                    );
+                    return Ok(EXIT_FAILED);
+                }
+                Err(e) => {
+                    if let Some(line) = prepared.report.closing_line() {
+                        let _ = writeln!(out, "{line}");
+                    }
+                    return Err(Failure::Failed(e));
+                }
+            }
         }
     };
     if a.json {
-        print_json(out, &serde_json::to_value(&r).unwrap_or_default());
+        let mut v = serde_json::to_value(&r).unwrap_or_default();
+        if let (Some(c), Some(obj)) = (&confine_report, v.as_object_mut()) {
+            obj.insert("confine".into(), serde_json::to_value(c).unwrap_or_default());
+        }
+        print_json(out, &v);
     } else {
         match &r {
             SpikeRunResult::NothingToRun { message } => {
@@ -199,6 +226,9 @@ pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, _
             SpikeRunResult::Recorded(rep) => {
                 let _ = write!(out, "{}", rep.render_text());
             }
+        }
+        if let Some(line) = confine_report.as_ref().and_then(|c| c.closing_line()) {
+            let _ = writeln!(out, "{line}");
         }
     }
     Ok(match r {
@@ -283,10 +313,14 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
         pending_blocker: pending_blocker(a.no_model),
     };
     // --dry-run は開発役を用意しない（起票だけ）。
-    let developer = if a.dry_run {
-        None
+    // 閉じ込めの設定（`[confine]`）が読めない・閉じ込められずに断るときは、開発役を起こさずに終わる。
+    let (developer, confine_report) = if a.dry_run {
+        (None, None)
     } else {
-        Some(deps.agent(developer_role(a)?).map_err(Failure::Failed)?)
+        let config = confine::load(&root).map_err(Failure::Failed)?;
+        let runner = deps.agent(developer_role(a)?).map_err(Failure::Failed)?;
+        let prepared = confine::prepare(&config, runner, &[]).map_err(Failure::Failed)?;
+        (Some(prepared.runner), Some(prepared.report))
     };
     let watch = deps.runner(&RunnerConfig {
         no_model: a.no_model,
@@ -359,6 +393,9 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
                 obj.extend(mo);
             }
         }
+        if let (Some(c), Some(obj)) = (&confine_report, v.as_object_mut()) {
+            obj.insert("confine".into(), serde_json::to_value(c).unwrap_or_default());
+        }
         print_json(out, &v);
     } else {
         if let FixOutcome::PendingLeft { scenario, .. } = &r {
@@ -376,6 +413,10 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
                 );
             }
             _ => print_fix(&r, &root, out),
+        }
+        // 閉じ込めの形（`mode` が off でないときだけ）。判定の行より前に出す。
+        if let Some(line) = confine_report.as_ref().and_then(|c| c.closing_line()) {
+            let _ = writeln!(out, "{line}");
         }
         // 判定の行と次の一手の行より前に、動いたリポジトリごとに 1 行ずつ出す。
         for g in &git_moves {
@@ -588,8 +629,14 @@ fn print_fix(r: &FixOutcome, root: &std::path::Path, out: &mut dyn Write) {
         FixOutcome::ScriptTouched { scenario, attempts, files, originals, notice } => {
             let scripts: Vec<&String> = files.iter().filter(|f| !originals.contains(f)).collect();
             let mut why = Vec::new();
+            // 閉じ込め（`[confine]`）が off でないときは、`.daihon.toml` も変えたら失格になる。
+            let (config_file, rest): (Vec<&String>, Vec<&String>) =
+                originals.iter().partition(|f| f.as_str() == kantoku_core::confine::CONFIG_FILE);
             let (guarded, plain): (Vec<&String>, Vec<&String>) =
-                originals.iter().partition(|f| kantoku_core::agent_runs::PROTECTED_FILES.contains(&f.as_str()));
+                rest.into_iter().partition(|f| kantoku_core::agent_runs::PROTECTED_FILES.contains(&f.as_str()));
+            if !config_file.is_empty() {
+                why.push(format!("閉じ込めの設定がある {} を変えた", kantoku_core::confine::CONFIG_FILE));
+            }
             if !plain.is_empty() {
                 why.push(format!("原本の場所の {} を変えた", plain.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
             }

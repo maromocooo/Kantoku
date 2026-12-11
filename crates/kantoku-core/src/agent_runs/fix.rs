@@ -913,6 +913,12 @@ fn run_fix_inner(
             originals_dirs.push((*f).to_string());
         }
     }
+    // 閉じ込め（`[confine]`）が off でないプロジェクトでは、`.daihon.toml` も変えたら失格にする
+    // （開発役が自分で閉じ込めを緩められないように）。
+    let confine_file = crate::confine::CONFIG_FILE;
+    if crate::confine::active(root) && !originals_dirs.iter().any(|d| d == confine_file) {
+        originals_dirs.push(confine_file.to_string());
+    }
     let mut attempts: Vec<FixAttempt> = Vec::new();
     for n in 1..=max {
         if n > 1 {
@@ -993,8 +999,13 @@ fn run_fix_inner(
         let originals = original_changes(&originals_dirs, &result);
         if !touched.is_empty() || !originals.is_empty() {
             let mut why = Vec::new();
+            let (confine_cfg, originals_rest): (Vec<&String>, Vec<&String>) =
+                originals.iter().partition(|f| f.as_str() == confine_file);
             let (guarded, plain): (Vec<&String>, Vec<&String>) =
-                originals.iter().partition(|f| super::PROTECTED_FILES.contains(&f.as_str()));
+                originals_rest.into_iter().partition(|f| super::PROTECTED_FILES.contains(&f.as_str()));
+            if !confine_cfg.is_empty() {
+                why.push(format!("閉じ込めの設定がある {confine_file} を変えた"));
+            }
             if !plain.is_empty() {
                 why.push(format!("原本の場所の {} を変えた", plain.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
             }
