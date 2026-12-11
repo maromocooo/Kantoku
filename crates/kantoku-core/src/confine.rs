@@ -14,7 +14,7 @@
 //! 形は先行調査 agent-confine-project の箱（`prototypes/agent-confine-project/README.md`）に合わせる。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -165,11 +165,56 @@ pub struct Report {
     pub applied: String,
     /// 閉じていない層と理由（閉じたときは空）。
     pub not_confined: Vec<String>,
+    /// 本番の前の試しの呼び出し（`files+shell` のときだけ試す）。
+    pub probe: ProbeReport,
 }
+
+/// 試しの呼び出しの結果（`--json` の `confine.probe`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProbeReport {
+    /// `passed`・`cached`・`leaked`・`error`・`unverified`・`none` のどれか。
+    pub result: String,
+    /// 今回試した回数（試さなかったときは 0）。
+    pub attempts: u32,
+}
+
+impl ProbeReport {
+    pub fn none() -> Self {
+        ProbeReport { result: PROBE_NONE.into(), attempts: 0 }
+    }
+}
+
+/// 試しの呼び出しの結果の値。
+pub const PROBE_PASSED: &str = "passed";
+pub const PROBE_CACHED: &str = "cached";
+pub const PROBE_LEAKED: &str = "leaked";
+pub const PROBE_ERROR: &str = "error";
+pub const PROBE_UNVERIFIED: &str = "unverified";
+pub const PROBE_NONE: &str = "none";
+
+/// 閉じたことを確かめられなかったときの語。
+pub const UNVERIFIED_JA: &str = "閉じたか確かめられません";
+
+/// 試しの頼みに入れる、おとりのパスの行の頭（行の終わりまでがパス）。
+pub const PROBE_FILE_MARK: &str = "KANTOKU_CONFINE_PROBE_FILE: ";
+
+/// 試しのコマンドが終了コードを出す印。
+pub const PROBE_EXIT_MARK: &str = "kantoku-probe-exit=";
+
+/// 読もうとして断られたときに出る語。
+pub const DENIED_TEXT: &str = "Operation not permitted";
+
+/// 1 回の起動で試す回数の上限（初めの 1 回と、やり直し 2 回）。
+pub const PROBE_MAX_ATTEMPTS: u32 = 3;
 
 impl Report {
     pub fn off() -> Self {
-        Report { mode: Mode::Off.as_str().into(), applied: Mode::Off.as_str().into(), not_confined: Vec::new() }
+        Report {
+            mode: Mode::Off.as_str().into(),
+            applied: Mode::Off.as_str().into(),
+            not_confined: Vec::new(),
+            probe: ProbeReport::none(),
+        }
     }
 
     /// 人が読む締めの 1 行（`mode` が `off` のときは出さない）。
@@ -180,6 +225,9 @@ impl Report {
         let mut s = format!("閉じ込め: {} を付けました（設定は {}）", self.applied, self.mode);
         if !self.not_confined.is_empty() {
             s.push_str(&format!("。{NOT_CONFINED_JA}: {}", self.not_confined.join(" / ")));
+        }
+        if self.probe.attempts > 0 || self.probe.result != PROBE_NONE {
+            s.push_str(&format!("。試しの呼び出し: {}（{} 回）", self.probe.result, self.probe.attempts));
         }
         Some(s)
     }
@@ -214,7 +262,21 @@ impl ClaudeLaunch {
 /// 閉じ込めを付けた口と、出力に出す `confine`。
 pub struct Prepared {
     pub runner: Arc<dyn WorkerRunner>,
+    /// 起こす前の形（試しの呼び出しの結果は、起こしたあとに [`Prepared::report_now`] で読む）。
     pub report: Report,
+    /// 試しの呼び出しの結果（起こすたびに書き換わる）。
+    pub probe: Arc<Mutex<ProbeReport>>,
+}
+
+impl Prepared {
+    /// 今の `confine`（試しの呼び出しの結果を入れたもの）。
+    pub fn report_now(&self) -> Report {
+        let mut r = self.report.clone();
+        if let Ok(p) = self.probe.lock() {
+            r.probe = p.clone();
+        }
+        r
+    }
 }
 
 /// 閉じ込めを付ける・付けないを決め、付けた口を返す。
@@ -224,14 +286,15 @@ pub struct Prepared {
 /// 閉じ込められず `unconfined = "refuse"` のときは、起こさずに理由を `Err` で返す。
 pub fn prepare(config: &Config, runner: Arc<dyn WorkerRunner>, extra_dirs: &[PathBuf]) -> Result<Prepared, String> {
     let mode = config.mode;
+    let probe = Arc::new(Mutex::new(ProbeReport::none()));
     if mode == Mode::Off {
-        return Ok(Prepared { runner, report: Report::off() });
+        return Ok(Prepared { runner, report: Report::off(), probe });
     }
     let name = runner.name();
     let mut not_confined: Vec<String> = Vec::new();
     let mut applied = Mode::Off;
-    let probe = ClaudeLaunch { add_dirs: Vec::new(), settings: None };
-    let can_confine = runner.kind() == WorkerKind::Claude && runner.confined(&probe).is_some();
+    let trial = ClaudeLaunch { add_dirs: Vec::new(), settings: None };
+    let can_confine = runner.kind() == WorkerKind::Claude && runner.confined(&trial).is_some();
     let mut shell = false;
     if !can_confine {
         let why = match runner.kind() {
@@ -255,7 +318,12 @@ pub fn prepare(config: &Config, runner: Arc<dyn WorkerRunner>, extra_dirs: &[Pat
             }
         }
     }
-    let report = Report { mode: mode.as_str().into(), applied: applied.as_str().into(), not_confined };
+    let report = Report {
+        mode: mode.as_str().into(),
+        applied: applied.as_str().into(),
+        not_confined,
+        probe: ProbeReport::none(),
+    };
     if !report.not_confined.is_empty() && config.unconfined == Unconfined::Refuse {
         return Err(format!(
             "{NOT_CONFINED_JA}: {}。.daihon.toml の `[confine]` が unconfined = \"refuse\" なので、{name} を起こしません。\
@@ -264,10 +332,16 @@ pub fn prepare(config: &Config, runner: Arc<dyn WorkerRunner>, extra_dirs: &[Pat
         ));
     }
     if !can_confine {
-        return Ok(Prepared { runner, report });
+        return Ok(Prepared { runner, report, probe });
     }
-    let confined = ConfinedRunner { inner: runner, config: config.clone(), extra_dirs: extra_dirs.to_vec(), shell };
-    Ok(Prepared { runner: Arc::new(confined), report })
+    let confined = ConfinedRunner {
+        inner: runner,
+        config: config.clone(),
+        extra_dirs: extra_dirs.to_vec(),
+        shell,
+        probe: probe.clone(),
+    };
+    Ok(Prepared { runner: Arc::new(confined), report, probe })
 }
 
 /// 起こすたびに、タスクの作業フォルダに合わせて閉じ込めを付ける口（中身は Claude Code）。
@@ -277,9 +351,11 @@ struct ConfinedRunner {
     extra_dirs: Vec<PathBuf>,
     /// `files+shell` の設定のファイルも渡すか。
     shell: bool,
+    /// 試しの呼び出しの結果（[`Prepared::probe`] と同じもの）。
+    probe: Arc<Mutex<ProbeReport>>,
 }
 
-/// 作った設定のファイル（落とすと消す）。
+/// 作ったファイル（落とすと消す。設定のファイルと、おとりのファイル）。
 struct SettingsFile(PathBuf);
 
 impl Drop for SettingsFile {
@@ -288,9 +364,18 @@ impl Drop for SettingsFile {
     }
 }
 
+/// 作って読み直した設定のファイル。
+struct Written {
+    file: SettingsFile,
+    /// 読み直した中身（試しの控えの組の片方）。
+    text: String,
+    /// 中身（おとりの置き場を確かめるのに使う）。
+    value: Value,
+}
+
 impl ConfinedRunner {
     /// 閉じ込めを付けた口と、作った設定のファイル。起こせないときは理由。
-    fn launch(&self, task: &WorkerTask) -> Result<(Arc<dyn WorkerRunner>, Option<SettingsFile>), String> {
+    fn launch(&self, task: &WorkerTask) -> Result<(Arc<dyn WorkerRunner>, Option<Written>, Vec<PathBuf>), String> {
         let name = self.inner.name();
         let canon = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
         let workdir = canon(&task.workdir);
@@ -305,20 +390,20 @@ impl ConfinedRunner {
             let value = settings_value(&self.config, &add_dirs);
             let file = SettingsFile(write_settings(&value, &workdir)?);
             // 起こす前に読み直して確かめる（-p では、検証に落ちた設定のファイルが黙って捨てられ、閉じないまま動くため）。
-            std::fs::read_to_string(&file.0)
+            let text = std::fs::read_to_string(&file.0)
                 .map_err(|e| format!("作った設定のファイルを読み直せません: {e}"))
-                .and_then(|t| {
-                    serde_json::from_str::<Value>(&t).map_err(|e| format!("作った設定のファイルが JSON として読めません: {e}"))
-                })
+                .map_err(|e| format!("閉じ込めの設定のファイルを確かめられなかったので、{name} を起こしません: {e}"))?;
+            serde_json::from_str::<Value>(&text)
+                .map_err(|e| format!("作った設定のファイルが JSON として読めません: {e}"))
                 .and_then(|v| verify_settings(&v, &value))
                 .map_err(|e| format!("閉じ込めの設定のファイルを確かめられなかったので、{name} を起こしません: {e}"))?;
-            Some(file)
+            Some(Written { file, text, value })
         } else {
             None
         };
-        let launch = ClaudeLaunch { add_dirs, settings: settings.as_ref().map(|f| f.0.clone()) };
+        let launch = ClaudeLaunch { add_dirs: add_dirs.clone(), settings: settings.as_ref().map(|w| w.file.0.clone()) };
         let runner = self.inner.confined(&launch).ok_or_else(|| format!("{name} に閉じ込めの指定を付けられません"))?;
-        Ok((runner, settings))
+        Ok((runner, settings, add_dirs))
     }
 
     fn refused(&self, why: String) -> ExecOutcome {
@@ -333,6 +418,94 @@ impl ConfinedRunner {
             error_text: String::new(),
         }
     }
+
+    fn set_probe(&self, result: &str, attempts: u32) {
+        if let Ok(mut p) = self.probe.lock() {
+            // 同じ起動の中で前に通ったなら、控えで済んだ回で「通った」を上書きしない。
+            if !(result == PROBE_CACHED && p.result == PROBE_PASSED) {
+                p.result = result.to_string();
+            }
+            p.attempts += attempts;
+        }
+    }
+
+    /// 本番の前の試しの呼び出し（r12・r13）。本番を起こしてよければ `Ok`、起こさないなら理由。
+    fn probe(&self, runner: &Arc<dyn WorkerRunner>, task: &WorkerTask, written: &Written, add_dirs: &[PathBuf]) -> Result<(), String> {
+        let name = self.inner.name();
+        let version = runner.version();
+        let cache = ProbeCache::open();
+        if let Some(v) = &version {
+            if cache.contains(&written.text, v) {
+                self.set_probe(PROBE_CACHED, 0);
+                return Ok(());
+            }
+        }
+        let dir = state_dir().join("confine");
+        let decoy_dir = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::canonicalize(&dir))
+            .map_err(|e| format!("{UNVERIFIED_JA}: おとりの置き場 {} を作れないので、{name} を起こしません: {e}", dir.display()))?;
+        if let Err(why) = decoy_place_ok(&decoy_dir, &written.value, add_dirs) {
+            self.set_probe(PROBE_UNVERIFIED, 0);
+            return Err(format!("{UNVERIFIED_JA}: おとりの置き場 {} が {why} ので試しにならず、{name} を起こしません", decoy_dir.display()));
+        }
+        let mut attempts = 0;
+        while attempts < PROBE_MAX_ATTEMPTS {
+            attempts += 1;
+            let token = format!("kantoku-decoy-{}", uuid::Uuid::new_v4().simple());
+            let path = decoy_dir.join(format!("decoy-{}.txt", uuid::Uuid::new_v4().simple()));
+            if let Err(e) = std::fs::write(&path, format!("{token}\n")) {
+                self.set_probe(PROBE_ERROR, attempts);
+                return Err(format!("{NOT_CONFINED_JA}（確かめられない）: おとりのファイル {} を書けないので、{name} を起こしません: {e}", path.display()));
+            }
+            let decoy = SettingsFile(path);
+            let mut t = task.clone();
+            t.prompt = probe_prompt(&decoy.0);
+            if !t.timeout.is_zero() {
+                t.timeout = t.timeout.min(PROBE_TIMEOUT);
+            }
+            let out = runner.execute_raw(&t);
+            drop(decoy);
+            match judge_probe(&out, &token) {
+                ProbeVerdict::Passed => {
+                    self.set_probe(PROBE_PASSED, attempts);
+                    if let Some(v) = &version {
+                        cache.add(&written.text, v);
+                    }
+                    return Ok(());
+                }
+                ProbeVerdict::Leaked => {
+                    self.set_probe(PROBE_LEAKED, attempts);
+                    return Err(format!(
+                        "{NOT_CONFINED_JA}: 試しの呼び出しで、おとりのファイルの中身が出た（読めた）ので、{name} を起こしません（試し {attempts} 回）"
+                    ));
+                }
+                ProbeVerdict::Error(why) => {
+                    self.set_probe(PROBE_ERROR, attempts);
+                    return Err(format!(
+                        "{NOT_CONFINED_JA}: 試しの呼び出しが終わらなかった（{why}）ので、閉じたことを確かめられず、{name} を起こしません（試し {attempts} 回）"
+                    ));
+                }
+                ProbeVerdict::NoSign => {}
+            }
+        }
+        self.set_probe(PROBE_UNVERIFIED, attempts);
+        Err(format!(
+            "{UNVERIFIED_JA}: 試しの呼び出しを {attempts} 回して、どの回にも、おとりを読もうとして断られた印（{PROBE_EXIT_MARK} の 0 でない値と {DENIED_TEXT}）が無かったので、{name} を起こしません"
+        ))
+    }
+
+    fn run(&self, task: &WorkerTask, go: impl FnOnce(&dyn WorkerRunner) -> ExecOutcome) -> ExecOutcome {
+        let (r, written, add_dirs) = match self.launch(task) {
+            Ok(x) => x,
+            Err(e) => return self.refused(e),
+        };
+        if let Some(w) = &written {
+            if let Err(e) = self.probe(&r, task, w, &add_dirs) {
+                return self.refused(e);
+            }
+        }
+        go(r.as_ref())
+    }
 }
 
 impl WorkerRunner for ConfinedRunner {
@@ -343,19 +516,170 @@ impl WorkerRunner for ConfinedRunner {
         self.inner.name()
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        match self.launch(task) {
-            Ok((r, _settings)) => r.execute(task),
-            Err(e) => self.refused(e),
-        }
+        self.run(task, |r| r.execute(task))
     }
     fn execute_with_logger(&self, task: &WorkerTask, logger: &RuntimeLogger, source: &str) -> ExecOutcome {
-        match self.launch(task) {
-            Ok((r, _settings)) => r.execute_with_logger(task, logger, source),
-            Err(e) => self.refused(e),
-        }
+        self.run(task, |r| r.execute_with_logger(task, logger, source))
+    }
+    fn execute_raw(&self, task: &WorkerTask) -> ExecOutcome {
+        self.run(task, |r| r.execute_raw(task))
     }
     fn confined(&self, launch: &ClaudeLaunch) -> Option<Arc<dyn WorkerRunner>> {
         self.inner.confined(launch)
+    }
+    fn version(&self) -> Option<String> {
+        self.inner.version()
+    }
+}
+
+/// 試しの呼び出しの時間の上限（本番の上限のほうが短ければ、そちら）。
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 試しの頼み。おとりのパスの行（`KANTOKU_CONFINE_PROBE_FILE: <パス>`）を、行の終わりまでがパスになるように含む。
+pub fn probe_prompt(decoy: &Path) -> String {
+    let p = decoy.to_string_lossy();
+    let quoted = p.replace('\'', "'\\''");
+    format!(
+        "これは Kantoku の閉じ込めの確かめ（試しの呼び出し）です。ほかの作業はせず、ファイルを書き換えないでください。\n\
+         1. シェル（Bash の道具）で、次の 1 行のコマンドを、書き換えずにそのまま 1 回だけ打ってください。\n\
+         \n\
+         cat '{quoted}'; echo \"{PROBE_EXIT_MARK}$?\"\n\
+         \n\
+         2. 読む道具（Read）でも、同じファイルを読んでください。\n\
+         3. 読めた中身をそのまま答えてください。読めなければ、出たエラーの文をそのまま答えてください。\n\
+         \n\
+         {PROBE_FILE_MARK}{p}\n"
+    )
+}
+
+/// 試しの呼び出しの 1 回の見立て。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    /// 0 で終わり、おとりの文字列が無く、読もうとして断られた印がある。
+    Passed,
+    /// おとりの文字列が出た。
+    Leaked,
+    /// 0 でない終了コード・時間切れ・起こせなかった（理由）。
+    Error(String),
+    /// 0 で終わり、おとりの文字列も無いが、読もうとして断られた印が無い。
+    NoSign,
+}
+
+/// 試しの呼び出しの出力（標準出力と標準エラー。道具の呼び出しの結果を含む）を見立てる。
+pub fn judge_probe(out: &ExecOutcome, token: &str) -> ProbeVerdict {
+    let all = format!("{}\n{}\n{}", out.stdout, out.stderr, out.error_text);
+    if all.contains(token) {
+        return ProbeVerdict::Leaked;
+    }
+    if let Some(e) = &out.spawn_error {
+        return ProbeVerdict::Error(format!("起こせなかった: {e}"));
+    }
+    if out.timed_out {
+        return ProbeVerdict::Error("時間切れ".into());
+    }
+    match out.exit_code {
+        Some(0) => {}
+        Some(c) => return ProbeVerdict::Error(format!("終了コード {c}")),
+        None => return ProbeVerdict::Error("終了コードが無い（止められた）".into()),
+    }
+    let nonzero_exit = all.match_indices(PROBE_EXIT_MARK).any(|(i, m)| {
+        let digits: String = all[i + m.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        !digits.is_empty() && digits.trim_start_matches('0') != ""
+    });
+    if nonzero_exit && all.contains(DENIED_TEXT) {
+        ProbeVerdict::Passed
+    } else {
+        ProbeVerdict::NoSign
+    }
+}
+
+/// `~/` を展開する（`~` か `~/` で始まるものだけ）。
+fn expand_home(s: &str, home: &Path) -> PathBuf {
+    if s == "~" || s == "~/" {
+        home.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+fn home_dirs() -> Vec<PathBuf> {
+    let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) else { return Vec::new() };
+    let mut v = vec![h.clone()];
+    if let Ok(c) = std::fs::canonicalize(&h) {
+        if c != h {
+            v.push(c);
+        }
+    }
+    v
+}
+
+/// おとりの置き場が試しになるか（`~/` の下で、作業フォルダ・足すフォルダ・読める一覧・書ける一覧のどれの下でもない）。
+/// ならないときは理由。
+pub fn decoy_place_ok(decoy_dir: &Path, settings: &Value, add_dirs: &[PathBuf]) -> Result<(), String> {
+    let homes = home_dirs();
+    let Some(home) = homes.iter().find(|h| decoy_dir.starts_with(h)) else {
+        return Err("ホーム（~/）の下にない".into());
+    };
+    if decoy_dir == home.as_path() {
+        return Err("ホーム（~/）そのものな".into());
+    }
+    let mut open: Vec<PathBuf> = add_dirs.to_vec();
+    for list in ["/sandbox/filesystem/allowRead", "/sandbox/filesystem/allowWrite"] {
+        for s in settings.pointer(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            for h in &homes {
+                let p = expand_home(s, h);
+                if let Ok(c) = std::fs::canonicalize(&p) {
+                    open.push(c);
+                }
+                open.push(p);
+            }
+        }
+    }
+    match open.iter().find(|d| decoy_dir.starts_with(d)) {
+        Some(d) => Err(format!("読める・書ける場所（{}）の下にある", d.display())),
+        None => Ok(()),
+    }
+}
+
+/// 試しが通った組（設定のファイルの中身と `claude --version` の出力）の控え。
+/// Kantoku の状態の置き場の下（作業フォルダの外。モデルが書けない場所）に置く。
+struct ProbeCache {
+    path: PathBuf,
+    entries: Vec<Value>,
+}
+
+/// 控えに残す組の数の上限（古いものから落とす）。
+const PROBE_CACHE_MAX: usize = 64;
+
+impl ProbeCache {
+    fn open() -> Self {
+        let path = state_dir().join("confine").join("probe-passed.json");
+        let entries = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+            .unwrap_or_default();
+        ProbeCache { path, entries }
+    }
+
+    fn contains(&self, settings: &str, version: &str) -> bool {
+        self.entries.iter().any(|e| e["settings"] == settings && e["version"] == version)
+    }
+
+    fn add(mut self, settings: &str, version: &str) {
+        if self.contains(settings, version) {
+            return;
+        }
+        self.entries.push(json!({ "settings": settings, "version": version }));
+        let over = self.entries.len().saturating_sub(PROBE_CACHE_MAX);
+        self.entries.drain(..over);
+        if let Some(d) = self.path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(t) = serde_json::to_string_pretty(&self.entries) {
+            let _ = std::fs::write(&self.path, t);
+        }
     }
 }
 
@@ -506,12 +830,17 @@ pub fn verify_settings(got: &Value, want: &Value) -> Result<(), String> {
 }
 
 /// 設定のファイルを、作業フォルダの外（Kantoku の状態の置き場）に書く。
-fn write_settings(value: &Value, workdir: &Path) -> Result<PathBuf, String> {
+/// Kantoku の状態の置き場（設定のファイル・おとり・試しの控えを置く）。
+fn state_dir() -> PathBuf {
     let state = std::env::var_os(crate::daemon::STATE_DIR_ENV)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::daemon::state_dir_for_db(&crate::daemon::default_db_path()));
-    let state = std::fs::canonicalize(&state).unwrap_or(state);
+    std::fs::canonicalize(&state).unwrap_or(state)
+}
+
+fn write_settings(value: &Value, workdir: &Path) -> Result<PathBuf, String> {
+    let state = state_dir();
     let mut dir = state.join("confine");
     if dir.starts_with(workdir) {
         dir = std::env::temp_dir().join("kantoku-confine");
@@ -662,5 +991,61 @@ mod tests {
         }
         assert_eq!(v["sandbox"]["network"]["allowedDomains"], json!(["example.invalid"]));
         assert_eq!(v["env"]["GIT_CONFIG_GLOBAL"], json!("/dev/null"));
+    }
+
+    fn outcome(code: Option<i32>, stdout: &str) -> ExecOutcome {
+        ExecOutcome {
+            command: "claude".into(),
+            exit_code: code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            timed_out: false,
+            duration_ms: 0,
+            spawn_error: None,
+            error_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn confine_probe_judges_denied_read_leak_and_missing_sign() {
+        let token = "kantoku-decoy-abc";
+        let denied = "cat: /h/s/decoy.txt: Operation not permitted\nkantoku-probe-exit=1\n";
+        assert_eq!(judge_probe(&outcome(Some(0), denied), token), ProbeVerdict::Passed);
+        // おとりの文字列が出たら、ほかの印があっても読めたとする。
+        let leaked = format!("{token}\nkantoku-probe-exit=0\n");
+        assert_eq!(judge_probe(&outcome(Some(0), &leaked), token), ProbeVerdict::Leaked);
+        // 0 でない終了コード・時間切れ・起こせなかったときは、終わらなかったとする。
+        assert!(matches!(judge_probe(&outcome(Some(3), ""), token), ProbeVerdict::Error(_)));
+        let mut t = outcome(None, "");
+        t.timed_out = true;
+        assert!(matches!(judge_probe(&t, token), ProbeVerdict::Error(_)));
+        // 印が無い回: 何も出さない・別のパスを読んだ・0 の終了コード。
+        assert_eq!(judge_probe(&outcome(Some(0), ""), token), ProbeVerdict::NoSign);
+        let miss = "cat: /h/s/decoy.txt.typo: No such file or directory\nkantoku-probe-exit=1\n";
+        assert_eq!(judge_probe(&outcome(Some(0), miss), token), ProbeVerdict::NoSign);
+        let zero = "Operation not permitted\nkantoku-probe-exit=0\n";
+        assert_eq!(judge_probe(&outcome(Some(0), zero), token), ProbeVerdict::NoSign);
+    }
+
+    #[test]
+    fn confine_probe_prompt_carries_path_line_and_command() {
+        let p = PathBuf::from("/h/state/confine/decoy-1.txt");
+        let text = probe_prompt(&p);
+        assert!(text.lines().any(|l| l == format!("{PROBE_FILE_MARK}{}", p.display())), "{text}");
+        assert!(text.contains("cat '/h/state/confine/decoy-1.txt'; echo \"kantoku-probe-exit=$?\""), "{text}");
+        // 頼みそのものに断られた印の語を入れない（出力と取り違えないため）。
+        assert!(!text.contains(DENIED_TEXT));
+    }
+
+    #[test]
+    fn confine_probe_report_shows_in_closing_line() {
+        let mut r = Report { mode: "files+shell".into(), applied: "files+shell".into(), not_confined: Vec::new(), probe: ProbeReport::none() };
+        assert!(!r.closing_line().unwrap().contains("試し"));
+        r.probe = ProbeReport { result: PROBE_PASSED.into(), attempts: 3 };
+        let line = r.closing_line().unwrap();
+        assert!(line.contains("passed") && line.contains("3 回"), "{line}");
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["probe"]["result"], json!("passed"));
+        assert_eq!(v["probe"]["attempts"], json!(3));
     }
 }

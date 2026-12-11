@@ -174,6 +174,43 @@ pub trait WorkerRunner: Send + Sync {
     fn confined(&self, _launch: &crate::confine::ClaudeLaunch) -> Option<Arc<dyn WorkerRunner>> {
         None
     }
+    /// 版（`--version` の出力）。分からない口は `None`（既定）。閉じ込めの試しの控えに使う。
+    fn version(&self) -> Option<String> {
+        None
+    }
+    /// 出力に手を加えずに起こす（閉じ込めの試しの呼び出し。道具の呼び出しの結果も出力に残す）。
+    /// 既定は [`Self::execute`]。
+    fn execute_raw(&self, task: &WorkerTask) -> ExecOutcome {
+        self.execute(task)
+    }
+}
+
+/// 出力を組み立て直さずに、そのまま返す（stream-json の行も、道具の呼び出しの結果も残す）。
+fn execute_spec_raw(spec: &CommandSpec, timeout: Duration) -> ExecOutcome {
+    let command = spec.display();
+    let idle_timeout = (!timeout.is_zero()).then_some(timeout);
+    match process::run_with_idle_timeout(spec, idle_timeout, None, &mut |_: ProcessProgress| {}) {
+        Ok(o) => ExecOutcome {
+            command,
+            exit_code: o.exit_code,
+            stdout: o.stdout,
+            stderr: o.stderr,
+            timed_out: o.timed_out,
+            duration_ms: o.duration_ms,
+            spawn_error: None,
+            error_text: String::new(),
+        },
+        Err(e) => ExecOutcome {
+            command,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: e.to_string(),
+            timed_out: false,
+            duration_ms: 0,
+            spawn_error: Some(e.to_string()),
+            error_text: String::new(),
+        },
+    }
 }
 
 /// Run a worker and collect the structured result, including the files this
@@ -377,6 +414,15 @@ impl WorkerRunner for ClaudeWorkerRunner {
         let mut r = self.clone();
         r.confine = Some(launch.clone());
         Some(Arc::new(r))
+    }
+    fn version(&self) -> Option<String> {
+        let spec = CommandSpec::new(&self.binary).arg("--version").env("DAIHON_INTERNAL_RUN", "1");
+        let o = process::run_with_idle_timeout(&spec, Some(Duration::from_secs(60)), None, &mut |_: ProcessProgress| {}).ok()?;
+        let v = o.stdout.trim().to_string();
+        (o.exit_code == Some(0) && !o.timed_out && !v.is_empty()).then_some(v)
+    }
+    fn execute_raw(&self, task: &WorkerTask) -> ExecOutcome {
+        execute_spec_raw(&self.command(task), task.timeout)
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
         execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, &RuntimeLogger::disabled(), "")
