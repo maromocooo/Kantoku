@@ -645,6 +645,10 @@ pub struct MergeReport {
     /// 修正ループの対象のシナリオ（締めの一覧を絞り直すのに使う。決まっていなければ空）。
     #[serde(skip)]
     pub target: String,
+    /// 台本全体の見張り直しで、仕分けていない見張りの「止まっている」の発見があるので
+    /// 詰まりの知らせを抑えたシナリオと、その発見（`kantoku watch` の `stuck_held` と同じ形）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_held: Vec<crate::watch::StuckHeld>,
 }
 
 impl MergeReport {
@@ -670,6 +674,7 @@ impl MergeReport {
             unverified: Vec::new(),
             errored: Vec::new(),
             target: String::new(),
+            stuck_held: Vec::new(),
         }
     }
 
@@ -961,6 +966,11 @@ fn judge_merge_inner(
         }
     };
     let verify = report.verify.clone().unwrap_or_default();
+    // 仕分けていない「止まっている」の発見があって知らせを抑えたシナリオは、`kantoku watch` と
+    // 同じ 1 行を進み具合に出す（見張り直し 1 回につき、シナリオごとに 1 行）。
+    for h in &verify.stuck_held {
+        progress(&h.line());
+    }
     // 判定のときの記録を読み直す（修正ループのあいだに人が付けた記録も入る）。
     let mut project = crate::notice::open_project(root)?;
     let now = failing_now(&project);
@@ -1172,6 +1182,7 @@ fn judge_merge_inner(
         unverified,
         errored,
         target: scenario.clone(),
+        stuck_held: verify.stuck_held.clone(),
     }))
 }
 

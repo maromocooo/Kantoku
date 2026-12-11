@@ -642,11 +642,7 @@ fn print_outcome(outcome: &TickOutcome, json: bool, out: &mut dyn Write) {
 /// The line telling that the watch held back a stuck notice for a scenario
 /// (an untriaged stuck finding from the watch is still waiting).
 fn stuck_held_line(h: &kantoku_core::watch::StuckHeld) -> String {
-    format!(
-        "{}: 仕分けていない「止まっている」の発見（{}）があるので、新しい知らせは出していない（triage.md で仕分けるまで増やさない）",
-        h.scenario,
-        h.findings.join("・")
-    )
+    h.line()
 }
 
 /// The first scenario with a failed check in a one-off watch (`None` when
