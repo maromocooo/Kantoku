@@ -343,6 +343,24 @@ pub struct Decision {
     pub finding: String,
     /// 直しを残したブランチ。
     pub branch: String,
+    /// デーモンが前に見たとき、そのブランチが状態の記録を文字で merge しない決まりで、いまの `dev` に
+    /// きれいに入ったか（まだ確かめていなければ `null`）。
+    #[serde(default)]
+    pub merges_cleanly: Option<bool>,
+    /// きれいに入らないときの、ぶつかるファイル（台本の `state/` の外。入るときは空）。
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    /// きれいに入らないことを、もう知らせたか（判断待ちごとに 1 回だけ）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflict_notified: bool,
+}
+
+/// 判断待ちのシナリオを `after` で直に待っているので、回し始めないシナリオ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfterDecision {
+    pub scenario: String,
+    /// 待っている、判断待ちのシナリオ。
+    pub waits_for: String,
 }
 
 /// リポジトリごとの数え。
@@ -360,6 +378,9 @@ pub struct RepoMemo {
     /// いま続いている待ちで、もう知らせた理由（同じ待ちのあいだは 1 回だけ書く）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified: Option<String>,
+    /// 判断待ちのシナリオを `after` で直に待っているので、回し始めないシナリオ（デーモンが見るたびに書き直す）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_decision: Vec<AfterDecision>,
 }
 
 impl RepoMemo {
@@ -563,6 +584,9 @@ pub struct RepoStatus {
     pub scenarios: Vec<ScenarioView>,
     /// オーナーの判断待ち。
     pub decisions: Vec<Decision>,
+    /// 判断待ちのシナリオを `after` で直に待っているので、回し始めないシナリオ。
+    #[serde(default)]
+    pub after_decision: Vec<AfterDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +641,7 @@ fn build_status(state_dir: &Path, live: &BTreeMap<String, Live>) -> AutoFixStatu
                     })
                     .collect(),
                 decisions: memo.decisions.clone(),
+                after_decision: memo.after_decision.clone(),
             }
         })
         .collect();
@@ -647,6 +672,9 @@ fn reason_ja(reason: &str) -> &'static str {
         "left" => "直しを作業中のフォルダに残して待っている",
         "merge_failed" => "dev に入れられなかった",
         "requeued" => "修正ループの順番待ちに戻した",
+        "merge_conflict" => "dev と製品のファイルがぶつかったので入れずに、順番待ちに戻した",
+        "merge_recheck_failed" => "入れたあとの中身で見張り直すと通らないので入れずに、順番待ちに戻した",
+        "decision_conflict" => "判断待ちのブランチが dev にきれいに入らない",
         "sakka_writing" => "Sakka が台本を書き終えるのを待っている（.kantoku/sakka-writing.json）",
         _ => "",
     }
@@ -728,6 +756,19 @@ impl AutoFixStatus {
                 o.push_str(&format!(
                     "      判断待ち: {}（ブランチ {}、発見 {}。ページの「あなたがやること」で選ぶ）\n",
                     d.scenario, d.branch, d.finding
+                ));
+                if d.merges_cleanly == Some(false) {
+                    o.push_str(&format!(
+                        "        ブランチ {} は dev にきれいに入らない（ぶつかるファイル: {}）。dev に入れるを選ぶと、入れずに順番待ちに戻し、いまの dev から作り直す\n",
+                        d.branch,
+                        d.conflicts.join(", ")
+                    ));
+                }
+            }
+            for a in &r.after_decision {
+                o.push_str(&format!(
+                    "      {}: 判断待ちの {} を待っている（after。判断が決まるまで回し始めない）\n",
+                    a.scenario, a.waits_for
                 ));
             }
             for s in &r.scenarios {
@@ -1070,12 +1111,15 @@ fn tick(s: &Shared) {
         g.retain(|k, _| regs.repos.iter().any(|r| &r.root == k));
     }
     apply_decisions(s, &regs);
+    check_decisions(s, &regs);
     let mut ready: Vec<Candidate> = Vec::new();
     let daily = update(&s.state_dir, |_, st| {
         for reg in &regs.repos {
             let root = PathBuf::from(&reg.root);
             let stopped = st.stopped.clone();
             let memo = st.repos.entry(reg.root.clone()).or_default();
+            // 判断待ちを after で待つシナリオは、見るたびに数え直す（待ちに入ったときは空のまま）。
+            memo.after_decision.clear();
             let project = match notice::open_project(&root) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -1164,6 +1208,8 @@ fn tick(s: &Shared) {
             }
             let queue = crate::agent_runs::recheck::fix_queue(&project);
             let mut best: Option<Candidate> = None;
+            let deciding: Vec<String> = memo.decisions.iter().map(|d| d.scenario.clone()).collect();
+            let mut after_decision: Vec<AfterDecision> = Vec::new();
             for q in queue {
                 let sm = memo.scenario(&q.scenario);
                 if sm.is_some_and(|m| m.stopped) {
@@ -1177,12 +1223,25 @@ fn tick(s: &Shared) {
                 if memo.decisions.iter().any(|d| d.scenario == q.scenario) {
                     continue;
                 }
+                // 判断待ちのシナリオを after で直に待つシナリオは、判断が決まるまで回し始めない
+                // （知らせは書かず、数えもしない）。
+                let waits_for = project.script.scenario(&q.scenario).and_then(|e| {
+                    e.after.iter().find_map(|d| match d {
+                        daihon_core::script::Dependency::Scenario(id) if deciding.contains(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(w) = waits_for {
+                    after_decision.push(AfterDecision { scenario: q.scenario.clone(), waits_for: w });
+                    continue;
+                }
                 let ran = sm.and_then(|m| m.last_run_at.clone());
                 let key = (ran.is_some(), ran.unwrap_or_default(), q.at.clone());
                 if best.as_ref().is_none_or(|b| key < b.key) {
                     best = Some(Candidate { root: root.clone(), reg: reg.clone(), scenario: q.scenario.clone(), key });
                 }
             }
+            memo.after_decision = after_decision;
             match best {
                 Some(c) => ready.push(c),
                 None => {
@@ -1937,7 +1996,8 @@ fn finish(
     } else if global.is_some() {
         Disposal::Left(None)
     } else {
-        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before, moved_from.as_deref())
+        let merge = |b: &str, m: &str| merge_branch(s, root, sc, b, m);
+        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before, moved_from.as_deref(), &merge)
     };
     let branch = disposal.branch();
     // 回の記録の結果（知らせの data.reason と同じ名前）。数えた回・デーモン全体を止めた回・置かれなかった回は
@@ -1953,6 +2013,7 @@ fn finish(
             Disposal::Merged { .. } => "merged".into(),
             Disposal::Kept { error: Some(_), .. } => "merge_failed".into(),
             Disposal::Decision { .. } => "owner_decision".into(),
+            Disposal::NotMerged { error, .. } => not_merged_notice(sc, "", error, "").0.into(),
         }
     };
     let run_record = write_run_record(root, sc, meta, &record_outcome, branch.as_deref(), fix_json);
@@ -1987,6 +2048,7 @@ fn finish(
         Disposal::Merged { .. } => "merged".into(),
         Disposal::Kept { .. } => "kept".into(),
         Disposal::Decision { .. } => "decision".into(),
+        Disposal::NotMerged { error, .. } => not_merged_notice(sc, "", error, "").0.into(),
     };
     let now = now_rfc3339();
     let mut notices: Vec<(String, String, String, serde_json::Value)> = Vec::new();
@@ -2227,9 +2289,22 @@ fn finish(
                     memo.notified = Some(reason.clone());
                 }
             }
+            Disposal::NotMerged { branch, error } => {
+                let (reason, title, body, mut extra) =
+                    not_merged_notice(sc, branch, error, &format!("判定: {verdict}\nシナリオ: {sc}\n締めの一覧から、聞かずに dev に入れる直しでしたが、"));
+                extra["verdict"] = serde_json::Value::String(verdict.clone());
+                notices.push((reason.into(), title, body, extra));
+            }
             Disposal::Decision { branch, finding, items } => {
                 memo.decisions.retain(|d| d.scenario != sc);
-                memo.decisions.push(Decision { scenario: sc.into(), finding: finding.clone(), branch: branch.clone() });
+                memo.decisions.push(Decision {
+                    scenario: sc.into(),
+                    finding: finding.clone(),
+                    branch: branch.clone(),
+                    merges_cleanly: None,
+                    conflicts: Vec::new(),
+                    conflict_notified: false,
+                });
                 notices.push((
                     "owner_decision".into(),
                     format!("自動の修正ループ: {sc} の直しは、あなたの判断を待っています"),
@@ -2674,18 +2749,234 @@ enum Disposal {
     Kept { branch: String, error: Option<String> },
     /// オーナーの判断待ちにした。
     Decision { branch: String, finding: String, items: Vec<String> },
+    /// 入れようとしたが、製品のファイルがぶつかったか、入れたあとの中身で見張り直すと通らなかったので、
+    /// 入れずにブランチに残した（行は止めず、順番待ちのまま）。
+    NotMerged { branch: String, error: crate::auto_merge::MergeError },
 }
 
 impl Disposal {
     fn branch(&self) -> Option<String> {
         match self {
             Disposal::Nothing | Disposal::Left(_) => None,
-            Disposal::Merged { branch, .. } | Disposal::Kept { branch, .. } | Disposal::Decision { branch, .. } => Some(branch.clone()),
+            Disposal::Merged { branch, .. }
+            | Disposal::Kept { branch, .. }
+            | Disposal::Decision { branch, .. }
+            | Disposal::NotMerged { branch, .. } => Some(branch.clone()),
+        }
+    }
+}
+
+/// 台本全体の自動のチェックのうち、状態が `want` のもの（`<シナリオ>/<チェック>`）。
+fn auto_checks_in(project: &daihon_core::Project, want: daihon_core::CheckStatus) -> std::collections::BTreeSet<String> {
+    use daihon_core::{status_report, Mode};
+    let report = status_report(&project.script);
+    let mut set = std::collections::BTreeSet::new();
+    for v in &report.scenarios {
+        for c in v.steps.iter().flat_map(|s| &s.checks) {
+            if c.mode == Mode::Auto && c.status == want {
+                set.insert(format!("{}/{}", v.id, c.id));
+            }
+        }
+    }
+    set
+}
+
+/// 見張り直しの `kantoku watch` の時間の上限。
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// 入れたあとの中身（一時の作業コピーの台本のルート `wroot`）で、モデルを使わずに台本全体を見張り直す
+/// （`kantoku watch --once --no-model --force --ignore-dependencies`。記録はその作業コピーの台本に書かれる）。
+fn run_recheck_watch(s: &Shared, wroot: &Path) -> Result<(), String> {
+    let log_dir = wroot.join(".kantoku");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("merge-recheck.log");
+    let err_f = std::fs::File::create(&log_path).map_err(|e| format!("{} に書けません: {e}", log_path.display()))?;
+    let mut cmd = Command::new(&s.fix_exe);
+    // 担当のシナリオが after で待つシナリオが通っていなくても、担当のシナリオを走らせる（--ignore-dependencies）。
+    cmd.arg("watch").arg("--root").arg(wroot).args(["--once", "--no-model", "--force", "--ignore-dependencies"]);
+    cmd.current_dir(wroot).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(err_f));
+    // 詰まりの知らせと発見は出さない（入れる前の確かめなので）。
+    cmd.env(RUN_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    if s.stop.load(Ordering::SeqCst) {
+        return Err("デーモンを止めたので、見張り直しをしませんでした".into());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{} を起動できません: {e}", s.fix_exe.display()))?;
+    let pid = child.id();
+    if let Ok(mut g) = s.child.lock() {
+        *g = Some(pid);
+    }
+    let started = Instant::now();
+    let result = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break match status.code() {
+                Some(0) | Some(1) => Ok(()),
+                code => Err(format!(
+                    "見張り直しの kantoku watch が終了コード {} で終わりました: {}",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "なし".into()),
+                    tail_lines(&std::fs::read_to_string(&log_path).unwrap_or_default(), 5)
+                )),
+            };
+        }
+        if s.stop.load(Ordering::SeqCst) {
+            kill_tree(pid);
+            let _ = child.wait();
+            break Err("デーモンを止めたので、見張り直しを途中で止めました".into());
+        }
+        if started.elapsed() >= RECHECK_TIMEOUT {
+            kill_tree(pid);
+            let _ = child.wait();
+            break Err("見張り直しが時間の上限を超えました".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let Ok(mut g) = s.child.lock() {
+        *g = None;
+    }
+    result
+}
+
+/// 直しのブランチ `branch` を dev に入れる。状態の記録は文字で merge せず、入れたあとの中身で台本全体を
+/// 見張り直して付け直す（[`crate::auto_merge::merge_with_recheck`]）。見張り直して、担当のシナリオ `sc` の
+/// 自動のチェックが通らないか、dev で通っていたチェックが落ちたら入れない。
+fn merge_branch(s: &Shared, root: &Path, sc: &str, branch: &str, message: &str) -> Result<String, crate::auto_merge::MergeError> {
+    use crate::auto_merge::{self as am, MergeError};
+    let top = am::eligibility(root).map_err(|ne| MergeError::Other(ne.describe()))?;
+    let project = notice::open_project(root).map_err(MergeError::Other)?;
+    let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_rel = root_c.strip_prefix(&top).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let prefix = am::state_prefix(&root_rel, &project.script.dir);
+    let passed_before = auto_checks_in(&project, daihon_core::CheckStatus::Passed);
+    let recheck = |w: &Path| -> Result<am::Recheck, String> {
+        let wroot = if root_rel.is_empty() { w.to_path_buf() } else { w.join(&root_rel) };
+        log(&format!("{sc}: {branch} を入れたあとの中身で、台本全体を見張り直します"));
+        run_recheck_watch(s, &wroot)?;
+        let p = notice::open_project(&wroot)?;
+        let failed = auto_checks_in(&p, daihon_core::CheckStatus::Failed);
+        Ok(am::Recheck {
+            unpassed: unpassed_auto_checks(&p, sc),
+            regressed: passed_before.intersection(&failed).cloned().collect(),
+        })
+    };
+    let r = am::merge_with_recheck(&top, branch, &prefix, message, &recheck);
+    if r.is_ok() {
+        refresh_merged_baseline(root, sc);
+    }
+    r
+}
+
+/// ぶつかったか見張り直しで通らなかったので、入れずに順番待ちに戻したときの知らせ（種類・題・本文・data）。
+/// `lead` は本文の頭に置く文。
+fn not_merged_notice(sc: &str, branch: &str, e: &crate::auto_merge::MergeError, lead: &str) -> (&'static str, String, String, serde_json::Value) {
+    use crate::auto_merge::MergeError;
+    match e {
+        MergeError::Conflict(files) => (
+            "merge_conflict",
+            format!("自動の修正ループ: {sc} の直しは dev とぶつかったので、入れずに順番待ちに戻しました"),
+            format!(
+                "{lead}ブランチ {branch} を dev に入れようとしましたが、製品のファイルが dev とぶつかったので、入れていません（merge はやめ、dev も作業中のフォルダも入れる前のままです）。\nぶつかったファイル:\n{}\n行は止めずに、{sc} を修正ループの順番待ちに戻しました。次の回で、いまの dev から作り直します。ブランチ {branch} は残っています。入れられずに終わった回には数えません。\n",
+                files.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n")
+            ),
+            serde_json::json!({ "branch": branch, "conflicts": files }),
+        ),
+        MergeError::Recheck { unpassed, regressed } => {
+            let mut all: Vec<String> = unpassed.clone();
+            for r in regressed {
+                if !all.contains(r) {
+                    all.push(r.clone());
+                }
+            }
+            let mut lines = String::new();
+            if !unpassed.is_empty() {
+                lines.push_str(&format!(
+                    "担当のシナリオの自動のチェックで、通っていないもの:\n{}\n",
+                    unpassed.iter().map(|id| format!("  - {id}")).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            if !regressed.is_empty() {
+                lines.push_str(&format!(
+                    "dev で通っていて、入れたあとの中身で落ちたチェック:\n{}\n",
+                    regressed.iter().map(|id| format!("  - {id}")).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            (
+                "merge_recheck_failed",
+                format!("自動の修正ループ: {sc} の直しは、入れたあとの中身で通らないので、入れずに順番待ちに戻しました"),
+                format!(
+                    "{lead}ブランチ {branch} を dev に入れたあとの中身で、モデルを使わずに台本全体を見張り直すと、通らないチェックがあったので、入れていません（dev も作業中のフォルダも入れる前のままです）。\n{lines}行は止めずに、{sc} を修正ループの順番待ちに戻しました。次の回で、いまの dev から作り直します。ブランチ {branch} は残っています。入れられずに終わった回には数えません。\n"
+                ),
+                serde_json::json!({ "branch": branch, "unpassed": all, "regressed": regressed }),
+            )
+        }
+        MergeError::Other(e) => ("merge_failed", format!("自動の修正ループ: {sc} の直しを dev に入れられませんでした"), e.clone(), serde_json::json!({ "branch": branch, "error": e })),
+    }
+}
+
+/// 判断待ちのブランチが、いまの dev にきれいに入るかを確かめて控え、入らなくなったら判断待ちごとに 1 回だけ知らせる
+/// （作業中のフォルダは変えない）。
+fn check_decisions(s: &Shared, regs: &Repos) {
+    use crate::auto_merge as am;
+    let st = load_state(&s.state_dir);
+    for reg in &regs.repos {
+        let Some(memo) = st.repos.get(&reg.root) else { continue };
+        if memo.decisions.is_empty() {
+            continue;
+        }
+        let root = PathBuf::from(&reg.root);
+        let Ok(top) = am::eligibility(&root) else { continue };
+        let Ok(project) = notice::open_project(&root) else { continue };
+        let root_c = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let root_rel = root_c.strip_prefix(&top).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let prefix = am::state_prefix(&root_rel, &project.script.dir);
+        let mut found: Vec<(String, Vec<String>)> = Vec::new();
+        for d in &memo.decisions {
+            match am::product_conflicts(&top, &d.branch, &prefix) {
+                Ok(c) => found.push((d.finding.clone(), c)),
+                Err(e) => log(&format!("{}: {e}", d.scenario)),
+            }
+        }
+        let mut notices: Vec<Decision> = Vec::new();
+        let r = update(&s.state_dir, |_, st| {
+            let memo = st.repos.entry(reg.root.clone()).or_default();
+            for (fid, conflicts) in &found {
+                let Some(d) = memo.decisions.iter_mut().find(|d| &d.finding == fid) else { continue };
+                d.merges_cleanly = Some(conflicts.is_empty());
+                d.conflicts = conflicts.clone();
+                if !conflicts.is_empty() && !d.conflict_notified {
+                    d.conflict_notified = true;
+                    notices.push(d.clone());
+                }
+            }
+        });
+        if let Err(e) = r {
+            log(&e);
+            continue;
+        }
+        for d in notices {
+            notify(
+                &root,
+                "decision_conflict",
+                Some(&d.scenario),
+                format!("自動の修正ループ: 判断待ちの {} のブランチが dev にきれいに入らなくなりました", d.scenario),
+                format!(
+                    "判断待ちのブランチ {} は、いまの dev と次のファイルでぶつかるので、dev にきれいに入りません（台本の state/ の記録は文字で merge しないので数えません）:\n{}\nこのまま「{}」を選ぶと、入れずに行を修正ループの順番待ちに戻し、次の回でいまの dev から作り直します（発見 {}）。\n",
+                    d.branch,
+                    d.conflicts.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n"),
+                    am::CHOICE_MERGE,
+                    d.finding
+                ),
+                serde_json::json!({ "branch": d.branch, "finding": d.finding, "conflicts": d.conflicts }),
+            );
         }
     }
 }
 
 /// 残った直しをブランチに残し、`merge_ok` で締めの一覧が空なら dev に入れ、出たものがあれば判断待ちにする。
+#[allow(clippy::too_many_arguments)]
 fn dispose(
     root: &Path,
     sc: &str,
@@ -2694,6 +2985,7 @@ fn dispose(
     closing: Option<&crate::auto_merge::ClosingList>,
     before: &std::collections::BTreeSet<String>,
     moved_from: Option<&str>,
+    merge: &dyn Fn(&str, &str) -> Result<String, crate::auto_merge::MergeError>,
 ) -> Disposal {
     use crate::auto_merge as am;
     let top = match am::eligibility(root) {
@@ -2743,12 +3035,10 @@ fn dispose(
                     doc_edits.iter().map(|d| d.short_line()).collect::<Vec<_>>().join(", ")
                 )
             };
-            return match am::merge_into_dev(&top, &branch, &message) {
-                Ok(merge) => {
-                    refresh_merged_baseline(root, sc);
-                    Disposal::Merged { branch, merge, doc_edits }
-                }
-                Err(e) => Disposal::Kept { branch, error: Some(e) },
+            return match merge(&branch, &message) {
+                Ok(merge) => Disposal::Merged { branch, merge, doc_edits },
+                Err(am::MergeError::Other(e)) => Disposal::Kept { branch, error: Some(e) },
+                Err(error) => Disposal::NotMerged { branch, error },
             };
         }
         am::Route::Ask(mut items) => {
@@ -2849,12 +3139,11 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
             let (reason, title, body, extra, stop, last): (&str, String, String, serde_json::Value, bool, Option<&str>) =
                 match choice.as_str() {
                     am::CHOICE_MERGE => {
-                        let r = am::eligibility(&root)
-                            .map_err(|ne| ne.describe())
-                            .and_then(|top| am::merge_into_dev(&top, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）")));
-                        if r.is_ok() {
-                            refresh_merged_baseline(&root, sc);
-                        }
+                        // 見張り直しのあいだは、1 本を回すときと同じ鍵を持つ（デーモンが起き直さないように）。
+                        let r = {
+                            let _gate = s.gate.lock();
+                            merge_branch(s, &root, sc, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）"))
+                        };
                         match r {
                             Ok(merge) => (
                                 "merged",
@@ -2868,7 +3157,18 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
                                 false,
                                 Some("merged"),
                             ),
-                            Err(e) => (
+                            Err(e @ (am::MergeError::Conflict(_) | am::MergeError::Recheck { .. })) => {
+                                let (reason, title, body, mut extra) = not_merged_notice(
+                                    sc,
+                                    branch,
+                                    &e,
+                                    &format!("ページで「{}」が選ばれたので、", am::CHOICE_MERGE),
+                                );
+                                extra["finding"] = serde_json::Value::String(d.finding.clone());
+                                extra["choice"] = serde_json::Value::String(choice.clone());
+                                (reason, title, body, extra, false, Some(reason))
+                            }
+                            Err(am::MergeError::Other(e)) => (
                                 "merge_failed",
                                 format!("自動の修正ループ: {sc} の直しを dev に入れられませんでした"),
                                 format!(

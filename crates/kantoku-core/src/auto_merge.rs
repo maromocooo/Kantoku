@@ -357,6 +357,240 @@ pub fn merge_into_dev(top: &Path, branch: &str, message: &str) -> Result<String,
     }
 }
 
+/// 台本の `state/` の、リポジトリのルートからの場所の頭（`<台本のルート>/<script_dir>/state/`）。
+pub fn state_prefix(root_rel: &str, script_dir: &str) -> String {
+    let dir = script_dir.trim_matches('/');
+    let rel = root_rel.trim_matches('/');
+    if rel.is_empty() {
+        format!("{dir}/state/")
+    } else {
+        format!("{rel}/{dir}/state/")
+    }
+}
+
+/// `branch` を `dev` に入れるとき、`state` の外（製品のファイル）でぶつかるファイル（並べ替え済み）。
+/// 作業中のフォルダも index も変えない（`git merge-tree --write-tree`）。台本の `state/` の下は、
+/// 文字で merge しない（[`merge_with_recheck`]）ので、ぶつかりに数えない。
+pub fn product_conflicts(top: &Path, branch: &str, state_prefix: &str) -> Result<Vec<String>, String> {
+    let mut cmd = git(top);
+    cmd.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", DEV_BRANCH, branch]);
+    let out = cmd.output().map_err(|e| format!("git を起動できません: {e}"))?;
+    match out.status.code() {
+        Some(0) => return Ok(Vec::new()),
+        Some(1) => {}
+        _ => {
+            return Err(format!(
+                "{branch} が dev にきれいに入るか確かめられません: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    let mut set = BTreeSet::new();
+    for p in out.stdout.split(|b| *b == 0).skip(1) {
+        if p.is_empty() {
+            break;
+        }
+        let p = String::from_utf8_lossy(p).into_owned();
+        if !p.starts_with(state_prefix) {
+            set.insert(p);
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// [`merge_with_recheck`] で入れなかったわけ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeError {
+    /// `state/` の外のファイルがぶつかった（ぶつかったファイル）。`dev` も作業中のフォルダも変えていない。
+    Conflict(Vec<String>),
+    /// 入れたあとの中身で見張り直すと、担当のシナリオの自動のチェックが通らない（`unpassed`）か、
+    /// `dev` で通っていたチェックが落ちた（`regressed`）。どちらも `<シナリオ>/<チェック>`。
+    Recheck { unpassed: Vec<String>, regressed: Vec<String> },
+    /// ぶつかり以外で入れられない（`dev` でない・git の誤り・見張り直せないなど）。
+    Other(String),
+}
+
+impl MergeError {
+    pub fn describe(&self) -> String {
+        match self {
+            MergeError::Conflict(files) => format!("dev と次のファイルでぶつかった: {}", files.join(", ")),
+            MergeError::Recheck { unpassed, regressed } => {
+                let mut v: Vec<String> = unpassed.clone();
+                for r in regressed {
+                    if !v.contains(r) {
+                        v.push(r.clone());
+                    }
+                }
+                format!("入れたあとの中身で見張り直すと通らないチェックがある: {}", v.join(", "))
+            }
+            MergeError::Other(e) => e.clone(),
+        }
+    }
+}
+
+/// 一時の作業コピー（`git worktree`）。落とすときに片づける。
+struct TempWorktree {
+    top: PathBuf,
+    dir: PathBuf,
+}
+
+impl TempWorktree {
+    fn add(top: &Path, commit: &str) -> Result<Self, String> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let base = std::env::temp_dir();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let dir = base.join(format!("kantoku-merge-{}-{stamp}", std::process::id()));
+        let mut cmd = git(top);
+        cmd.args(["worktree", "add", "-q", "--detach"]).arg(&dir).arg(commit);
+        run(cmd).map_err(|e| format!("入れたあとの中身を確かめる一時の作業コピーを作れません: {e}"))?;
+        Ok(Self { top: top.to_path_buf(), dir })
+    }
+}
+
+impl Drop for TempWorktree {
+    fn drop(&mut self) {
+        let mut cmd = git(&self.top);
+        cmd.args(["worktree", "remove", "--force"]).arg(&self.dir).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let mut cmd = git(&self.top);
+        cmd.args(["worktree", "prune"]).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = cmd.status();
+    }
+}
+
+/// `base` と `rev` のあいだで変わった、`prefix` の下のファイル。
+fn changed_under(top: &Path, base: &str, rev: &str, prefix: &str) -> Result<BTreeSet<String>, String> {
+    let mut cmd = git(top);
+    cmd.args(["diff", "--no-renames", "--name-only", "-z", base, rev, "--", prefix]);
+    let out = cmd.output().map_err(|e| format!("git を起動できません: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+}
+
+fn exists_in(top: &Path, rev: &str, path: &str) -> bool {
+    let mut cmd = git(top);
+    cmd.args(["cat-file", "-e", &format!("{rev}:{path}")]).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// `paths` を、作業コピー `wt` の作業中のフォルダと index の両方で `rev` の中身にする（無いファイルは消す）。
+fn take_from(wt: &Path, rev: &str, paths: &[String]) -> Result<(), String> {
+    let (there, gone): (Vec<String>, Vec<String>) = paths.iter().cloned().partition(|p| exists_in(wt, rev, p));
+    if !there.is_empty() {
+        let mut cmd = git(wt);
+        cmd.args(["checkout", rev]);
+        run_with_paths(cmd, &there).map_err(|e| format!("状態の記録を取れません: {e}"))?;
+    }
+    if !gone.is_empty() {
+        let mut cmd = git(wt);
+        cmd.args(["rm", "-q", "-f", "--ignore-unmatch"]);
+        run_with_paths(cmd, &gone).map_err(|e| format!("状態の記録を消せません: {e}"))?;
+        for p in &gone {
+            let _ = std::fs::remove_file(wt.join(p));
+        }
+    }
+    Ok(())
+}
+
+/// 入れたあとの中身で見張り直した結果（[`merge_with_recheck`] の `recheck` が返す）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recheck {
+    /// 担当のシナリオの自動のチェックで、通っていないもの（落ちた・検証待ち）。
+    pub unpassed: Vec<String>,
+    /// 入れる前の `dev` で通っていて、見張り直すと落ちたチェック。
+    pub regressed: Vec<String>,
+}
+
+/// ブランチ `branch` を、作業中のフォルダの `dev` に入れる（Gekidan の `auto-fix-branches-merge`）。
+///
+/// * 台本の `state/`（`state_prefix`）の下は文字で merge しない。ブランチを切った時点（`dev` との
+///   merge-base）と比べて、ブランチだけが変えたファイルはブランチのもの、`dev` だけか両方が変えた
+///   ファイルは `dev` のものを取る。`state/` の外は今までどおり merge する。
+/// * `state/` の外でぶつかったら、何も変えずに [`MergeError::Conflict`]。
+/// * 入れたあとの中身を一時の作業コピーに作り、`recheck`（作業コピーのルートを受け取り、台本全体を
+///   見張り直して結果を返す）で確かめる。通らなければ、何も変えずに [`MergeError::Recheck`]。
+/// * 通ったら、見張り直した `state/` の記録を同じ merge の commit（親が `dev` と `branch` の 2 つ）に入れ、
+///   作業中のフォルダの `dev` をその commit に早送りする。merge の commit の id を返す。
+pub fn merge_with_recheck(
+    top: &Path,
+    branch: &str,
+    state_prefix: &str,
+    message: &str,
+    recheck: &dyn Fn(&Path) -> Result<Recheck, String>,
+) -> Result<String, MergeError> {
+    let other = MergeError::Other;
+    let mut cmd = git(top);
+    cmd.args(["symbolic-ref", "-q", "--short", "HEAD"]);
+    let cur = run(cmd).unwrap_or_default();
+    if cur != DEV_BRANCH {
+        return Err(other(format!("作業中のフォルダのブランチが dev でない（{cur}）")));
+    }
+    let rev = |r: &str| {
+        let mut cmd = git(top);
+        cmd.args(["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]);
+        run(cmd)
+    };
+    let dev = rev(DEV_BRANCH).map_err(|e| other(format!("dev を読めません: {e}")))?;
+    let br = rev(branch).map_err(|_| other(format!("ブランチ {branch} がありません")))?;
+    let base = {
+        let mut cmd = git(top);
+        cmd.args(["merge-base", &dev, &br]);
+        run(cmd).map_err(|_| other(format!("{branch} と dev の分かれた時点が見つかりません")))?
+    };
+    let conflicts = product_conflicts(top, &br, state_prefix).map_err(other)?;
+    if !conflicts.is_empty() {
+        return Err(MergeError::Conflict(conflicts));
+    }
+    let wt = TempWorktree::add(top, &dev).map_err(other)?;
+    let w = wt.dir.as_path();
+    let mut cmd = git(w);
+    cmd.args(["merge", "--no-ff", "--no-commit", "-q", &br]).stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = cmd.status();
+    // 状態の記録は、ブランチだけが変えたものはブランチ、ほかは dev から取る。
+    let on_dev = changed_under(top, &base, &dev, state_prefix).map_err(other)?;
+    let on_branch = changed_under(top, &base, &br, state_prefix).map_err(other)?;
+    let from_branch: Vec<String> = on_branch.iter().filter(|p| !on_dev.contains(*p)).cloned().collect();
+    let from_dev: Vec<String> = on_dev.iter().cloned().collect();
+    take_from(w, &br, &from_branch).map_err(other)?;
+    take_from(w, &dev, &from_dev).map_err(other)?;
+    let unmerged = {
+        let mut cmd = git(w);
+        cmd.args(["diff", "--name-only", "--diff-filter=U"]);
+        run(cmd).map_err(|e| other(format!("merge の様子を読めません: {e}")))?
+    };
+    let unmerged: Vec<String> = unmerged.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    if !unmerged.is_empty() {
+        return Err(MergeError::Conflict(unmerged));
+    }
+    let r = recheck(w).map_err(other)?;
+    if !r.unpassed.is_empty() || !r.regressed.is_empty() {
+        return Err(MergeError::Recheck { unpassed: r.unpassed, regressed: r.regressed });
+    }
+    let mut cmd = git(w);
+    cmd.args(["add", "-A", "--", state_prefix]);
+    run(cmd).map_err(|e| other(format!("見張り直した記録を入れられません: {e}")))?;
+    let mut cmd = git(w);
+    cmd.args(["commit", "-q", "--no-edit", "-m", message]);
+    run(cmd).map_err(|e| other(format!("merge の commit を作れません: {e}")))?;
+    let merged = {
+        let mut cmd = git(w);
+        cmd.args(["rev-parse", "HEAD"]);
+        run(cmd).map_err(|e| other(format!("merge の commit を読めません: {e}")))?
+    };
+    drop(wt);
+    // 確かめているあいだに dev が動いていたら入れない。
+    if rev(DEV_BRANCH).ok().as_deref() != Some(dev.as_str()) {
+        return Err(other("確かめているあいだに dev が動いた".into()));
+    }
+    let mut cmd = git(top);
+    cmd.args(["merge", "--ff-only", "-q", &merged]);
+    run(cmd).map_err(|e| other(format!("{branch} を dev に入れられません: {e}")))?;
+    Ok(merged)
+}
+
 /// 設定の表（`.daihon.toml` の `[auto_merge]`）。
 pub const POLICY_TABLE: &str = "auto_merge";
 
@@ -877,5 +1111,128 @@ mod tests {
             }
             r => panic!("{r:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod branches_merge_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let st = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    fn out(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn write(dir: &Path, p: &str, text: &str) {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    }
+
+    /// dev と、同じ dev から切ったブランチ。どちらも状態の記録 `d/state/s.json` を書き換える。
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let t = std::fs::canonicalize(d.path()).unwrap();
+        sh(&t, &["init", "-q", "-b", "dev"]);
+        sh(&t, &["config", "user.name", "t"]);
+        sh(&t, &["config", "user.email", "t@example.invalid"]);
+        write(&t, "notes.md", "# notes\n");
+        write(&t, "d/state/s.json", "{\"v\":0}\n");
+        write(&t, "d/state/b.json", "{\"v\":0}\n");
+        write(&t, "d/state/o.json", "{\"v\":0}\n");
+        sh(&t, &["add", "-A"]);
+        sh(&t, &["commit", "-qm", "base"]);
+        sh(&t, &["checkout", "-q", "-b", "auto-fix/s"]);
+        write(&t, "fixed.txt", "x\n");
+        write(&t, "d/state/s.json", "{\"v\":\"branch\"}\n");
+        write(&t, "d/state/b.json", "{\"v\":\"branch\"}\n");
+        sh(&t, &["add", "-A"]);
+        sh(&t, &["commit", "-qm", "fix"]);
+        sh(&t, &["checkout", "-q", "dev"]);
+        write(&t, "other.txt", "other\n");
+        write(&t, "d/state/s.json", "{\"v\":\"dev\"}\n");
+        write(&t, "d/state/o.json", "{\"v\":\"dev\"}\n");
+        sh(&t, &["add", "-A"]);
+        sh(&t, &["commit", "-qm", "other"]);
+        (d, t)
+    }
+
+    fn no_worktrees_left(t: &Path) {
+        assert_eq!(out(t, &["worktree", "list", "--porcelain"]).lines().filter(|l| l.starts_with("worktree ")).count(), 1);
+    }
+
+    #[test]
+    fn state_files_are_taken_by_rule_and_rechecked_records_go_into_the_merge() {
+        let (_d, t) = repo();
+        assert!(product_conflicts(&t, "auto-fix/s", "d/state/").unwrap().is_empty());
+        let recheck = |w: &Path| -> Result<Recheck, String> {
+            // 入れたあとの中身: 状態の記録は決まりのとおり、製品のファイルは両方。
+            assert_eq!(std::fs::read_to_string(w.join("d/state/s.json")).unwrap(), "{\"v\":\"dev\"}\n");
+            assert_eq!(std::fs::read_to_string(w.join("d/state/b.json")).unwrap(), "{\"v\":\"branch\"}\n");
+            assert_eq!(std::fs::read_to_string(w.join("d/state/o.json")).unwrap(), "{\"v\":\"dev\"}\n");
+            assert!(w.join("fixed.txt").exists() && w.join("other.txt").exists());
+            std::fs::write(w.join("d/state/s.json"), "{\"v\":\"rechecked\"}\n").unwrap();
+            std::fs::write(w.join("stray.txt"), "x\n").unwrap();
+            Ok(Recheck::default())
+        };
+        let m = merge_with_recheck(&t, "auto-fix/s", "d/state/", "Merge", &recheck).unwrap();
+        assert_eq!(out(&t, &["rev-parse", "dev"]), m);
+        assert_eq!(out(&t, &["log", "-1", "--format=%P", "dev"]).split_whitespace().count(), 2);
+        assert_eq!(out(&t, &["show", "dev:d/state/s.json"]), "{\"v\":\"rechecked\"}");
+        let files = out(&t, &["ls-tree", "-r", "--name-only", "dev"]);
+        assert!(files.contains("fixed.txt") && files.contains("other.txt") && !files.contains("stray.txt"), "{files}");
+        assert_eq!(out(&t, &["status", "--porcelain"]), "");
+        assert_eq!(std::fs::read_to_string(t.join("d/state/s.json")).unwrap(), "{\"v\":\"rechecked\"}\n");
+        no_worktrees_left(&t);
+    }
+
+    #[test]
+    fn a_failing_recheck_leaves_dev_and_the_worktree_as_they_were() {
+        let (_d, t) = repo();
+        let dev = out(&t, &["rev-parse", "dev"]);
+        let recheck = |_: &Path| -> Result<Recheck, String> {
+            Ok(Recheck { unpassed: vec!["s/s2-c1".into()], regressed: vec![] })
+        };
+        let e = merge_with_recheck(&t, "auto-fix/s", "d/state/", "Merge", &recheck).unwrap_err();
+        assert_eq!(e, MergeError::Recheck { unpassed: vec!["s/s2-c1".into()], regressed: vec![] });
+        assert_eq!(out(&t, &["rev-parse", "dev"]), dev);
+        assert_eq!(out(&t, &["status", "--porcelain"]), "");
+        assert!(!t.join(".git/MERGE_HEAD").exists());
+        no_worktrees_left(&t);
+    }
+
+    #[test]
+    fn product_conflicts_are_reported_without_touching_anything() {
+        let (_d, t) = repo();
+        std::fs::write(t.join("notes.md"), "# notes\nother\n").unwrap();
+        sh(&t, &["commit", "-qam", "same line"]);
+        sh(&t, &["checkout", "-q", "auto-fix/s"]);
+        std::fs::write(t.join("notes.md"), "# notes\nmore\n").unwrap();
+        sh(&t, &["commit", "-qam", "more"]);
+        sh(&t, &["checkout", "-q", "dev"]);
+        let dev = out(&t, &["rev-parse", "dev"]);
+        assert_eq!(product_conflicts(&t, "auto-fix/s", "d/state/").unwrap(), vec!["notes.md"]);
+        let called = std::cell::Cell::new(false);
+        let recheck = |_: &Path| -> Result<Recheck, String> {
+            called.set(true);
+            Ok(Recheck::default())
+        };
+        let e = merge_with_recheck(&t, "auto-fix/s", "d/state/", "Merge", &recheck).unwrap_err();
+        assert_eq!(e, MergeError::Conflict(vec!["notes.md".into()]));
+        assert!(!called.get());
+        assert_eq!(out(&t, &["rev-parse", "dev"]), dev);
+        assert_eq!(out(&t, &["status", "--porcelain"]), "");
+        no_worktrees_left(&t);
+    }
+
+    #[test]
+    fn state_prefix_joins_the_root_and_the_script_dir() {
+        assert_eq!(state_prefix("", "daihon"), "daihon/state/");
+        assert_eq!(state_prefix("sub/", "/docs/daihon/"), "sub/docs/daihon/state/");
     }
 }
