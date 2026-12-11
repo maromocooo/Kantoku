@@ -79,22 +79,100 @@ fn parse_at(r: &Record) -> Option<DateTime<FixedOffset>> {
 
 /// 今の結果から遡って、同じ定義のまま続けて落ちている記録（古い順）。
 pub fn failing_chain(project: &Project, scenario: &str, check: &str) -> Vec<Record> {
+    failing_chain_full(project, scenario, check).0
+}
+
+/// [`failing_chain`] と、並びが残っている記録のいちばん古いところまで落ち続けていたか
+/// （`true` なら、記録の上限で切られた前から落ちていたかもしれず、記録だけでは落ち始めが分からない）。
+fn failing_chain_full(project: &Project, scenario: &str, check: &str) -> (Vec<Record>, bool) {
     let Some(entry) = project.script.state.scenarios.get(scenario).and_then(|s| s.checks.get(check)) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(cur) = entry.result.clone().filter(|r| r.state == RecordState::Failed) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut chain = vec![cur.clone()];
+    let mut reached_start = true;
     for r in entry.history.iter().rev() {
         if r.state == RecordState::Failed && r.def_hash == cur.def_hash {
             chain.push(r.clone());
         } else {
+            reached_start = false;
             break;
         }
     }
     chain.reverse();
-    chain
+    (chain, reached_start)
+}
+
+/// 見張りの落ち続けの控え（`.kantoku/watch/stuck-streaks.json`）。落ちた記録の並びは上限
+/// （20 件）で古いものから消えるので、落ち始めの日時をここに控えて、同じ落ち続けのあいだは
+/// 詰まりの知らせの id（`watch/<scenario>/<落ち始め>`）が動かないようにする。
+const STREAKS_FILE: &str = "watch/stuck-streaks.json";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Streaks {
+    /// 鍵は `<scenario>/<check>`。
+    #[serde(default)]
+    checks: std::collections::BTreeMap<String, Streak>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Streak {
+    def_hash: String,
+    /// 落ち始め（いちばん古い落ちた記録の日時、RFC 3339）。
+    since: String,
+    /// 前に見たときのいちばん新しい落ちた記録の日時（RFC 3339）。
+    last: String,
+}
+
+impl Streaks {
+    fn path(root: &Path) -> std::path::PathBuf {
+        crate::watch::state_dir_for(root).join(STREAKS_FILE)
+    }
+
+    fn load(root: &Path) -> Self {
+        std::fs::read_to_string(Self::path(root)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, root: &Path) {
+        let p = Self::path(root);
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+
+    /// 落ち続けの落ち始め。並びが記録の上限で切られていて（`reached_start`）、前に控えた
+    /// 落ち続けと同じ定義で記録が重なっている（いまの並びのいちばん古い記録が、前に見た
+    /// いちばん新しい記録より前か同じ）なら、同じ落ち続けとして控えた落ち始めを使う。
+    /// そうでなければ並びのいちばん古い記録の日時。控えは書き換える。
+    fn since(&mut self, key: &str, chain: &[Record], reached_start: bool) -> Option<DateTime<FixedOffset>> {
+        let first = chain.first()?;
+        let last = chain.last()?;
+        let first_at = parse_at(first)?;
+        let last_at = last.at.clone().unwrap_or_default();
+        let kept = self.checks.get(key).filter(|s| {
+            reached_start
+                && s.def_hash == first.def_hash
+                && DateTime::parse_from_rfc3339(&s.last).is_ok_and(|l| first_at <= l)
+                && DateTime::parse_from_rfc3339(&s.since).is_ok_and(|since| since <= first_at)
+        });
+        let since = match kept.and_then(|s| DateTime::parse_from_rfc3339(&s.since).ok()) {
+            Some(s) => s,
+            None => first_at,
+        };
+        self.checks.insert(
+            key.to_string(),
+            Streak { def_hash: first.def_hash.clone(), since: since.to_rfc3339(), last: last_at },
+        );
+        Some(since)
+    }
 }
 
 /// 落ち続けているチェック 1 つ（見張りの知らせの材料）。
@@ -124,15 +202,22 @@ pub fn raise_for_watch(
     let mut stuck: Vec<StuckCheck> = Vec::new();
     // スクリプトの作り直しが続いて作り直さなかったチェックは、落ちた回数や時間を待たずに知らせる。
     let mut repeated_repairs: Option<u32> = None;
+    // 落ち始めは控え（記録の上限で並びの古いほうが消えても、同じ落ち続けのあいだは動かない）から。
+    let mut streaks = Streaks::load(root);
+    let before = streaks.checks.clone();
+    let mut since_of = |check: &str, chain: &[Record], reached_start: bool| {
+        streaks.since(&format!("{scenario}/{check}"), chain, reached_start)
+    };
     for o in &failed {
-        let chain = failing_chain(project, scenario, &o.check);
+        let (chain, reached_start) = failing_chain_full(project, scenario, &o.check);
+        let streak_since = since_of(&o.check, &chain, reached_start);
         let limited = o.repair.as_ref().filter(|r| r.outcome == crate::watch::RepairOutcome::Limited);
         if let Some(r) = limited {
             if !cfg.stuck.enabled || chain.is_empty() {
                 continue;
             }
             repeated_repairs = Some(repeated_repairs.unwrap_or(0).max(r.recent_repairs));
-            let since = parse_at(&chain[0]).unwrap_or(now);
+            let since = streak_since.unwrap_or(now);
             stuck.push(StuckCheck { outcome: o, chain, since });
             continue;
         }
@@ -140,12 +225,15 @@ pub fn raise_for_watch(
         if chain.len() < 2 {
             continue;
         }
-        let Some(since) = parse_at(&chain[0]) else { continue };
+        let Some(since) = streak_since else { continue };
         let situation = StuckSituation { since: Some(since), ..Default::default() };
         if should_notify(&situation, &cfg.stuck, now).is_none() {
             continue;
         }
         stuck.push(StuckCheck { outcome: o, chain, since });
+    }
+    if streaks.checks != before {
+        streaks.save(root);
     }
     let since = stuck.iter().map(|s| s.since).min()?;
     let trigger = match repeated_repairs {
@@ -499,5 +587,52 @@ mod tests {
         let h = diagnosis(None, "終了コード 1");
         assert_eq!(h.confidence, HEURISTIC_CONFIDENCE);
         assert!(h.cause.contains("終了コード 1"));
+    }
+
+    fn rec(at: &str, def: &str) -> Record {
+        Record {
+            state: RecordState::Failed,
+            by: daihon_core::By::Script,
+            actor: None,
+            at: Some(at.into()),
+            def_hash: def.into(),
+            evidence: Default::default(),
+            extra: Default::default(),
+        }
+    }
+
+    fn at(min: u32) -> String {
+        format!("2026-12-11T10:{min:02}:00+09:00")
+    }
+
+    /// 記録の上限で並びの古いほうが消えても、同じ落ち続けのあいだは落ち始めが動かない。
+    #[test]
+    fn streak_since_survives_history_truncation() {
+        let mut s = Streaks::default();
+        let first: Vec<Record> = (0..3).map(|m| rec(&at(m), "h")).collect();
+        let since = s.since("a/s1-c1", &first, true).unwrap();
+        assert_eq!(since.to_rfc3339(), at(0));
+        // いちばん古い記録が消えて、並びが 1 分から始まる（上限で切られた）。
+        let shifted: Vec<Record> = (1..4).map(|m| rec(&at(m), "h")).collect();
+        assert_eq!(s.since("a/s1-c1", &shifted, true).unwrap().to_rfc3339(), at(0));
+        let shifted: Vec<Record> = (2..5).map(|m| rec(&at(m), "h")).collect();
+        assert_eq!(s.since("a/s1-c1", &shifted, true).unwrap().to_rfc3339(), at(0));
+    }
+
+    /// 落ち続けが途切れた（通った記録が前にある・定義が変わった・記録が重ならない）ら、新しい落ち始め。
+    #[test]
+    fn streak_since_restarts_after_a_break() {
+        let mut s = Streaks::default();
+        let first: Vec<Record> = (0..3).map(|m| rec(&at(m), "h")).collect();
+        s.since("a/s1-c1", &first, true);
+        // 通った記録が前にある（並びが記録の始まりまで届いていない）。
+        let again: Vec<Record> = (10..12).map(|m| rec(&at(m), "h")).collect();
+        assert_eq!(s.since("a/s1-c1", &again, false).unwrap().to_rfc3339(), at(10));
+        // 定義が変わった。
+        let redefined: Vec<Record> = (11..13).map(|m| rec(&at(m), "h2")).collect();
+        assert_eq!(s.since("a/s1-c1", &redefined, true).unwrap().to_rfc3339(), at(11));
+        // 前に見た記録と重ならない（見ていないあいだに並びが全部入れ替わった）。
+        let gap: Vec<Record> = (30..32).map(|m| rec(&at(m), "h2")).collect();
+        assert_eq!(s.since("a/s1-c1", &gap, true).unwrap().to_rfc3339(), at(30));
     }
 }

@@ -344,6 +344,18 @@ pub struct StuckHeld {
     pub findings: Vec<String>,
 }
 
+impl StuckHeld {
+    /// The one line telling that the notice was held back (same in
+    /// `kantoku watch` and in the fix loop's recheck).
+    pub fn line(&self) -> String {
+        format!(
+            "{}: 仕分けていない「止まっている」の発見（{}）があるので、新しい知らせは出していない（triage.md で仕分けるまで増やさない）",
+            self.scenario,
+            self.findings.join("・")
+        )
+    }
+}
+
 /// A rehearsal the watch ran as its post-processing step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RehearsalNote {
