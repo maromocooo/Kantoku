@@ -230,6 +230,13 @@ pub struct LastRun {
     /// オーナーの判断で入れた・台本を開けなかった）は `null`。人の確認（manual）は数えない。
     #[serde(default)]
     pub unpassed: Option<Vec<String>>,
+    /// 判断を待たずに dev に入れた回の、入れた文書とテストのファイル（`path`・`kind`・`added`・`removed`）。
+    /// それ以外の回は空の並び。
+    #[serde(default)]
+    pub doc_edits: Vec<crate::auto_merge::DocEdit>,
+    /// 判断を待たずに dev に入れた回の、merge の commit の id。それ以外の回は `null`。
+    #[serde(default)]
+    pub merge_commit: Option<String>,
 }
 
 /// 担当のシナリオの自動のチェックのうち、台本の状態で通っていないもの（`<シナリオ>/<チェック>`）。
@@ -706,6 +713,13 @@ impl AutoFixStatus {
                     o.push_str(&format!("、ブランチ {b}"));
                 }
                 o.push_str("）\n");
+                if !l.doc_edits.is_empty() {
+                    o.push_str(&format!(
+                        "      判断を待たずに dev に入れた（merge の commit {}）: {}\n",
+                        l.merge_commit.as_deref().map(short).unwrap_or_default(),
+                        l.doc_edits.iter().map(|d| d.short_line()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
                 if let Some(u) = l.unpassed.as_ref().filter(|u| !u.is_empty()) {
                     o.push_str(&format!("      担当のシナリオの、通っていない自動のチェック: {}\n", u.join(", ")));
                 }
@@ -1810,6 +1824,8 @@ fn finish(
                     at: Some(now_rfc3339()),
                     rebuilt: false,
                     unpassed: None,
+                    doc_edits: Vec::new(),
+                    merge_commit: None,
                 });
             });
             return;
@@ -1913,12 +1929,15 @@ fn finish(
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
     let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
     // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
-    let disposal = if dirty.is_empty() {
+    // 開発役が修正ループのあいだに commit して、HEAD が回し始めた時点から動いたか（動いたなら、その時点の commit）。
+    // 動いた回は、作業中のフォルダに変更が残っていなくても、直しが残ったものとして扱う。
+    let moved_from = meta.head.clone().filter(|h| git_head(root).is_some_and(|now| &now != h));
+    let disposal = if dirty.is_empty() && moved_from.is_none() {
         Disposal::Nothing
     } else if global.is_some() {
         Disposal::Left(None)
     } else {
-        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before)
+        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before, moved_from.as_deref())
     };
     let branch = disposal.branch();
     // 回の記録の結果（知らせの data.reason と同じ名前）。数えた回・デーモン全体を止めた回・置かれなかった回は
@@ -1988,6 +2007,14 @@ fn finish(
             at: Some(now.clone()),
             rebuilt,
             unpassed: unpassed.clone(),
+            doc_edits: match &disposal {
+                Disposal::Merged { doc_edits, .. } => doc_edits.clone(),
+                _ => Vec::new(),
+            },
+            merge_commit: match &disposal {
+                Disposal::Merged { merge, .. } => Some(merge.clone()),
+                _ => None,
+            },
         });
         if counted {
             let sm = memo.scenario_mut(sc);
@@ -2160,7 +2187,7 @@ fn finish(
                     extra,
                 ));
             }
-            Disposal::Merged { branch, merge } => {
+            Disposal::Merged { branch, merge, doc_edits } if doc_edits.is_empty() => {
                 notices.push((
                     "merged".into(),
                     format!("自動の修正ループ: {sc} の直しを dev に入れました"),
@@ -2168,7 +2195,19 @@ fn finish(
                         "判定: {verdict}\nシナリオ: {sc}\n締めの一覧に何も出なかったので、直しをブランチ {branch} に commit して、dev に早送りでない merge で入れました（merge の commit: {}）。push も main への merge もしていません。ブランチは消していません。\n",
                         short(merge)
                     ),
-                    serde_json::json!({ "verdict": verdict, "branch": branch, "merge_commit": merge }),
+                    serde_json::json!({ "verdict": verdict, "branch": branch, "merge_commit": merge, "doc_edits": [] }),
+                ));
+            }
+            Disposal::Merged { branch, merge, doc_edits } => {
+                let m = short(merge);
+                notices.push((
+                    "merged".into(),
+                    format!("自動の修正ループ: {sc} の直しを、判断を待たずに dev に入れました（文書とテストの変更あり）"),
+                    format!(
+                        "判断を待たずに {sc} の直しを dev に入れました（merge の commit {m}。{}）。\n判定: {verdict}\n締めの一覧に出たのは「開発役が変えた前からある文書とテスト」だけで、どれも聞かずに入れてよいもの（必ず聞く文書ではない文書と、行を足しただけのテスト）だったので、直しをブランチ {branch} に commit して、dev に早送りでない merge で入れました。push も main への merge もしていません。ブランチは消していません。\n差分は git diff {m}^1 {m} で読めます。今までどおり判断を待つようにするには、.daihon.toml の [auto_merge] に doc_edits = false を書きます。\n",
+                        doc_edits.iter().map(|d| d.short_line()).collect::<Vec<_>>().join("、")
+                    ),
+                    serde_json::json!({ "verdict": verdict, "branch": branch, "merge_commit": merge, "doc_edits": doc_edits }),
                 ));
             }
             Disposal::Kept { branch, error: Some(e) } => {
@@ -2629,8 +2668,8 @@ enum Disposal {
     Nothing,
     /// 作業中のフォルダに残して待つ（git を書き換えなかったわけの印と文）。
     Left(Option<(String, String)>),
-    /// dev に入れた。
-    Merged { branch: String, merge: String },
+    /// dev に入れた（締めの一覧に出た文書とテストを聞かずに入れたときは、そのファイル）。
+    Merged { branch: String, merge: String, doc_edits: Vec<crate::auto_merge::DocEdit> },
     /// ブランチに残した（dev に入れようとして入れられなかったときは、その誤り）。
     Kept { branch: String, error: Option<String> },
     /// オーナーの判断待ちにした。
@@ -2654,6 +2693,7 @@ fn dispose(
     merge_ok: bool,
     closing: Option<&crate::auto_merge::ClosingList>,
     before: &std::collections::BTreeSet<String>,
+    moved_from: Option<&str>,
 ) -> Disposal {
     use crate::auto_merge as am;
     let top = match am::eligibility(root) {
@@ -2664,27 +2704,63 @@ fn dispose(
     let root_rel = root_c.strip_prefix(&top).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let keep = am::paths_to_keep(&top, before, &root_rel);
     let message = format!("auto-fix: {sc}（判定: {verdict}）\n\nkantoku のデーモンが回した修正ループの直し。");
-    let branch = match am::keep_on_branch(&top, sc, &keep, &message) {
-        Ok(b) => b,
-        Err(e) => {
+    // 開発役が dev に commit していたら、その commit ごとブランチに残し、dev を回し始めた時点に戻す。
+    let kept = match moved_from {
+        Some(base) => am::keep_commits_off_dev(&top, sc, base, &keep, &message).map_err(|(b, e)| match b {
+            Some(branch) => Disposal::Kept { branch, error: Some(e) },
+            None => {
+                log(&format!("{sc} の直しをブランチに残せません: {e}"));
+                Disposal::Left(Some(("keep_failed".into(), format!("直しをシナリオごとのブランチに残せませんでした（{e}）"))))
+            }
+        }),
+        None => am::keep_on_branch(&top, sc, &keep, &message).map_err(|e| {
             log(&format!("{sc} の直しをブランチに残せません: {e}"));
-            return Disposal::Left(Some(("keep_failed".into(), format!("直しをシナリオごとのブランチに残せませんでした（{e}）"))));
-        }
+            Disposal::Left(Some(("keep_failed".into(), format!("直しをシナリオごとのブランチに残せませんでした（{e}）"))))
+        }),
+    };
+    let branch = match kept {
+        Ok(b) => b,
+        Err(d) => return d,
     };
     if !merge_ok {
         return Disposal::Kept { branch, error: None };
     }
-    let closing = closing.cloned().unwrap_or_default();
-    if closing.is_empty() {
-        return match am::merge_into_dev(&top, &branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}）")) {
-            Ok(merge) => {
-                refresh_merged_baseline(root, sc);
-                Disposal::Merged { branch, merge }
-            }
-            Err(e) => Disposal::Kept { branch, error: Some(e) },
-        };
+    let mut closing = closing.cloned().unwrap_or_default();
+    // HEAD が動いたのに締めの一覧に git の動きが無ければ（修正ループの外で動いたときなど）、足して聞く。
+    if let Some(base) = moved_from {
+        if closing.git_moves.is_empty() {
+            closing.git_moves.push(format!("ルート（HEAD {} から動いた）", base.chars().take(7).collect::<String>()));
+        }
     }
-    let items = closing.lines();
+    // 設定（.daihon.toml の [auto_merge]）は回ごとに読み直す（書き換えたら、次の回から効く）。
+    let items = match closing.route(&am::Policy::load(root)) {
+        am::Route::Merge(doc_edits) => {
+            let message = if doc_edits.is_empty() {
+                format!("Merge {branch} into dev（kantoku auto-fix: {sc}）")
+            } else {
+                format!(
+                    "Merge {branch} into dev（kantoku auto-fix: {sc}。判断を待たずに入れた文書とテスト: {}）",
+                    doc_edits.iter().map(|d| d.short_line()).collect::<Vec<_>>().join(", ")
+                )
+            };
+            return match am::merge_into_dev(&top, &branch, &message) {
+                Ok(merge) => {
+                    refresh_merged_baseline(root, sc);
+                    Disposal::Merged { branch, merge, doc_edits }
+                }
+                Err(e) => Disposal::Kept { branch, error: Some(e) },
+            };
+        }
+        am::Route::Ask(mut items) => {
+            if let Some(base) = moved_from {
+                items.push(format!(
+                    "開発役が dev に commit していたので、その commit もブランチ {branch} に残し、dev を回し始めた時点の commit {} に戻しました",
+                    base.chars().take(7).collect::<String>()
+                ));
+            }
+            items
+        }
+    };
     match place_decision(root, sc, &branch, &items) {
         Ok(finding) => Disposal::Decision { branch, finding, items },
         Err(e) => Disposal::Kept { branch, error: Some(format!("判断待ちの発見を置けませんでした: {e}")) },
@@ -2845,6 +2921,8 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
                         at: Some(now_rfc3339()),
                         rebuilt: false,
                         unpassed: None,
+                        doc_edits: Vec::new(),
+                        merge_commit: None,
                     });
                 }
             });

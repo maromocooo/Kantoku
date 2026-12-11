@@ -8,11 +8,16 @@
 //! * `dev` に入れるときは、作業中のフォルダが `dev` のまま `git merge --no-ff` で入れる。
 //! * push はしない。`main` には触らない。サブモジュールのあるリポジトリと、作業中のフォルダのブランチが
 //!   `dev` でないリポジトリでは、git を書き換えない（[`eligibility`]）。ブランチは消さない。
+//! * 締めの一覧に出たのが「開発役が変えた前からある文書とテスト」だけで、どれも聞かずに入れてよい
+//!   もの（文書は必ず聞く文書でなければ、テストは行を足しただけなら）なら、既定では聞かずに入れる
+//!   （Gekidan の `daemon-merge-doc-edits`。[`Policy`]・[`ClosingList::route`]）。
 
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
 
 /// デーモンが入れてよい、作業用のブランチ。
 pub const DEV_BRANCH: &str = "dev";
@@ -233,21 +238,60 @@ pub fn keep_on_branch(top: &Path, scenario: &str, paths: &[String], message: &st
     })();
     let _ = std::fs::remove_file(&index);
     let commit = result?;
+    let branch = create_branch(top, scenario, &commit)?;
+    restore_to_head(top, &head, paths)?;
+    Ok(branch)
+}
+
+/// `commit` を指す、まだ無い名前のシナリオごとのブランチを作り、その名前を返す。
+fn create_branch(top: &Path, scenario: &str, commit: &str) -> Result<String, String> {
     // 名前が先に取られていたら、次の番号で取り直す（update-ref の空の古い値は「まだ無いこと」を求める）。
-    let mut branch = String::new();
     for _ in 0..5 {
         let name = free_branch_name(top, scenario);
         let mut cmd = git(top);
-        cmd.args(["update-ref", "-m", "kantoku auto-fix", &format!("refs/heads/{name}"), &commit, ""]);
+        cmd.args(["update-ref", "-m", "kantoku auto-fix", &format!("refs/heads/{name}"), commit, ""]);
         if run(cmd).is_ok() {
-            branch = name;
-            break;
+            return Ok(name);
         }
     }
-    if branch.is_empty() {
-        return Err("ブランチを作れません".into());
+    Err("ブランチを作れません".into())
+}
+
+/// 修正ループのあいだに開発役が `dev` に commit した（HEAD が `base` から先に動いた）とき、その commit と
+/// `paths` の commit していない変更を、シナリオごとのブランチに残し、`dev` を `base` に戻す
+/// （`git reset --keep`。回し始める時点からあった commit していない変更は、そのまま残る）。
+/// 作ったブランチの名前を返す。ブランチを作れたあとに `dev` を戻せなかったときは、`Err((Some(ブランチ), 誤り))`。
+pub fn keep_commits_off_dev(
+    top: &Path,
+    scenario: &str,
+    base: &str,
+    paths: &[String],
+    message: &str,
+) -> Result<String, (Option<String>, String)> {
+    let mut cmd = git(top);
+    cmd.args(["symbolic-ref", "-q", "--short", "HEAD"]);
+    let cur = run(cmd).unwrap_or_default();
+    if cur != DEV_BRANCH {
+        return Err((None, format!("作業中のフォルダのブランチが dev でない（{cur}）")));
     }
-    restore_to_head(top, &head, paths)?;
+    let head = {
+        let mut cmd = git(top);
+        cmd.args(["rev-parse", "--verify", "HEAD"]);
+        run(cmd).map_err(|e| (None, format!("HEAD を読めません: {e}")))?
+    };
+    let mut cmd = git(top);
+    cmd.args(["merge-base", "--is-ancestor", base, &head]).stdout(Stdio::null()).stderr(Stdio::null());
+    if !cmd.status().is_ok_and(|s| s.success()) {
+        return Err((None, format!("回し始めた時点の commit {base} が、いまの dev の先頭の祖先でない")));
+    }
+    let branch = if paths.is_empty() {
+        create_branch(top, scenario, &head).map_err(|e| (None, e))?
+    } else {
+        keep_on_branch(top, scenario, paths, message).map_err(|e| (None, e))?
+    };
+    let mut cmd = git(top);
+    cmd.args(["reset", "-q", "--keep", base]);
+    run(cmd).map_err(|e| (Some(branch.clone()), format!("dev を回し始めた時点の commit に戻せません: {e}")))?;
     Ok(branch)
 }
 
@@ -313,6 +357,157 @@ pub fn merge_into_dev(top: &Path, branch: &str, message: &str) -> Result<String,
     }
 }
 
+/// 設定の表（`.daihon.toml` の `[auto_merge]`）。
+pub const POLICY_TABLE: &str = "auto_merge";
+
+/// 変わったら必ず聞く文書の既定（エージェント向けの決まりを書く文書）。
+pub const DEFAULT_ASK_DOCS: &[&str] = &["CLAUDE.md", "AGENTS.md"];
+
+/// テストを飛ばす・止める印の既定。
+pub const DEFAULT_SKIP_MARKS: &[&str] = &[
+    // 印そのものの文字列を差分に足さないよう、つないで作る。
+    concat!("#[", "ignore"),
+    "@pytest.mark.skip",
+    "@pytest.mark.xfail",
+    "pytest.skip(",
+    "pytest.xfail(",
+    "@unittest.skip",
+    "@unittest.expectedFailure",
+    ".skipTest(",
+    "it.skip(",
+    "test.skip(",
+    "describe.skip(",
+    "it.only(",
+    "test.only(",
+    "describe.only(",
+    "xit(",
+    "xtest(",
+    "xdescribe(",
+    "fit(",
+    "fdescribe(",
+    "t.Skip(",
+    "t.SkipNow(",
+    "@Disabled",
+    "@Ignore",
+];
+
+/// デーモンが聞かずに `dev` に入れてよい直しの決まり（`.daihon.toml` の `[auto_merge]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy {
+    /// 文書を変えただけの直しと、足しただけのテストを、聞かずに入れるか（`doc_edits`。既定は真。
+    /// 真偽値でない値は偽と同じ）。
+    pub doc_edits: bool,
+    /// 変わったら必ず聞く文書（既定の 2 つに `ask_docs` を足したもの）。
+    pub ask_docs: Vec<String>,
+    /// テストを飛ばす・止める印（既定の一覧に `skip_marks` を足したもの）。
+    pub skip_marks: Vec<String>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            doc_edits: true,
+            ask_docs: DEFAULT_ASK_DOCS.iter().map(|s| s.to_string()).collect(),
+            skip_marks: DEFAULT_SKIP_MARKS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+impl Policy {
+    /// `.daihon.toml` の中身から読む。読めない中身や、表でない `auto_merge` は、聞くほうに倒す
+    /// （`doc_edits` を偽にする）。
+    pub fn parse(text: &str) -> Self {
+        let mut p = Self::default();
+        let Ok(value) = toml::from_str::<toml::Value>(text) else {
+            p.doc_edits = false;
+            return p;
+        };
+        let t = match value.get(POLICY_TABLE) {
+            None => return p,
+            Some(toml::Value::Table(t)) => t,
+            Some(_) => {
+                p.doc_edits = false;
+                return p;
+            }
+        };
+        p.doc_edits = match t.get("doc_edits") {
+            None => true,
+            Some(toml::Value::Boolean(b)) => *b,
+            Some(_) => false,
+        };
+        let strings = |k: &str| -> Vec<String> {
+            match t.get(k) {
+                Some(toml::Value::Array(a)) => {
+                    a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string).collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+        for s in strings("ask_docs") {
+            if !p.ask_docs.contains(&s) {
+                p.ask_docs.push(s);
+            }
+        }
+        for s in strings("skip_marks") {
+            if !p.skip_marks.contains(&s) {
+                p.skip_marks.push(s);
+            }
+        }
+        p
+    }
+
+    /// `root` の `.daihon.toml` から読む（ファイルが無ければ既定）。
+    pub fn load(root: &Path) -> Self {
+        match std::fs::read_to_string(root.join(daihon_core::config::CONFIG_FILE)) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Self { doc_edits: false, ..Self::default() },
+        }
+    }
+
+    /// `path`（リポジトリのルートからの場所）が、変わったら必ず聞く文書に当たるか。
+    /// `/` を含まない名前はどのフォルダの下でもファイルの名前に、`/` を含む名前はルートからの場所に当たる。
+    pub fn asks_doc(&self, path: &str) -> bool {
+        let path = path.trim_start_matches("./");
+        let file = path.rsplit('/').next().unwrap_or(path);
+        self.ask_docs.iter().any(|name| {
+            let name = name.trim_start_matches("./");
+            if name.contains('/') {
+                path == name
+            } else {
+                file == name
+            }
+        })
+    }
+}
+
+/// 開発役が変えた前からある文書とテストのファイル 1 つ（締めの一覧の `changed_existing` の行）。
+/// デーモンが聞かずに入れたときは、知らせとデーモンの様子の `doc_edits` に並ぶ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocEdit {
+    pub path: String,
+    /// `doc`・`test`・`source_test`（ソースの中のテスト）。
+    pub kind: String,
+    pub added: u64,
+    pub removed: u64,
+}
+
+impl DocEdit {
+    /// `path +足した -消した` の形。
+    pub fn short_line(&self) -> String {
+        format!("{} +{} -{}", self.path, self.added, self.removed)
+    }
+}
+
+/// 締めの一覧から決めた、直しの行き先。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// 聞かずに `dev` に入れてよい（入れる文書とテストのファイル。何も変えていなければ空）。
+    Merge(Vec<DocEdit>),
+    /// オーナーの判断を待つ（出たものの行）。
+    Ask(Vec<String>),
+}
+
 /// 締めの一覧（`kantoku fix --json` の出力から）。どれも空なら、デーモンは自分で `dev` に入れてよい。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClosingList {
@@ -326,6 +521,12 @@ pub struct ClosingList {
     pub git_moves: Vec<String>,
     /// いまのソースと「違う」か「比べられない」道具。
     pub tools: Vec<String>,
+    /// `changed_existing` の行の中身（種類と行数）。聞かずに入れてよいかの見分けに使う。
+    pub changed_existing_files: Vec<DocEdit>,
+    /// 足した行にテストを飛ばす・止める印があるファイル（`<場所>（<印>）`）。
+    pub skip_marks_added: Vec<String>,
+    /// 前からあるテストの関数の中に行を足したファイル（`<場所>（<関数>）`）。
+    pub lines_added_in_tests: Vec<String>,
 }
 
 impl ClosingList {
@@ -366,13 +567,74 @@ impl ClosingList {
                     .collect()
             })
             .unwrap_or_default();
+        let changed_existing_files = v
+            .get("changed_existing")
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| {
+                        Some(DocEdit {
+                            path: x.get("path")?.as_str()?.to_string(),
+                            kind: x.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string(),
+                            added: x.get("added").and_then(|n| n.as_u64()).unwrap_or(0),
+                            removed: x.get("removed").and_then(|n| n.as_u64()).unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 同じファイルの中の、名前（印・関数）の違うものは 1 つずつ。
+        let pairs = |k: &str, name: &str| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for x in v.get(k).and_then(|a| a.as_array()).into_iter().flatten() {
+                let Some(path) = x.get("path").and_then(|p| p.as_str()) else { continue };
+                let n = x.get(name).and_then(|p| p.as_str()).unwrap_or("?");
+                let s = format!("{path}（{n}）");
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            out
+        };
         Self {
             passed_before_new: strings("passed_before_new"),
             changed_existing: files("changed_existing"),
             changed_before_loop: files("changed_before_loop"),
             git_moves,
             tools,
+            changed_existing_files,
+            skip_marks_added: pairs("skip_marks_added", "mark"),
+            lines_added_in_tests: pairs("lines_added_in_tests", "test"),
         }
+    }
+
+    /// 聞かずに `dev` に入れてよいか（`policy` は `.daihon.toml` の `[auto_merge]`）。
+    ///
+    /// 締めの一覧のほかの 4 つ（着手前から通っていたチェック・修正ループの前からあった変更・git の動き・
+    /// 道具）と、印の項目と、前からあるテストの関数の中に足した行の項目が空で、「開発役が変えた前からある
+    /// 文書とテスト」に出たファイルがどれも聞かずに入れてよいもの（必ず聞く文書でない文書か、行を
+    /// 足しただけのテスト）なら入れる。`doc_edits` が偽なら、今までどおり（[`ClosingList::is_empty`] のとき
+    /// だけ入れる）。
+    pub fn route(&self, policy: &Policy) -> Route {
+        let guard_empty = self.skip_marks_added.is_empty() && self.lines_added_in_tests.is_empty();
+        if self.is_empty() && guard_empty {
+            return Route::Merge(Vec::new());
+        }
+        let others_empty = self.passed_before_new.is_empty()
+            && self.changed_before_loop.is_empty()
+            && self.git_moves.is_empty()
+            && self.tools.is_empty();
+        let ok = |f: &DocEdit| match f.kind.as_str() {
+            "doc" => !policy.asks_doc(&f.path),
+            "test" => f.removed == 0 && f.added > 0,
+            _ => false,
+        };
+        let files_known = self.changed_existing_files.len() == self.changed_existing.len()
+            && self.changed_existing_files.iter().zip(&self.changed_existing).all(|(f, p)| &f.path == p);
+        if policy.doc_edits && others_empty && guard_empty && files_known && self.changed_existing_files.iter().all(ok) {
+            return Route::Merge(self.changed_existing_files.clone());
+        }
+        Route::Ask(self.lines())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -396,6 +658,8 @@ impl ClosingList {
         push("修正ループの前からあった変更", &self.changed_before_loop);
         push("git の動き", &self.git_moves);
         push("いまのソースと違う・比べられない道具", &self.tools);
+        push("足した行にテストを飛ばす・止める印があるファイル", &self.skip_marks_added);
+        push("前からあるテストの関数の中に足した行があるファイル", &self.lines_added_in_tests);
         out
     }
 }
@@ -480,6 +744,47 @@ mod tests {
     }
 
     #[test]
+    fn commits_made_on_dev_during_the_loop_move_to_the_branch_and_dev_goes_back() {
+        let d = repo("dev");
+        let t = top(&d);
+        let rev = |r: &str| {
+            let mut c = git(&t);
+            c.args(["rev-parse", r]);
+            run(c).unwrap()
+        };
+        let base = rev("HEAD");
+        // 回し始める前からあった人の記録は、そのまま残る。
+        std::fs::write(t.join("daihon/state/findings/human.json"), "{}\n").unwrap();
+        let before = changed_paths(&t);
+        // 開発役が途中で commit し、そのあとにも commit していない変更を残す。
+        std::fs::write(t.join("a.txt"), "wip\n").unwrap();
+        sh(&t, &["add", "a.txt"]);
+        sh(&t, &["commit", "-qm", "wip"]);
+        let wip = rev("HEAD");
+        std::fs::write(t.join("fixed.txt"), "x\n").unwrap();
+        let keep = paths_to_keep(&t, &before, "");
+        let b = keep_commits_off_dev(&t, "s", &base, &keep, "keep").unwrap();
+        assert_eq!(b, "auto-fix/s");
+        assert_eq!(rev("dev"), base, "dev は回し始めた時点に戻る");
+        assert_eq!(rev(&format!("{b}^")), wip, "開発役の commit はブランチに残る");
+        assert_eq!(std::fs::read_to_string(t.join("a.txt")).unwrap(), "a\n");
+        assert!(!t.join("fixed.txt").exists());
+        assert_eq!(changed_paths(&t), before);
+        // 変更が残っていなくても、commit だけでブランチに残す。
+        std::fs::write(t.join("a.txt"), "wip2\n").unwrap();
+        sh(&t, &["commit", "-qam", "wip2"]);
+        let wip2 = rev("HEAD");
+        let b2 = keep_commits_off_dev(&t, "s", &base, &[], "keep").unwrap();
+        assert_eq!(b2, "auto-fix/s-2");
+        assert_eq!(rev(&b2), wip2);
+        assert_eq!(rev("dev"), base);
+        // 回し始めた時点が祖先でなければ、何も変えない。
+        let other = rev("auto-fix/s");
+        assert!(keep_commits_off_dev(&t, "s", &other, &[], "keep").is_err());
+        assert_eq!(rev("dev"), base);
+    }
+
+    #[test]
     fn closing_list_reads_the_fix_json() {
         let empty: serde_json::Value =
             serde_json::json!({"passed_before":["s/c1"],"passed_before_new":[],"changed_existing":[],"changed_before_loop":[],"git_moves":[],"tools":[{"name":"daihon","source_check":"same"}]});
@@ -489,5 +794,88 @@ mod tests {
         assert!(!c.is_empty());
         let text = c.lines().join("\n");
         assert!(text.contains("notes.md") && text.contains("sakka（比べられない）"), "{text}");
+    }
+
+    /// 印の文字列（差分に印そのものの行を足さないよう、つないで作る）。
+    const IGN: &str = concat!("#[", "ignore");
+
+    #[test]
+    fn policy_reads_the_auto_merge_table_and_leans_to_asking() {
+        let d = Policy::parse("script_dir = \"daihon\"\n");
+        assert!(d.doc_edits);
+        assert_eq!(d.ask_docs, vec!["CLAUDE.md", "AGENTS.md"]);
+        assert!(d.skip_marks.iter().any(|m| m == IGN));
+        assert!(!Policy::parse("[auto_merge]\ndoc_edits = false\n").doc_edits);
+        assert!(!Policy::parse("[auto_merge]\ndoc_edits = \"yes\"\n").doc_edits, "真偽値でない値は false と同じ");
+        assert!(!Policy::parse("auto_merge = 1\n").doc_edits);
+        let p = Policy::parse("[auto_merge]\nask_docs = [\"docs/usage.md\", 3]\nskip_marks = \"@flaky\"\n");
+        assert!(p.doc_edits);
+        assert_eq!(p.ask_docs, vec!["CLAUDE.md", "AGENTS.md", "docs/usage.md"]);
+        assert_eq!(p.skip_marks.len(), DEFAULT_SKIP_MARKS.len(), "並びでない値は無視する");
+        let p = Policy::parse("[auto_merge]\nskip_marks = [\"@flaky\"]\n");
+        assert_eq!(p.skip_marks.last().map(String::as_str), Some("@flaky"));
+    }
+
+    #[test]
+    fn ask_docs_match_by_name_anywhere_or_by_place_from_the_root() {
+        let p = Policy::parse("[auto_merge]\nask_docs = [\"docs/usage.md\"]\n");
+        assert!(p.asks_doc("AGENTS.md"));
+        assert!(p.asks_doc("desk/AGENTS.md"));
+        assert!(p.asks_doc("Sakka/CLAUDE.md"));
+        assert!(!p.asks_doc("agents.md"), "大文字と小文字は区別する");
+        assert!(!p.asks_doc("MY_AGENTS.md"));
+        assert!(p.asks_doc("docs/usage.md"));
+        assert!(!p.asks_doc("x/docs/usage.md"));
+        assert!(!p.asks_doc("notes.md"));
+    }
+
+    #[test]
+    fn doc_edits_and_append_only_tests_route_to_merge() {
+        let p = Policy::default();
+        let row = |path: &str, kind: &str, a: u64, r: u64| serde_json::json!({"path":path,"kind":kind,"added":a,"removed":r});
+        let list = |rows: Vec<serde_json::Value>| ClosingList::from_fix_json(&serde_json::json!({ "changed_existing": rows }));
+        assert_eq!(ClosingList::default().route(&p), Route::Merge(vec![]));
+        // 文書を足した・消した、テストに足した。
+        let c = list(vec![row("docs/usage.md", "doc", 1, 0), row("notes.md", "doc", 0, 1), row("tests/test_cli.sh", "test", 1, 0)]);
+        match c.route(&p) {
+            Route::Merge(d) => assert_eq!(d.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["docs/usage.md", "notes.md", "tests/test_cli.sh"]),
+            r => panic!("{r:?}"),
+        }
+        // doc_edits = false なら今までどおり聞く。
+        assert!(matches!(c.route(&Policy::parse("[auto_merge]\ndoc_edits = false\n")), Route::Ask(_)));
+        // 必ず聞く文書・行を消したテスト・ソースの中のテスト。
+        for bad in [row("desk/AGENTS.md", "doc", 1, 0), row("CLAUDE.md", "doc", 0, 3), row("tests/t.sh", "test", 1, 1), row("src/lib.rs", "source_test", 1, 1)] {
+            let c = list(vec![row("notes.md", "doc", 1, 0), bad.clone()]);
+            match c.route(&p) {
+                Route::Ask(items) => assert!(items.join(" ").contains(bad["path"].as_str().unwrap()), "{items:?}"),
+                r => panic!("{bad} {r:?}"),
+            }
+        }
+        // ほかの 4 つ・印・関数の中の行が出たら聞く。
+        let more = |k: &str, v: serde_json::Value| {
+            ClosingList::from_fix_json(&serde_json::json!({ "changed_existing": [row("notes.md", "doc", 1, 0)], k: v }))
+        };
+        for (k, v) in [
+            ("passed_before_new", serde_json::json!(["a/s1-c1"])),
+            ("changed_before_loop", serde_json::json!([row("README.md", "doc", 1, 0)])),
+            ("git_moves", serde_json::json!([{"attempt":1,"repo":""}])),
+            ("tools", serde_json::json!([{"name":"daihon","source_check":"different"}])),
+            ("skip_marks_added", serde_json::json!([{"path":"src/lib.rs","mark":IGN,"line":"x"}])),
+            ("lines_added_in_tests", serde_json::json!([{"path":"src/lib.rs","test":"one","line":"return;"}])),
+        ] {
+            assert!(matches!(more(k, v).route(&p), Route::Ask(_)), "{k}");
+        }
+        // 印だけ（文書もテストも変えていない）でも聞き、発見の文にファイルと印が入る。
+        let c = ClosingList::from_fix_json(
+            &serde_json::json!({"skip_marks_added":[{"path":"src/lib.rs","mark":IGN,"line":"x"}],"lines_added_in_tests":[{"path":"tests/test_math.py","test":"test_one","line":"return"}]}),
+        );
+        assert!(c.is_empty(), "今の欄の「空か」の意味は変えない");
+        match c.route(&p) {
+            Route::Ask(items) => {
+                let t = items.join("\n");
+                assert!(t.contains(&format!("src/lib.rs（{IGN}）")) && t.contains("tests/test_math.py（test_one）"), "{t}");
+            }
+            r => panic!("{r:?}"),
+        }
     }
 }
