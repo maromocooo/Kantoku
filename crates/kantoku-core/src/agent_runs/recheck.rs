@@ -815,7 +815,7 @@ pub fn judge_merge(
 }
 
 /// [`judge_merge`] に、判定のための見張り直しの前に道具をいまのソースと比べる口を足したもの。
-/// `tools` は見張り直しを走らせるときだけ呼ぶ。比べた道具が 1 つでも `different` なら、
+/// `tools` は見張り直しを走らせるときだけ呼ぶ。比べた道具が 1 つでも `different` か `unknown` なら、
 /// 見張り直さずに「merge しない」にし、作り直してから出し直す次の一手を判定の直前に出す
 /// （道具を自分で作り直さない）。
 pub fn judge_merge_with_tools(
@@ -921,11 +921,22 @@ fn judge_merge_inner(
         FixOutcome::Resolved { scenario, .. } => scenario.clone(),
     };
     let tools = tools();
+    // 違う道具と、比べられない道具（どちらも、いまのソースで作った道具だと言えない）。
     let different: Vec<&str> = tools.iter().filter(|t| t.is_different()).map(|t| t.name.as_str()).collect();
-    if !different.is_empty() {
-        let names = different.join("、");
+    let unknown: Vec<&str> =
+        tools.iter().filter(|t| !t.is_different() && t.source_check != "same").map(|t| t.name.as_str()).collect();
+    if !different.is_empty() || !unknown.is_empty() {
+        let names = different.iter().chain(unknown.iter()).copied().collect::<Vec<_>>().join("、");
+        let mut what: Vec<String> = Vec::new();
+        if !different.is_empty() {
+            what.push(format!("道具の実行ファイルがいまのソースと違う: {}", different.join("、")));
+        }
+        if !unknown.is_empty() {
+            what.push(format!("道具の実行ファイルをいまのソースと比べられない: {}", unknown.join("、")));
+        }
         let mut r = MergeReport::not_resolved(format!(
-            "道具の実行ファイルがいまのソースと違う: {names}。古い道具で確かめた判定にしないため、台本全体は見張り直していない"
+            "{}。古い道具で確かめた判定にしないため、台本全体は見張り直していない",
+            what.join("。")
         ));
         let again = if scenario.is_empty() {
             "kantoku fix --yes".to_string()
@@ -1382,5 +1393,38 @@ mod tests {
         assert!(lines[0].contains("kantoku") && lines[0].contains("違う"), "{t}");
         assert!(lines[lines.len() - 2].contains("kantoku fix --scenario a --yes"), "{t}");
         assert!(lines[lines.len() - 1].starts_with("判定: merge しない") && lines[lines.len() - 1].contains("kantoku"), "{t}");
+    }
+
+    #[test]
+    fn a_tool_that_cannot_be_compared_blocks_without_rechecking() {
+        struct NeverRuns;
+        impl WatchRunner for NeverRuns {
+            fn name(&self) -> &str {
+                "never"
+            }
+            fn run_once(&self, _: &crate::watch::WatchRequest<'_>) -> crate::watch::RunnerOutput {
+                panic!("比べられない道具があるときは、台本全体を見張り直さない")
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kantoku-unknown-tool-{}", std::process::id()));
+        let outcome = FixOutcome::NothingFailing {
+            message: String::new(),
+            scenario: Some("a".into()),
+            held: Vec::new(),
+            pending_scenarios: Vec::new(),
+        };
+        let runner: Arc<dyn WatchRunner> = Arc::new(NeverRuns);
+        let r = judge_merge_with_tools(&dir, &outcome, &Baseline::default(), runner, &|m| {
+            assert!(!m.contains("見張り直します"), "{m}")
+        }, &|| vec![tool("daihon", "unknown", None, Some("/r/d")), tool("kantoku", "same", None, Some("/r/k"))])
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.merge, Merge::Blocked);
+        assert!(!r.rechecked);
+        let t = r.render_text();
+        let lines: Vec<&str> = t.trim_end().lines().collect();
+        assert!(lines.iter().any(|l| l.contains("daihon") && l.contains("比べられない")), "{t}");
+        assert!(lines[lines.len() - 2].contains("kantoku fix --scenario a --yes"), "{t}");
+        assert!(lines[lines.len() - 1].starts_with("判定: merge しない") && lines[lines.len() - 1].contains("daihon"), "{t}");
     }
 }
