@@ -179,20 +179,22 @@ pub(crate) fn run_spike(a: &SpikeRunArgs, deps: &CliDeps, out: &mut dyn Write, e
             let config = confine::load(&root).map_err(Failure::Failed)?;
             let runner = deps.agent(AgentRole::Strong).map_err(Failure::Failed)?;
             let prepared = confine::prepare(&config, runner, &[]).map_err(Failure::Failed)?;
-            confine_report = Some(prepared.report.clone());
-            match spike::run_spike(&root, prepared.runner.as_ref(), &opts) {
+            let ran = spike::run_spike(&root, prepared.runner.as_ref(), &opts);
+            // 試しの呼び出しの結果（`confine.probe`）を入れる。
+            confine_report = Some(prepared.report_now());
+            match ran {
                 Ok(r) => r,
                 // 動かしたあとで失敗したときも、--json には閉じ込めの形を出す（理由は今までどおり標準エラーに）。
                 Err(e) if a.json => {
                     let _ = writeln!(err, "kantoku: {e}");
                     print_json(
                         out,
-                        &serde_json::json!({ "outcome": "failed", "error": e, "confine": prepared.report }),
+                        &serde_json::json!({ "outcome": "failed", "error": e, "confine": prepared.report_now() }),
                     );
                     return Ok(EXIT_FAILED);
                 }
                 Err(e) => {
-                    if let Some(line) = prepared.report.closing_line() {
+                    if let Some(line) = prepared.report_now().closing_line() {
                         let _ = writeln!(out, "{line}");
                     }
                     return Err(Failure::Failed(e));
@@ -320,7 +322,7 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
         let config = confine::load(&root).map_err(Failure::Failed)?;
         let runner = deps.agent(developer_role(a)?).map_err(Failure::Failed)?;
         let prepared = confine::prepare(&config, runner, &[]).map_err(Failure::Failed)?;
-        (Some(prepared.runner), Some(prepared.report))
+        (Some(prepared.runner.clone()), Some(prepared))
     };
     let watch = deps.runner(&RunnerConfig {
         no_model: a.no_model,
@@ -347,7 +349,24 @@ pub(crate) fn run_fix(a: &FixArgs, deps: &CliDeps, out: &mut dyn Write, err: &mu
     // ループの前から commit していない変更があった文書とテスト）。
     let loop_start = review_hints::LoopStart::capture(&root, &before_project.script.dir);
     drop(before_project);
-    let run = fix::run_fix_full(&root, dev_ref, watch, &opts, &mut confirm, &progress)?;
+    let run = fix::run_fix_full(&root, dev_ref, watch, &opts, &mut confirm, &progress);
+    // 試しの呼び出しの結果（`confine.probe`）を入れた閉じ込めの形。
+    let confine_report = confine_report.map(|p| p.report_now());
+    let run = match run {
+        Ok(run) => run,
+        Err(e) => {
+            // 開発役を起こせなかった（閉じ込めの試しで止めた回も）ときも、閉じ込めの形を出してから終わる。
+            if json {
+                // off（既定）のときは今までどおり何も出さない。
+                if let Some(c) = confine_report.as_ref().filter(|c| c.mode != confine::Mode::Off.as_str()) {
+                    print_json(out, &serde_json::json!({ "outcome": "failed", "error": e, "confine": c }));
+                }
+            } else if let Some(line) = confine_report.as_ref().and_then(|c| c.closing_line()) {
+                let _ = writeln!(out, "{line}");
+            }
+            return Err(Failure::from(e));
+        }
+    };
     let (pending, r) = (run.pending, run.outcome);
     // 担当のシナリオが通ったら、台本全体をモデルなしで見張り直して merge してよいかを決める。
     let recheck_runner = deps.runner(&RunnerConfig {
