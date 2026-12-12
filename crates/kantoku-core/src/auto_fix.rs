@@ -366,6 +366,11 @@ pub struct Decision {
     /// きれいに入らないことを、もう知らせたか（判断待ちごとに 1 回だけ）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflict_notified: bool,
+    /// 判断待ちの発見が台本の `triage.md` で仕分けられていて（`applied` でも `declined` でも）、ページで選ばれた
+    /// 記録が無いか（デーモンが見るたびに書き直す）。仕分けた発見のカードはページに出ないので、選ぶ口が無い。
+    /// `kantoku auto-fix --release <シナリオ>` で外す。
+    #[serde(default)]
+    pub triaged: bool,
 }
 
 /// 判断待ちのシナリオを `after` で直に待っているので、回し始めないシナリオ。
@@ -531,24 +536,45 @@ pub fn disable(state_dir: &Path, root: &Path) -> Result<bool, String> {
 
 /// `--release <シナリオ>`。入れられずに終わった回を 0 に戻し、止めを外す。前の数え（回数、止めていたか）を返す。
 pub fn release(state_dir: &Path, root: &Path, scenario: &str) -> Result<Option<(u32, bool)>, String> {
+    release_with_decisions(state_dir, root, scenario).map(|(prev, _)| prev)
+}
+
+/// [`release_with_decisions`] の結果（前の数え（回数、止めていたか）と、外した判断待ち）。
+pub type Released = (Option<(u32, bool)>, Vec<Decision>);
+
+/// `--release <シナリオ>` の全部。[`release`] のことに加えて、そのシナリオの判断待ちを外し（ブランチは残す）、
+/// また回す対象に戻す。前の数えと、外した判断待ちを返す。
+pub fn release_with_decisions(state_dir: &Path, root: &Path, scenario: &str) -> Result<Released, String> {
     let key = root.to_string_lossy().into_owned();
     update(state_dir, |_, st| {
         let memo = st.repos.entry(key).or_default();
-        let prev = memo.scenario(scenario).map(|s| (s.failures, s.stopped));
-        if prev.is_some() {
-            let s = memo.scenario_mut(scenario);
-            s.failures = 0;
-            s.stopped = false;
-            s.unplaced_finding = None;
-            s.last_reason = None;
-            s.counted_runs.clear();
-            s.investigation = None;
+        let (released, kept): (Vec<Decision>, Vec<Decision>) =
+            std::mem::take(&mut memo.decisions).into_iter().partition(|d| d.scenario == scenario);
+        memo.decisions = kept;
+        if !released.is_empty() {
+            memo.after_decision.retain(|a| a.waits_for != scenario);
         }
-        if memo.notified.as_deref() == Some("scenario_stopped") {
-            memo.notified = None;
-        }
-        prev
+        let prev = release_counts(memo, scenario);
+        (prev, released)
     })
+}
+
+/// 入れられずに終わった回を 0 に戻し、止めを外す。前の数え（回数、止めていたか）を返す。
+fn release_counts(memo: &mut RepoMemo, scenario: &str) -> Option<(u32, bool)> {
+    let prev = memo.scenario(scenario).map(|s| (s.failures, s.stopped));
+    if prev.is_some() {
+        let s = memo.scenario_mut(scenario);
+        s.failures = 0;
+        s.stopped = false;
+        s.unplaced_finding = None;
+        s.last_reason = None;
+        s.counted_runs.clear();
+        s.investigation = None;
+    }
+    if memo.notified.as_deref() == Some("scenario_stopped") {
+        memo.notified = None;
+    }
+    prev
 }
 
 /// `--resume`。デーモン全体の止まりを外す。外した止まりを返す。
@@ -706,6 +732,7 @@ fn reason_ja(reason: &str) -> &'static str {
         "merge_conflict" => "dev と製品のファイルがぶつかったので入れずに、順番待ちに戻した",
         "merge_recheck_failed" => "入れたあとの中身で見張り直すと通らないので入れずに、順番待ちに戻した",
         "decision_conflict" => "判断待ちのブランチが dev にきれいに入らない",
+        "merged_by_hand" => "判断待ちのブランチが手で dev に入ったので、判断待ちを外した",
         "sakka_writing" => "Sakka が台本を書き終えるのを待っている（.kantoku/sakka-writing.json）",
         _ => "",
     }
@@ -800,10 +827,17 @@ impl AutoFixStatus {
                 }
             }
             for d in &r.decisions {
-                o.push_str(&format!(
-                    "      判断待ち: {}（ブランチ {}、発見 {}。ページの「あなたがやること」で選ぶ）\n",
-                    d.scenario, d.branch, d.finding
-                ));
+                if d.triaged {
+                    o.push_str(&format!(
+                        "      判断待ち: {}（ブランチ {}、発見 {}。発見は triage.md で仕分けたので、カードはページに出ない。外すには kantoku auto-fix --release {}）\n",
+                        d.scenario, d.branch, d.finding, d.scenario
+                    ));
+                } else {
+                    o.push_str(&format!(
+                        "      判断待ち: {}（ブランチ {}、発見 {}。ページの「あなたがやること」で選ぶ）\n",
+                        d.scenario, d.branch, d.finding
+                    ));
+                }
                 if d.merges_cleanly == Some(false) {
                     o.push_str(&format!(
                         "        ブランチ {} は dev にきれいに入らない（ぶつかるファイル: {}）。dev に入れるを選ぶと、入れずに順番待ちに戻し、いまの dev から作り直す\n",
@@ -1417,6 +1451,7 @@ fn tick(s: &Arc<Shared>) {
     if let Ok(mut g) = s.live.lock() {
         g.retain(|k, _| regs.repos.iter().any(|r| &r.root == k));
     }
+    sweep_decisions(s, &regs);
     apply_decisions(s, &regs);
     check_decisions(s, &regs);
     // いま回している回（リポジトリ・シナリオ・登録したフォルダで回しているか）。
@@ -2887,6 +2922,7 @@ fn finish(
                     merges_cleanly: None,
                     conflicts: Vec::new(),
                     conflict_notified: false,
+                    triaged: false,
                 });
                 notices.push((
                     "owner_decision".into(),
@@ -3514,6 +3550,93 @@ fn not_merged_notice(sc: &str, branch: &str, e: &crate::auto_merge::MergeError, 
             )
         }
         MergeError::Other(e) => ("merge_failed", format!("自動の修正ループ: {sc} の直しを dev に入れられませんでした"), e.clone(), serde_json::json!({ "branch": branch, "error": e })),
+    }
+}
+
+/// 判断待ちを見直す（git は書き換えない）。
+///
+/// * 判断待ちのブランチの先頭が、いまの `dev` の先頭の祖先なら（人が手で `dev` に入れた）、その判断待ちを外し、
+///   `dev` に入ったものとして扱う（前の回は `merged`。また回す対象にも止めた行にもしない）。知らせ
+///   （`merged_by_hand`）は外したときに 1 回だけ書く。
+/// * 判断待ちの発見が `triage.md` で仕分けられていて、ページで選ばれた記録が無ければ `triaged` を立てる
+///   （カードがページに出ないので、`kantoku auto-fix --release <シナリオ>` で外す）。
+fn sweep_decisions(s: &Shared, regs: &Repos) {
+    for reg in &regs.repos {
+        sweep_repo_decisions(&s.state_dir, &reg.root);
+    }
+}
+
+/// 登録したフォルダ `key` 1 つの判断待ちを見直す（[`sweep_decisions`]）。
+fn sweep_repo_decisions(state_dir: &Path, key: &str) {
+    let st = load_state(state_dir);
+    {
+        let Some(memo) = st.repos.get(key) else { return };
+        if memo.decisions.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(key);
+        let top = crate::auto_merge::toplevel(&root);
+        let project = notice::open_project(&root).ok();
+        // (発見, 手で dev に入ったか, 仕分けたか)
+        let mut seen: Vec<(String, bool, bool)> = Vec::new();
+        for d in &memo.decisions {
+            let in_dev = top.as_deref().and_then(|t| crate::auto_merge::branch_in_dev(t, &d.branch)) == Some(true);
+            let triaged = project.as_ref().is_some_and(|p| {
+                p.script.triage.iter().any(|t| t.finding == d.finding) && owner_choice(p, &d.finding).is_none()
+            });
+            seen.push((d.finding.clone(), in_dev, triaged));
+        }
+        let dev_head = top.as_deref().and_then(|t| crate::auto_merge::rev_parse(t, "refs/heads/dev"));
+        let r = update(state_dir, |_, st| {
+            let memo = st.repos.entry(key.to_string()).or_default();
+            let mut merged: Vec<Decision> = Vec::new();
+            for (fid, in_dev, triaged) in &seen {
+                let Some(i) = memo.decisions.iter().position(|d| &d.finding == fid) else { continue };
+                if *in_dev {
+                    merged.push(memo.decisions.remove(i));
+                } else {
+                    memo.decisions[i].triaged = *triaged;
+                }
+            }
+            for d in &merged {
+                memo.last = Some(LastRun {
+                    scenario: d.scenario.clone(),
+                    outcome: "merged".into(),
+                    branch: Some(d.branch.clone()),
+                    at: Some(now_rfc3339()),
+                    rebuilt: false,
+                    unpassed: None,
+                    doc_edits: Vec::new(),
+                    merge_commit: None,
+                });
+            }
+            merged
+        });
+        let merged = match r {
+            Ok(m) => m,
+            Err(e) => {
+                log(&e);
+                return;
+            }
+        };
+        for d in merged {
+            let sc = d.scenario.as_str();
+            refresh_merged_baseline(&root, sc);
+            notify(
+                &root,
+                "merged_by_hand",
+                Some(sc),
+                format!("自動の修正ループ: 判断待ちの {sc} の直しは、手で dev に入ったので、判断待ちを外しました"),
+                format!(
+                    "判断待ちのブランチ {} の先頭が、いまの dev の先頭（{}）の祖先になっていました。手で dev に入ったものとして、判断待ちを外しました（発見 {}）。デーモンは git を書き換えていません。{sc} はまた回す対象にも止めた行にもしていません。\n",
+                    d.branch,
+                    dev_head.as_deref().map(short).unwrap_or_default(),
+                    d.finding
+                ),
+                serde_json::json!({ "branch": d.branch, "finding": d.finding, "dev": dev_head }),
+            );
+            log(&format!("{sc}: 判断待ちのブランチ {} が手で dev に入ったので、判断待ちを外しました", d.branch));
+        }
     }
 }
 
@@ -4229,5 +4352,133 @@ mod tests {
         let status = offline_status(dir.path());
         assert!(status.repos.is_empty());
         assert_eq!(status.limits, None);
+    }
+}
+
+#[cfg(test)]
+mod decision_sweep_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 台本（判断待ちの発見つき）のある git のリポジトリと、判断待ちのブランチを作る。
+    fn repo_with_decision(dir: &Path, state_dir: &Path) -> String {
+        std::fs::write(dir.join(".daihon.toml"), "script_dir = \"daihon\"\n").unwrap();
+        std::fs::create_dir_all(dir.join("daihon/state/findings")).unwrap();
+        std::fs::write(dir.join("daihon/spec.md"), "# 試し\n").unwrap();
+        std::fs::write(dir.join("daihon/scenarios.md"), "# シナリオ一覧\n\n## シナリオ\n\n- `a` [P1] @p: 試し\n").unwrap();
+        std::fs::write(
+            dir.join("daihon/state/findings/f-20261212-a-1.json"),
+            r#"{"daihon":2,"id":"f-20261212-a-1","at":"2026-12-12T00:00:00+09:00","from":"watcher","kind":"stuck","scenario":"a","summary":"判断待ち"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(".gitignore"), ".kantoku/\n").unwrap();
+        git(dir, &["init", "-q", "-b", "dev"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "user.email", "t@example.invalid"]);
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "base"]);
+        git(dir, &["checkout", "-q", "-b", "auto-fix/a"]);
+        std::fs::write(dir.join("fixed.txt"), "x\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", "fix"]);
+        git(dir, &["checkout", "-q", "dev"]);
+        let key = std::fs::canonicalize(dir).unwrap().to_string_lossy().into_owned();
+        update(state_dir, |_, st| {
+            st.repos.entry(key.clone()).or_default().decisions.push(Decision {
+                scenario: "a".into(),
+                finding: "f-20261212-a-1".into(),
+                branch: "auto-fix/a".into(),
+                merges_cleanly: None,
+                conflicts: Vec::new(),
+                conflict_notified: false,
+                triaged: false,
+            });
+        })
+        .unwrap();
+        key
+    }
+
+    fn merged_by_hand_lines(dir: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join(".kantoku/notifications.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["data"]["reason"] == "merged_by_hand")
+            .collect()
+    }
+
+    #[test]
+    fn a_decision_merged_into_dev_by_hand_is_dropped_once_without_touching_git() {
+        let repo = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let key = repo_with_decision(repo.path(), state.path());
+        sweep_repo_decisions(state.path(), &key);
+        let memo = load_state(state.path()).repos[&key].clone();
+        assert_eq!(memo.decisions.len(), 1, "まだ dev に入っていない判断待ちは残す");
+        assert!(!memo.decisions[0].triaged);
+        assert!(merged_by_hand_lines(repo.path()).is_empty());
+
+        git(repo.path(), &["merge", "--no-ff", "--no-edit", "auto-fix/a"]);
+        let m = git(repo.path(), &["rev-parse", "dev"]);
+        sweep_repo_decisions(state.path(), &key);
+        sweep_repo_decisions(state.path(), &key);
+        assert_eq!(git(repo.path(), &["rev-parse", "dev"]), m, "git は書き換えない");
+        let memo = load_state(state.path()).repos[&key].clone();
+        assert!(memo.decisions.is_empty());
+        let last = memo.last.clone().unwrap();
+        assert_eq!(last.outcome, "merged");
+        assert_eq!(last.branch.as_deref(), Some("auto-fix/a"));
+        assert!(memo.scenario("a").is_none_or(|s| !s.stopped));
+        let lines = merged_by_hand_lines(repo.path());
+        assert_eq!(lines.len(), 1, "知らせは 1 回だけ");
+        assert_eq!(lines[0]["data"]["branch"], "auto-fix/a");
+        assert_eq!(lines[0]["data"]["scenario"], "a");
+        assert!(lines[0]["body"].as_str().unwrap_or_default().contains("手で dev に入った"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_triaged_decision_is_marked_and_release_drops_it_keeping_the_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let key = repo_with_decision(repo.path(), state.path());
+        std::fs::write(repo.path().join("daihon/triage.md"), "# 発見の仕分け\n\n- `f-20261212-a-1` [declined]: 試しの仕分け\n").unwrap();
+        sweep_repo_decisions(state.path(), &key);
+        let status = offline_status(state.path());
+        // 登録していないので status の repos には出ない。状態のファイルで確かめる。
+        assert!(status.repos.is_empty());
+        let memo = load_state(state.path()).repos[&key].clone();
+        assert!(memo.decisions[0].triaged);
+        let view = RepoStatus {
+            root: key.clone(),
+            state: "idle".into(),
+            reason: None,
+            running: None,
+            runs: Vec::new(),
+            last: None,
+            scenarios: Vec::new(),
+            decisions: memo.decisions.clone(),
+            after_decision: Vec::new(),
+        };
+        let text = AutoFixStatus { limits: None, day: String::new(), runs_today: 0, stopped: None, repos: vec![view] }.render_text();
+        assert!(text.lines().any(|l| l.contains("判断待ち: a") && l.contains("kantoku auto-fix --release a")), "{text}");
+
+        let (_, released) = release_with_decisions(state.path(), Path::new(&key), "a").unwrap();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].branch, "auto-fix/a");
+        assert!(load_state(state.path()).repos[&key].decisions.is_empty());
+        git(repo.path(), &["rev-parse", "--verify", "-q", "auto-fix/a"]);
     }
 }
