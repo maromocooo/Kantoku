@@ -286,7 +286,7 @@ esac
 ```sh
 kantoku auto-fix --enable [--root REPO] [--worker cmd:<コマンド行>] [--max-retries N]
 kantoku auto-fix --disable [--root REPO]
-kantoku auto-fix --release <シナリオ> [--root REPO]   # 入れられずに終わった回を 0 に戻し、また選ぶ
+kantoku auto-fix --release <シナリオ> [--root REPO]   # 入れられずに終わった回を 0 に戻し、止めと判断待ちを外して、また選ぶ
 kantoku auto-fix --resume                             # デーモン全体の止まりを外す
 kantoku daemon status [--json]                        # auto_fix: limits・day・runs_today・stopped・repos
 ```
@@ -340,6 +340,8 @@ kantoku daemon status [--json]                        # auto_fix: limits・day�
   - `state/` の外のファイル（製品のファイル）がぶつかったときは、merge をやめ（merge の途中の状態やぶつかりの印は残さない）、行を止めずに、ブランチを残して順番待ちに戻します。次の回で、いまの `dev` から作り直します。知らせの `data.reason` は `merge_conflict` で、`data.conflicts` にぶつかったファイル、`data.branch` にブランチの名前が入り、本文に、ぶつかったことと、そのファイルと、いまの `dev` から作り直すことが入ります。入れられずに終わった回には数えず、`merge_failed` で行を止めることもしません（`dev` でない・サブモジュールがあるなど、ぶつかり以外で入れられないときは今までどおり）。
   - 判断待ちのあいだ、デーモンは見るたびに、そのブランチが上の決まりでいまの `dev` にきれいに入るかを、作業中のフォルダを変えずに確かめます。`kantoku daemon status --json` の `.auto_fix.repos[].decisions[]` に `merges_cleanly`（真偽値。まだ確かめていなければ null）と `conflicts`（ぶつかるファイルの並び。入るときは空）が出ます。入らなくなったら、`kantoku daemon status` の判断待ちの行のすぐ下に `dev にきれいに入らない` とファイルが出て、知らせ（`data.reason` が `decision_conflict`）を判断待ちごとに 1 回だけ書きます。このまま `dev に入れる` を選ぶと、上のとおり順番待ちに戻します。
   - 判断待ちのシナリオを `after:` で直に待つシナリオ（同じリポジトリの台本の一覧で）は、その判断が決まるまで回し始めません。`kantoku daemon status --json` の `.auto_fix.repos[].after_decision` に、待たせているものごとに `scenario` と `waits_for` が出て、`kantoku daemon status` に、そのシナリオが判断待ちの行を待っていることが 1 行で出ます。待たせても知らせは書かず、入れられずに終わった回にも数えません。
+  - 手で `dev` に入れた判断待ちは、デーモンが外します。デーモンは見るたびに、判断待ちのブランチの先頭が、いまの `dev` の先頭の祖先かを確かめます（git は書き換えません）。祖先なら（人が判断待ちのブランチを手で `dev` に merge した）、その判断待ちを外し、`dev` に入ったものとして扱います。そのシナリオはまた回す対象にも止めた行にもせず、`kantoku daemon status --json` の `.auto_fix.repos[].last.outcome` は `merged` になります。知らせ（`data.reason` が `merged_by_hand`、`data.branch` にブランチの名前、`data.scenario` にシナリオ、本文に `手で dev に入った`）を 1 回だけ書きます。
+  - 判断待ちの発見を台本の `triage.md` で仕分けると（`[applied]` でも `[declined]` でも）、カードはページに出なくなり、選ぶ口がなくなります。仕分けてカードが消えた判断待ち（ページで選ばれた記録が無いもの）は、`kantoku daemon status --json` の `.auto_fix.repos[].decisions[]` の `triaged` が `true` になり（ほかの判断待ちは `false`）、`kantoku daemon status` の判断待ちの行に、カードがページに出ないことと、外すコマンド `kantoku auto-fix --release <シナリオ>` が出ます。`kantoku auto-fix --release <シナリオ>` は、入れられずに終わった回を 0 に戻して止めを外すのに加えて、そのシナリオの判断待ちを外し（ブランチは残す）、また回す対象に戻します。外したときは、出力に `判断待ちを外しました` とブランチの名前が出ます。
 - 同時に回す本数と、行ごとの作業場所（`parallel`・worktree）:
   - `auto-fix.json` の `parallel`（1 以上の整数）で、同時に回す修正ループの本数の上限を、機械の全部のリポジトリを合わせて決めます。無ければ 1（既定は今までどおり 1 本ずつ）。整数でない値と 1 より小さい値は 1 と同じに扱い、書き換えたら起こし直さなくても次に見るときから効きます（例 `{"runs_per_day":16,"run_time":"40m","parallel":3}`）。
   - 作業中のブランチが `dev` でサブモジュールの無いリポジトリでは、上限が 1 のときも含めて、修正ループを登録したフォルダではなく、その行のための作業場所（git の worktree）で回します。作業場所は、回し始めた時点の `dev` の先頭（元）から切ったブランチ `auto-fix/<シナリオ>`（名前があれば `-2` など）で、`<デーモンの状態のフォルダ>/auto-fix-worktrees/` の下に作ります。回しているあいだ、登録したフォルダの作業中のファイル・`HEAD`・索引には触りません。

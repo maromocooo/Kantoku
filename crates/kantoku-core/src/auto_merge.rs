@@ -368,6 +368,21 @@ pub fn rev_parse(top: &Path, rev: &str) -> Option<String> {
     run(cmd).ok().filter(|s| !s.is_empty())
 }
 
+/// ブランチ `branch` の先頭が、いまの `dev` の先頭の祖先か（人が手で `dev` に入れたか）。
+/// どちらかが読めなければ `None`。git は書き換えない。
+pub fn branch_in_dev(top: &Path, branch: &str) -> Option<bool> {
+    let tip = rev_parse(top, &format!("refs/heads/{branch}"))?;
+    let dev = rev_parse(top, &format!("refs/heads/{DEV_BRANCH}"))?;
+    let mut cmd = git(top);
+    cmd.args(["merge-base", "--is-ancestor", &tip, &dev]).stdout(Stdio::null()).stderr(Stdio::null());
+    let status = cmd.status().ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// `base` から切った、まだ無い名前のシナリオごとのブランチ（`auto-fix/<シナリオ>`、あれば `-2`…）を作り、
 /// それを `dir` に作業場所（`git worktree`）として出す。作ったブランチの名前を返す。
 /// 登録したフォルダの作業中のファイル・`HEAD`・索引は変えない。

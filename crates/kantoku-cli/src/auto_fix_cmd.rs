@@ -123,7 +123,7 @@ pub(crate) fn run(a: &AutoFixArgs, out: &mut dyn Write, err: &mut dyn Write) -> 
     }
     if let Some(sc) = &a.release {
         let root = root_of(a)?;
-        let prev = auto_fix::release(&state_dir, &root, sc)?;
+        let (prev, decisions) = auto_fix::release_with_decisions(&state_dir, &root, sc)?;
         if a.json {
             print_json(
                 out,
@@ -132,9 +132,17 @@ pub(crate) fn run(a: &AutoFixArgs, out: &mut dyn Write, err: &mut dyn Write) -> 
                     "root": root.display().to_string(),
                     "failures_before": prev.map(|p| p.0),
                     "stopped_before": prev.map(|p| p.1),
+                    "decisions_released": decisions,
                 }),
             );
         } else {
+            for d in &decisions {
+                let _ = writeln!(
+                    out,
+                    "{sc}: 判断待ちを外しました（ブランチ {} は残しています。発見 {}）。また回す対象に戻したので、デーモンが次に見るときに、いまの dev から回し直します",
+                    d.branch, d.finding
+                );
+            }
             match prev {
                 Some((n, stopped)) => {
                     let _ = writeln!(
