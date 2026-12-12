@@ -5,7 +5,10 @@
 //!   数え（その日の本数・シナリオごとの入れられずに終わった回・止まり）は
 //!   `<デーモンの状態のフォルダ>/auto-fix-state.json` に残す。どれもデーモンを起こし直しても続く。
 //! * デーモンの中の [`AutoFixHost`] が、有効なリポジトリの順番待ち（`state/fix-queue.json`）から
-//!   1 本ずつ `kantoku fix` を子のプロセスとして回す。機械の中で同時に回すのは 1 本だけ。
+//!   `kantoku fix` を子のプロセスとして回す。機械の中で同時に回すのは `auto-fix.json` の `parallel` 本まで
+//!   （無ければ 1 本ずつ。daemon-parallel）。作業中のブランチが `dev` でサブモジュールの無いリポジトリでは、
+//!   行ごとに `dev` の先頭から切った作業場所（`git worktree`）で回し、登録したフォルダには触らない。
+//!   `after` で直につながった行は同時に回さず、`dev` に入れるのは 1 本ずつ。
 //! * 回した 1 本が直しを残したら、作業中のフォルダのブランチが `dev` でサブモジュールが無ければ、
 //!   直しを `dev` から切ったシナリオごとのブランチ `auto-fix/<シナリオ>` に commit して、作業中のフォルダを
 //!   `dev` の先頭に戻す（[`crate::auto_merge`]）。判定が「merge してよい」で締めの一覧が空なら、そのブランチを
@@ -25,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,10 +96,19 @@ pub struct Limits {
     /// 3 回まで数え、知らせの本文で「同じ理由で <n> 回め」と言い分けるだけ）。【仮決め】
     #[serde(default = "default_true")]
     pub same_reason_stop: bool,
+    /// 同時に回す修正ループの本数の上限（機械の全部のリポジトリを合わせて）。無い・整数でない・1 より
+    /// 小さいときは 1（今までどおり 1 本ずつ）。書き換えたら、次に見るときから効く（daemon-parallel）。
+    #[serde(default = "one")]
+    pub parallel: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// `auto-fix.json` の `parallel` を読む（1 以上の整数。ほかは 1）。
+pub fn parse_parallel(v: Option<&serde_json::Value>) -> u32 {
+    v.and_then(|p| p.as_u64()).filter(|n| *n >= 1).map(|n| u32::try_from(n).unwrap_or(u32::MAX)).unwrap_or(1)
 }
 
 /// `agent_limit_patterns` のキーが無いときの上限の文（机の上の調べからの候補で、本物の CLI ではまだ確かめていない）。
@@ -175,6 +187,7 @@ pub fn load_limits(state_dir: &Path) -> Option<Limits> {
         agent_limit_patterns_source,
         count_unplaced,
         same_reason_stop,
+        parallel: parse_parallel(v.get("parallel")),
     })
 }
 
@@ -562,6 +575,18 @@ pub struct RunningInfo {
     pub ends_by: String,
 }
 
+/// 回している回 1 つ（`kantoku daemon status --json` の `auto_fix.repos[].runs`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunView {
+    pub scenario: String,
+    pub started_at: String,
+    pub ends_by: String,
+    /// 作業場所の場所（登録したフォルダで回しているときは `null`）。
+    pub worktree: Option<String>,
+    /// 回し始めた時点の `dev` の先頭（元）の commit（登録したフォルダで回しているときは `null`）。
+    pub base: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioView {
     pub scenario: String,
@@ -579,7 +604,11 @@ pub struct RepoStatus {
     pub state: String,
     /// 待ちの理由（無ければ `null`）。
     pub reason: Option<String>,
+    /// 一番早く始めた回（無ければ `null`）。
     pub running: Option<RunningInfo>,
+    /// 回している回ごと（始めた順）。
+    #[serde(default)]
+    pub runs: Vec<RunView>,
     pub last: Option<LastRun>,
     pub scenarios: Vec<ScenarioView>,
     /// オーナーの判断待ち。
@@ -604,6 +633,7 @@ struct Live {
     state: &'static str,
     reason: Option<String>,
     running: Option<RunningInfo>,
+    runs: Vec<RunView>,
 }
 
 /// ファイルと（あれば）デーモンの中の様子から、状況を組み立てる。デーモンが動いていなければ
@@ -617,11 +647,11 @@ fn build_status(state_dir: &Path, live: &BTreeMap<String, Live>) -> AutoFixStatu
         .iter()
         .map(|r| {
             let memo = st.repos.get(&r.root).cloned().unwrap_or_default();
-            let (state, reason, running) = match live.get(&r.root) {
-                Some(l) => (l.state.to_string(), l.reason.clone(), l.running.clone()),
+            let (state, reason, running, runs) = match live.get(&r.root) {
+                Some(l) => (l.state.to_string(), l.reason.clone(), l.running.clone(), l.runs.clone()),
                 None => match &st.stopped {
-                    Some(s) => ("waiting".to_string(), Some(s.reason.clone()), None),
-                    None => ("idle".to_string(), None, None),
+                    Some(s) => ("waiting".to_string(), Some(s.reason.clone()), None, Vec::new()),
+                    None => ("idle".to_string(), None, None, Vec::new()),
                 },
             };
             RepoStatus {
@@ -629,6 +659,7 @@ fn build_status(state_dir: &Path, live: &BTreeMap<String, Live>) -> AutoFixStatu
                 state,
                 reason,
                 running,
+                runs,
                 last: memo.last.clone(),
                 scenarios: memo
                     .scenarios
@@ -687,10 +718,12 @@ impl AutoFixStatus {
         match &self.limits {
             Some(l) => {
                 o.push_str(&format!(
-                    "    上限: 1 日 {} 本・1 本 {}・見る間隔 {}\n",
+                    "    上限: 1 日 {} 本・1 本 {}・見る間隔 {}・同時に回す本数 {}{}\n",
                     l.runs_per_day,
                     l.run_time,
                     l.poll.as_deref().unwrap_or("5m（既定）"),
+                    l.parallel,
+                    if l.parallel == 1 { "（1 本ずつ）" } else { "" },
                 ));
                 o.push_str(&format!(
                     "    使用量の上限の文（{}）: {}\n",
@@ -732,8 +765,22 @@ impl AutoFixStatus {
                 o.push_str(&format!("（{reason}: {}）", reason_ja(reason)));
             }
             o.push('\n');
-            if let Some(run) = &r.running {
-                o.push_str(&format!("      回しているシナリオ: {}（{} から、{} まで）\n", run.scenario, run.started_at, run.ends_by));
+            if r.runs.is_empty() {
+                if let Some(run) = &r.running {
+                    o.push_str(&format!("      回しているシナリオ: {}（{} から、{} まで）\n", run.scenario, run.started_at, run.ends_by));
+                }
+            } else {
+                o.push_str(&format!("      回している回: {} 本\n", r.runs.len()));
+                for run in &r.runs {
+                    let place = match &run.worktree {
+                        Some(w) => format!("作業場所 {w}、元 {}", run.base.as_deref().map(short).unwrap_or_default()),
+                        None => "登録したフォルダ".to_string(),
+                    };
+                    o.push_str(&format!(
+                        "      回しているシナリオ: {}（{} から、{} まで。{place}）\n",
+                        run.scenario, run.started_at, run.ends_by
+                    ));
+                }
             }
             if let Some(l) = &r.last {
                 o.push_str(&format!("      前の回: {}（{}", l.scenario, l.outcome));
@@ -928,15 +975,109 @@ pub fn kill_tree(pid: u32) {
 // デーモンの中で回す
 // ---------------------------------------------------------------------------
 
+/// 回している回 1 つ（デーモンの中）。
+struct Slot {
+    id: u64,
+    root: String,
+    scenario: String,
+    started_at: String,
+    ends_by: String,
+    /// 作業場所（登録したフォルダで回しているときは `None`）。
+    worktree: Option<String>,
+    /// 回し始めた時点の `dev` の先頭（元）。
+    base: Option<String>,
+    /// いま回している子のプロセス（`kantoku fix`・作り直し・見張り直し）。
+    pid: Option<u32>,
+    /// 開発役の修正ループ（と作り直し）を回しているあいだか。ほかの回がデーモン全体を止めたとき、
+    /// 子のプロセスを止めるのはこのあいだだけ（dev に入れているところは最後まで回す）。
+    fixing: bool,
+    /// ほかの回がデーモン全体を止めたので、この回を止める合図。
+    abort: Arc<AtomicBool>,
+}
+
 struct Shared {
     state_dir: PathBuf,
     fix_exe: PathBuf,
     stop: AtomicBool,
     live: Mutex<BTreeMap<String, Live>>,
-    /// 回している `kantoku fix`（と作り直しのコマンド）のプロセス番号。
-    child: Mutex<Option<u32>>,
-    /// 1 本を回しているあいだ持つ鍵（デーモンが起き直すのは、これが空いている合間だけ）。
+    /// 回している回（機械の全部のリポジトリを合わせて）。
+    slots: Mutex<Vec<Slot>>,
+    /// 回の糸（止めるときに終わるのを待つ）。
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// 回の外（判断待ちの反映）で回している子のプロセス番号。
+    side_child: Mutex<Option<u32>>,
+    /// 判断待ちを反映しているあいだ持つ鍵（デーモンが起き直すのは、回している回が無く、これが空いている合間だけ）。
     gate: Mutex<()>,
+    /// dev に入れるのは 1 本ずつ（登録したフォルダで）。
+    merging: Mutex<()>,
+    next_id: AtomicU64,
+}
+
+/// 1 本の回の手綱（子のプロセスの控えと、止める合図）。
+struct Ctl {
+    /// 回の id（判断待ちの反映など、回の外なら `None`）。
+    id: Option<u64>,
+    abort: Arc<AtomicBool>,
+}
+
+impl Ctl {
+    fn side() -> Self {
+        Ctl { id: None, abort: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// デーモンを止めたか、ほかの回がデーモン全体を止めたか。
+    fn stopped(&self, s: &Shared) -> bool {
+        s.stop.load(Ordering::SeqCst) || self.abort.load(Ordering::SeqCst)
+    }
+}
+
+/// 回している子のプロセスを控える（止めるときに子孫ごと止める）。
+fn set_child(s: &Shared, ctl: &Ctl, pid: Option<u32>) {
+    match ctl.id {
+        Some(id) => {
+            if let Ok(mut g) = s.slots.lock() {
+                if let Some(x) = g.iter_mut().find(|x| x.id == id) {
+                    x.pid = pid;
+                }
+            }
+        }
+        None => {
+            if let Ok(mut g) = s.side_child.lock() {
+                *g = pid;
+            }
+        }
+    }
+}
+
+fn set_fixing(s: &Shared, ctl: &Ctl, fixing: bool) {
+    if let (Some(id), Ok(mut g)) = (ctl.id, s.slots.lock()) {
+        if let Some(x) = g.iter_mut().find(|x| x.id == id) {
+            x.fixing = fixing;
+        }
+    }
+}
+
+/// デーモン全体を止める理由が `except` の回で起きたので、ほかに回している回を止める
+/// （`kantoku daemon stop` で止めたときと同じく、子のプロセスを残さない）。
+fn abort_others(s: &Shared, except: Option<u64>) {
+    let pids: Vec<u32> = match s.slots.lock() {
+        Ok(g) => g
+            .iter()
+            .filter(|x| Some(x.id) != except)
+            .filter_map(|x| {
+                x.abort.store(true, Ordering::SeqCst);
+                if x.fixing {
+                    x.pid
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for p in pids {
+        kill_tree(p);
+    }
 }
 
 /// デーモンの中で順番待ちを回すもの。
@@ -965,34 +1106,49 @@ impl AutoFixHost {
             fix_exe,
             stop: AtomicBool::new(false),
             live: Mutex::new(BTreeMap::new()),
-            child: Mutex::new(None),
+            slots: Mutex::new(Vec::new()),
+            threads: Mutex::new(Vec::new()),
+            side_child: Mutex::new(None),
             gate: Mutex::new(()),
+            merging: Mutex::new(()),
+            next_id: AtomicU64::new(1),
         });
         let s = shared.clone();
         let handle = std::thread::Builder::new()
             .name("kantoku-auto-fix".into())
-            .spawn(move || run_loop(&s))
+            .spawn(move || {
+                clean_stale_worktrees(&s.state_dir);
+                run_loop(&s)
+            })
             .ok();
         Self { shared, handle: Mutex::new(handle) }
     }
 
     /// いまの状況。
     pub fn status(&self) -> AutoFixStatus {
-        let live = self.shared.live.lock().map(|g| g.clone()).unwrap_or_default();
+        let live = live_with_runs(&self.shared);
         build_status(&self.shared.state_dir, &live)
     }
 
     /// 止める（回している修正ループと開発役も、子のプロセスを残さずに止める）。すぐ返る。
     pub fn request_stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some(pid) = self.shared.child.lock().ok().and_then(|g| *g) {
-            kill_tree(pid);
+        let mut pids: Vec<u32> = self.shared.slots.lock().map(|g| g.iter().filter_map(|x| x.pid).collect()).unwrap_or_default();
+        if let Some(pid) = self.shared.side_child.lock().ok().and_then(|g| *g) {
+            pids.push(pid);
+        }
+        for p in pids {
+            kill_tree(p);
         }
     }
 
     /// 修正ループを回していなければ、次を始めないように止めて `true` を返す
     /// （回していれば何もせずに `false`）。デーモンが新しい実行ファイルで起き直す前に使う。
     pub fn stop_if_idle(&self) -> bool {
+        let Ok(slots) = self.shared.slots.lock() else { return false };
+        if !slots.is_empty() {
+            return false;
+        }
         match self.shared.gate.try_lock() {
             Ok(_g) => {
                 self.shared.stop.store(true, Ordering::SeqCst);
@@ -1005,15 +1161,20 @@ impl AutoFixHost {
     /// 止めて、糸が終わるのを `timeout` まで待つ。
     pub fn shutdown(&self, timeout: Duration) {
         self.request_stop();
+        let started = Instant::now();
         let handle = self.handle.lock().ok().and_then(|mut g| g.take());
-        if let Some(h) = handle {
-            let started = Instant::now();
-            while !h.is_finished() && started.elapsed() < timeout {
-                std::thread::sleep(Duration::from_millis(20));
+        let mut handles: Vec<std::thread::JoinHandle<()>> = handle.into_iter().collect();
+        loop {
+            if let Ok(mut g) = self.shared.threads.lock() {
+                handles.append(&mut g);
             }
-            if h.is_finished() {
-                let _ = h.join();
+            handles.retain(|h| !h.is_finished());
+            if handles.is_empty() || started.elapsed() >= timeout {
+                break;
             }
+            // 止めたあとに始まった子のプロセスも止める。
+            self.request_stop();
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -1029,17 +1190,21 @@ fn sleep_unless_stopped(s: &Shared, d: Duration) {
     }
 }
 
-fn run_loop(s: &Shared) {
+fn run_loop(s: &Arc<Shared>) {
     let mut last_sig = String::new();
+    let mut last_runs = usize::MAX;
     let mut next_poll = Instant::now();
     while !s.stop.load(Ordering::SeqCst) {
         let sig = signature(&s.state_dir);
-        if sig != last_sig || Instant::now() >= next_poll {
+        let runs = s.slots.lock().map(|g| g.len()).unwrap_or(0);
+        // 回が 1 本終わったら、間隔を待たずに次を見る。
+        if sig != last_sig || runs < last_runs || Instant::now() >= next_poll {
             let poll = load_limits(&s.state_dir).map(|l| l.poll_duration()).unwrap_or(DEFAULT_POLL);
             tick(s);
             last_sig = signature(&s.state_dir);
             next_poll = Instant::now() + poll;
         }
+        last_runs = s.slots.lock().map(|g| g.len()).unwrap_or(0);
         sleep_unless_stopped(s, Duration::from_millis(250));
     }
 }
@@ -1061,12 +1226,129 @@ fn set_live(s: &Shared, root: &str, live: Live) {
     }
 }
 
+/// デーモンの中の様子に、回している回を重ねたもの（回している回があるリポジトリは `running`）。
+fn live_with_runs(s: &Shared) -> BTreeMap<String, Live> {
+    let mut live = s.live.lock().map(|g| g.clone()).unwrap_or_default();
+    let slots: Vec<(String, u64, RunView, RunningInfo)> = s
+        .slots
+        .lock()
+        .map(|g| {
+            g.iter()
+                .map(|x| {
+                    (
+                        x.root.clone(),
+                        x.id,
+                        RunView {
+                            scenario: x.scenario.clone(),
+                            started_at: x.started_at.clone(),
+                            ends_by: x.ends_by.clone(),
+                            worktree: x.worktree.clone(),
+                            base: x.base.clone(),
+                        },
+                        RunningInfo { scenario: x.scenario.clone(), started_at: x.started_at.clone(), ends_by: x.ends_by.clone() },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut by_root: BTreeMap<String, Vec<(u64, RunView, RunningInfo)>> = BTreeMap::new();
+    for (root, id, v, r) in slots {
+        by_root.entry(root).or_default().push((id, v, r));
+    }
+    for (root, mut runs) in by_root {
+        runs.sort_by(|a, b| (a.1.started_at.as_str(), a.0).cmp(&(b.1.started_at.as_str(), b.0)));
+        let l = live.entry(root).or_insert_with(idle);
+        l.state = "running";
+        l.running = runs.first().map(|r| r.2.clone());
+        l.runs = runs.into_iter().map(|r| r.1).collect();
+    }
+    live
+}
+
+/// `<リポジトリ>/.kantoku/auto-fix-running.json` を、そのリポジトリで回している回に合わせて書き直す
+/// （全部回し終えたら消す）。今までのキーには一番早く始めた回、`runs` には回ごとのものが入る。
+fn write_running_file(s: &Shared, root: &str) {
+    let me = std::process::id();
+    // 回の糸が同時に書いても順が入れ替わらないように、書き終えるまで回の控えの鍵を持つ。
+    let Ok(g) = s.slots.lock() else { return };
+    let mut runs: Vec<(String, u64, serde_json::Value)> = {
+            g.iter()
+                .filter(|x| x.root == root)
+                .map(|x| {
+                    (
+                        x.started_at.clone(),
+                        x.id,
+                        serde_json::json!({
+                            "pid": x.pid.unwrap_or(me),
+                            "scenario": x.scenario,
+                            "started_at": x.started_at,
+                            "ends_by": x.ends_by,
+                        }),
+                    )
+                })
+                .collect()
+    };
+    let path = Path::new(root).join(RUNNING_FILE);
+    if runs.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    runs.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+    let mut mark = runs[0].2.clone();
+    mark["runs"] = serde_json::Value::Array(runs.into_iter().map(|r| r.2).collect());
+    let _ = write_json(&path, &mark);
+    drop(g);
+}
+
+/// 前のデーモンが落ちて残した作業場所を片づける（ブランチは残す）。
+fn clean_stale_worktrees(state_dir: &Path) {
+    let base = state_dir.join("auto-fix-worktrees");
+    let Ok(repos) = std::fs::read_dir(&base) else { return };
+    for r in repos.flatten() {
+        let Ok(dirs) = std::fs::read_dir(r.path()) else { continue };
+        for d in dirs.flatten() {
+            let dir = d.path();
+            let common = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+            if let Some(common) = common {
+                let _ = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&common)
+                    .args(["worktree", "remove", "--force", "--force"])
+                    .arg(&dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&common)
+                    .args(["worktree", "prune"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                log(&format!("前のデーモンが残した作業場所 {} を片づけました", dir.display()));
+            }
+        }
+    }
+}
+
 fn waiting(reason: &str) -> Live {
-    Live { state: "waiting", reason: Some(reason.to_string()), running: None }
+    Live { state: "waiting", reason: Some(reason.to_string()), running: None, runs: Vec::new() }
 }
 
 fn idle() -> Live {
-    Live { state: "idle", reason: None, running: None }
+    Live { state: "idle", reason: None, running: None, runs: Vec::new() }
 }
 
 /// 知らせを 1 行書く（外部には送らない）。
@@ -1102,9 +1384,34 @@ struct Candidate {
     reg: Registration,
     scenario: String,
     key: (bool, String, String),
+    /// 行ごとの作業場所で回すか（作業中のブランチが `dev` でサブモジュールが無いリポジトリ）。
+    worktree: bool,
+    /// 台本の一覧の `after` で直につながっている行（どちらの向きでも）。
+    linked: Vec<String>,
 }
 
-fn tick(s: &Shared) {
+/// 台本の一覧の `after` で `id` と直につながっている行（`id` が待つ行と、`id` を待つ行）。
+fn after_linked(project: &daihon_core::Project, id: &str) -> Vec<String> {
+    use daihon_core::script::Dependency;
+    let mut out: Vec<String> = Vec::new();
+    if let Some(e) = project.script.scenario(id) {
+        for d in &e.after {
+            if let Dependency::Scenario(x) = d {
+                if !out.contains(x) {
+                    out.push(x.clone());
+                }
+            }
+        }
+    }
+    for e in &project.script.scenarios {
+        if e.id != id && e.after.iter().any(|d| matches!(d, Dependency::Scenario(x) if x == id)) && !out.contains(&e.id) {
+            out.push(e.id.clone());
+        }
+    }
+    out
+}
+
+fn tick(s: &Arc<Shared>) {
     let limits = load_limits(&s.state_dir);
     let regs = load_repos(&s.state_dir);
     if let Ok(mut g) = s.live.lock() {
@@ -1112,8 +1419,14 @@ fn tick(s: &Shared) {
     }
     apply_decisions(s, &regs);
     check_decisions(s, &regs);
+    // いま回している回（リポジトリ・シナリオ・登録したフォルダで回しているか）。
+    let running: Vec<(String, String, bool)> = s
+        .slots
+        .lock()
+        .map(|g| g.iter().map(|x| (x.root.clone(), x.scenario.clone(), x.worktree.is_none())).collect())
+        .unwrap_or_default();
     let mut ready: Vec<Candidate> = Vec::new();
-    let daily = update(&s.state_dir, |_, st| {
+    let daily_left = update(&s.state_dir, |_, st| {
         for reg in &regs.repos {
             let root = PathBuf::from(&reg.root);
             let stopped = st.stopped.clone();
@@ -1153,6 +1466,11 @@ fn tick(s: &Shared) {
             if let Some(stp) = &stopped {
                 set_live(s, &reg.root, waiting(&stp.reason));
                 memo.notified = Some(stp.reason.clone());
+                continue;
+            }
+            let busy: Vec<&str> = running.iter().filter(|r| r.0 == reg.root).map(|r| r.1.as_str()).collect();
+            // 登録したフォルダで回している回があるあいだは、そのリポジトリでほかを始めない（今までどおり 1 本だけ）。
+            if running.iter().any(|r| r.0 == reg.root && r.2) {
                 continue;
             }
             // Sakka が台本を書いているあいだ（印の pid が動いているあいだ）は、始めずに待つ。
@@ -1206,10 +1524,12 @@ fn tick(s: &Shared) {
                 );
                 continue;
             }
+            // 作業中のブランチが dev でサブモジュールの無いリポジトリでは、行ごとの作業場所で回す。
+            let in_worktree = crate::auto_merge::eligibility(&root).is_ok();
             let queue = crate::agent_runs::recheck::fix_queue(&project);
-            let mut best: Option<Candidate> = None;
             let deciding: Vec<String> = memo.decisions.iter().map(|d| d.scenario.clone()).collect();
             let mut after_decision: Vec<AfterDecision> = Vec::new();
+            let mut found = 0usize;
             for q in queue {
                 let sm = memo.scenario(&q.scenario);
                 if sm.is_some_and(|m| m.stopped) {
@@ -1223,37 +1543,44 @@ fn tick(s: &Shared) {
                 if memo.decisions.iter().any(|d| d.scenario == q.scenario) {
                     continue;
                 }
-                // 判断待ちのシナリオを after で直に待つシナリオは、判断が決まるまで回し始めない
-                // （知らせは書かず、数えもしない）。
-                let waits_for = project.script.scenario(&q.scenario).and_then(|e| {
-                    e.after.iter().find_map(|d| match d {
-                        daihon_core::script::Dependency::Scenario(id) if deciding.contains(id) => Some(id.clone()),
-                        _ => None,
-                    })
-                });
-                if let Some(w) = waits_for {
-                    after_decision.push(AfterDecision { scenario: q.scenario.clone(), waits_for: w });
+                let linked = after_linked(&project, &q.scenario);
+                // 判断待ちのシナリオと after で直につながっているシナリオ（どちらの向きでも）は、
+                // 判断が決まるまで回し始めない（知らせは書かず、数えもしない）。
+                if let Some(w) = linked.iter().find(|l| deciding.contains(l)) {
+                    after_decision.push(AfterDecision { scenario: q.scenario.clone(), waits_for: w.clone() });
+                    continue;
+                }
+                // 同じ行は 2 本同時に回さない。
+                if busy.contains(&q.scenario.as_str()) {
                     continue;
                 }
                 let ran = sm.and_then(|m| m.last_run_at.clone());
                 let key = (ran.is_some(), ran.unwrap_or_default(), q.at.clone());
-                if best.as_ref().is_none_or(|b| key < b.key) {
-                    best = Some(Candidate { root: root.clone(), reg: reg.clone(), scenario: q.scenario.clone(), key });
-                }
+                found += 1;
+                ready.push(Candidate {
+                    root: root.clone(),
+                    reg: reg.clone(),
+                    scenario: q.scenario.clone(),
+                    key,
+                    worktree: in_worktree,
+                    linked,
+                });
             }
             memo.after_decision = after_decision;
-            match best {
-                Some(c) => ready.push(c),
-                None => {
-                    set_live(s, &reg.root, idle());
-                    memo.notified = None;
-                }
+            if found == 0 && busy.is_empty() {
+                set_live(s, &reg.root, idle());
+                memo.notified = None;
             }
         }
         // 上限の本数に来ていたら、回せるリポジトリを待ちにする。
         let limit = limits.as_ref().map(|l| l.runs_per_day).unwrap_or(0);
         if !ready.is_empty() && st.runs_today >= limit {
+            let mut seen: Vec<String> = Vec::new();
             for c in &ready {
+                if seen.contains(&c.reg.root) {
+                    continue;
+                }
+                seen.push(c.reg.root.clone());
                 let memo = st.repos.entry(c.reg.root.clone()).or_default();
                 wait_once(
                     s,
@@ -1263,41 +1590,89 @@ fn tick(s: &Shared) {
                     Some((
                         "自動の修正ループ: その日の本数の上限に来たので待っています".into(),
                         format!(
-                            "{} に始めた本数が上限（runs_per_day = {limit}）に来ました。手元の時刻の 0 時を過ぎたら自動で続けます。\n",
+                            "{} に始めた本数が上限（runs_per_day = {limit}）に来ました。回している回は最後まで回します。手元の時刻の 0 時を過ぎたら自動で続けます。\n",
                             st.day
                         ),
                         serde_json::json!({ "runs_today": st.runs_today, "runs_per_day": limit }),
                     )),
                 );
             }
-            return true;
+            return 0;
         }
-        false
+        limit.saturating_sub(st.runs_today)
     });
-    let daily = match daily {
-        Ok(d) => d,
+    let daily_left = match daily_left {
+        Ok(d) => d as usize,
         Err(e) => {
             log(&e);
             return;
         }
     };
     let Some(limits) = limits else { return };
-    if daily || ready.is_empty() || s.stop.load(Ordering::SeqCst) {
+    if daily_left == 0 || ready.is_empty() || s.stop.load(Ordering::SeqCst) {
         return;
     }
+    // 同時に回す本数の上限（機械の全部のリポジトリを合わせて）まで、選ぶ順に始める。
+    let room = (limits.parallel as usize).saturating_sub(running.len()).min(daily_left);
     ready.sort_by(|a, b| a.key.cmp(&b.key));
-    let c = ready.remove(0);
-    for other in &ready {
-        set_live(s, &other.reg.root, idle());
+    let mut taken: Vec<(String, String, bool)> = running.clone();
+    let mut started = 0usize;
+    for c in ready {
+        if started >= room || s.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let here: Vec<&(String, String, bool)> = taken.iter().filter(|t| t.0 == c.reg.root).collect();
+        // 登録したフォルダで回すリポジトリでは、同時に回すのは 1 本だけ。
+        if (!c.worktree && !here.is_empty()) || here.iter().any(|t| t.2) {
+            continue;
+        }
+        if here.iter().any(|t| t.1 == c.scenario || c.linked.contains(&t.1)) {
+            continue;
+        }
+        if start_run(s, &c, &limits) {
+            started += 1;
+            taken.push((c.reg.root.clone(), c.scenario.clone(), !c.worktree));
+        }
     }
-    let _gate = s.gate.lock();
-    if s.stop.load(Ordering::SeqCst) {
-        return;
-    }
-    run_one(s, &c, &limits);
 }
 
-fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
+/// 作業場所の置き場所（`<デーモンの状態のフォルダ>/auto-fix-worktrees/<リポジトリの指紋>/<シナリオ>-<id>`）。
+fn worktree_dir(s: &Shared, root: &str, scenario: &str, id: u64) -> PathBuf {
+    let base = s.state_dir.join("auto-fix-worktrees");
+    let _ = std::fs::create_dir_all(&base);
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    let fp = notice::fingerprint(&[root]);
+    let fp: String = fp.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    base.join(fp).join(format!("{scenario}-{id}"))
+}
+
+/// 行ごとの作業場所で回す 1 本の様子。
+struct WorkTree {
+    /// 登録したフォルダのリポジトリのルート。
+    top: PathBuf,
+    /// 作業場所（リポジトリのルートにあたる場所）。
+    dir: PathBuf,
+    /// 台本のルートの、リポジトリのルートからの場所（同じなら空）。
+    root_rel: String,
+    branch: String,
+    /// 回し始めた時点の `dev` の先頭（元）。
+    base: String,
+}
+
+impl WorkTree {
+    /// 作業場所の中の、台本のルートにあたる場所（修正ループを回す場所）。
+    fn work_root(&self) -> PathBuf {
+        if self.root_rel.is_empty() {
+            self.dir.clone()
+        } else {
+            self.dir.join(&self.root_rel)
+        }
+    }
+}
+
+/// 1 本を始める（数えて、作業場所を作り、回す糸を起こす）。始めたら `true`。
+fn start_run(s: &Arc<Shared>, c: &Candidate, limits: &Limits) -> bool {
+    let id = s.next_id.fetch_add(1, Ordering::SeqCst);
     let root_key = c.reg.root.clone();
     let started = chrono::Local::now();
     let run_time = limits.run_time_duration();
@@ -1311,33 +1686,212 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
         memo.scenario_mut(&c.scenario).last_run_at = Some(started_at.clone());
     }) {
         log(&e);
-        return;
+        return false;
     }
-    let running = RunningInfo { scenario: c.scenario.clone(), started_at: started_at.clone(), ends_by: ends_by_s.clone() };
-    set_live(s, &root_key, Live { state: "running", reason: None, running: Some(running) });
-    log(&format!("{} の {} を回します（{} まで）", c.root.display(), c.scenario, ends_by_s));
+    // 行ごとの作業場所（回し始めた時点の dev の先頭から切ったブランチ）を作る。登録したフォルダには触らない。
+    let mut wt: Option<WorkTree> = None;
+    let mut setup_error: Option<String> = None;
+    if c.worktree {
+        use crate::auto_merge as am;
+        match am::eligibility(&c.root) {
+            Ok(top) => {
+                let root_c = std::fs::canonicalize(&c.root).unwrap_or_else(|_| c.root.clone());
+                let root_rel = root_c.strip_prefix(&top).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                match am::rev_parse(&top, am::DEV_BRANCH) {
+                    Some(base) => {
+                        let dir = worktree_dir(s, &root_key, &c.scenario, id);
+                        if let Some(parent) = dir.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match am::add_worktree(&top, &c.scenario, &base, &dir) {
+                            Ok(branch) => {
+                                let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+                                wt = Some(WorkTree { top, dir, root_rel, branch, base });
+                            }
+                            Err(e) => setup_error = Some(e),
+                        }
+                    }
+                    None => setup_error = Some("dev の先頭を読めません".into()),
+                }
+            }
+            Err(ne) => setup_error = Some(ne.describe()),
+        }
+    }
+    let abort = Arc::new(AtomicBool::new(false));
+    {
+        let Ok(mut g) = s.slots.lock() else { return false };
+        if s.stop.load(Ordering::SeqCst) {
+            drop(g);
+            if let Some(w) = &wt {
+                crate::auto_merge::remove_worktree(&w.top, &w.dir);
+                let _ = crate::auto_merge::delete_branch(&w.top, &w.branch);
+            }
+            return false;
+        }
+        g.push(Slot {
+            id,
+            root: root_key.clone(),
+            scenario: c.scenario.clone(),
+            started_at: started_at.clone(),
+            ends_by: ends_by_s.clone(),
+            worktree: wt.as_ref().map(|w| w.work_root().to_string_lossy().into_owned()),
+            base: wt.as_ref().map(|w| w.base.clone()),
+            pid: None,
+            fixing: true,
+            abort: abort.clone(),
+        });
+    }
+    write_running_file(s, &root_key);
+    log(&format!(
+        "{} の {} を回します（{} まで。{}）",
+        c.root.display(),
+        c.scenario,
+        ends_by_s,
+        match &wt {
+            Some(w) => format!("作業場所 {}、ブランチ {}", w.dir.display(), w.branch),
+            None => "登録したフォルダで".into(),
+        }
+    ));
+    let cand = Candidate {
+        root: c.root.clone(),
+        reg: c.reg.clone(),
+        scenario: c.scenario.clone(),
+        key: c.key.clone(),
+        worktree: c.worktree,
+        linked: c.linked.clone(),
+    };
+    let limits = limits.clone();
+    let sh = s.clone();
+    let handle = std::thread::Builder::new().name(format!("kantoku-auto-fix-{id}")).spawn(move || {
+        let ctl = Ctl { id: Some(id), abort };
+        run_one(&sh, &cand, &limits, &ctl, &started, &started_at, wt, setup_error);
+        if let Ok(mut g) = sh.slots.lock() {
+            g.retain(|x| x.id != id);
+        }
+        write_running_file(&sh, &cand.reg.root);
+    });
+    match handle {
+        Ok(h) => {
+            if let Ok(mut g) = s.threads.lock() {
+                g.retain(|h| !h.is_finished());
+                g.push(h);
+            }
+            true
+        }
+        Err(e) => {
+            log(&format!("回す糸を起こせません: {e}"));
+            if let Ok(mut g) = s.slots.lock() {
+                g.retain(|x| x.id != id);
+            }
+            write_running_file(s, &root_key);
+            false
+        }
+    }
+}
 
+/// 作業場所の `.kantoku/` に修正ループが残したもの（タスク・やりとり・下書き・判定の出力・知らせ）を、
+/// 登録したフォルダの `.kantoku/` に写す（作業場所を消したあとも、知らせと発見から読めるように）。
+fn bring_back(work: &Path, root: &Path) {
+    fn copy_tree(from: &Path, to: &Path) {
+        let Ok(rd) = std::fs::read_dir(from) else { return };
+        let _ = std::fs::create_dir_all(to);
+        for e in rd.flatten() {
+            let p = e.path();
+            let q = to.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => copy_tree(&p, &q),
+                Ok(t) if t.is_file() => {
+                    let _ = std::fs::copy(&p, &q);
+                }
+                _ => {}
+            }
+        }
+    }
+    let src = work.join(".kantoku");
+    let dst = root.join(".kantoku");
+    for d in ["tasks", "verify"] {
+        copy_tree(&src.join(d), &dst.join(d));
+    }
+    for f in ["fix.json", "fix.log", "fix-before-rebuild.json", "rebuild.log"] {
+        let p = work.join(RUN_DIR).join(f);
+        if p.is_file() {
+            let _ = std::fs::create_dir_all(root.join(RUN_DIR));
+            let _ = std::fs::copy(&p, root.join(RUN_DIR).join(f));
+        }
+    }
+    // 修正ループが作業場所に書いた知らせは、登録したフォルダの知らせに足す。
+    if let Ok(text) = std::fs::read_to_string(src.join("notifications.jsonl")) {
+        if !text.trim().is_empty() {
+            use std::io::Write;
+            let _ = std::fs::create_dir_all(&dst);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dst.join("notifications.jsonl")) {
+                let _ = f.write_all(text.as_bytes());
+                if !text.ends_with('\n') {
+                    let _ = f.write_all(b"\n");
+                }
+            }
+        }
+    }
+}
+
+/// 登録したフォルダの `.kantoku/` の設定（判定の控え・判定の設定など）を作業場所に写す。
+fn seed_worktree(root: &Path, work: &Path) {
+    let src = root.join(".kantoku");
+    let dst = work.join(".kantoku");
+    let _ = std::fs::create_dir_all(&dst);
+    for f in ["merged-baseline.json", "judge.toml", "scripts.json", "guard.json", "rehearse.json"] {
+        let p = src.join(f);
+        if p.is_file() {
+            let _ = std::fs::copy(&p, dst.join(f));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one(
+    s: &Shared,
+    c: &Candidate,
+    limits: &Limits,
+    ctl: &Ctl,
+    started: &chrono::DateTime<chrono::Local>,
+    started_at: &str,
+    wt: Option<WorkTree>,
+    setup_error: Option<String>,
+) {
+    let run_time = limits.run_time_duration();
+    let work = wt.as_ref().map(|w| w.work_root()).unwrap_or_else(|| c.root.clone());
+    if wt.is_some() {
+        seed_worktree(&c.root, &work);
+    }
     // 回の記録（.kantoku/auto-fix/runs/）に残す、始めたときの HEAD と、その回に使う道具の作ったときの様子。
     let meta = RunMeta {
-        started_at: started_at.clone(),
+        started_at: started_at.to_string(),
         stamp: started.format("%Y%m%d-%H%M%S").to_string(),
-        head: git_head(&c.root),
+        head: git_head(&work),
         kantoku: build_info(&s.fix_exe),
         tools: path_tools(),
     };
     let deadline = Instant::now() + run_time;
     // 回し始める時点で commit していなかった変更（台本の `state/` の人の記録など）。直しのブランチに入れず、戻しもしない。
-    let before = crate::auto_merge::toplevel(&c.root).map(|t| crate::auto_merge::changed_paths(&t)).unwrap_or_default();
+    // 作業場所で回すときは、作業場所は元のままなので空。
+    let before = if wt.is_some() {
+        std::collections::BTreeSet::new()
+    } else {
+        crate::auto_merge::toplevel(&c.root).map(|t| crate::auto_merge::changed_paths(&t)).unwrap_or_default()
+    };
     // 作り直しのコマンドは、開発役を動かす前に読む（開発役が変えた回は失格になるが、念のため）。
-    let rebuild_cmd = crate::agent_runs::guard_rebuild(&c.root);
-    let mut end = spawn_and_wait(s, c, &started_at, &ends_by_s, deadline, None);
+    let rebuild_cmd = crate::agent_runs::guard_rebuild(&work);
+    let mut end = match &setup_error {
+        Some(e) => RunEnd::SpawnFailed(format!("行ごとの作業場所を作れませんでした: {e}")),
+        None => spawn_and_wait(s, c, &work, ctl, deadline, None),
+    };
     let mut rebuild: Option<Rebuild> = None;
     if let RunEnd::Finished { stdout, .. } = &end {
         if needs_rebuild(stdout) {
             let r = match &rebuild_cmd {
                 Ok(Some(cmd)) => {
                     log(&format!("{} の道具がいまのソースと違う（か比べられない）ので、作り直します: {cmd}", c.scenario));
-                    let (status, output) = run_rebuild(s, c, cmd, deadline);
+                    let (status, output) = run_rebuild(s, &work, ctl, cmd, deadline);
                     Rebuild { command: Some(cmd.clone()), status, output, rejudged: false, error: None }
                 }
                 Ok(None) => Rebuild { command: None, status: RebuildStatus::NotRun, output: String::new(), rejudged: false, error: None },
@@ -1357,11 +1911,11 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
             RebuildStatus::Interrupted => end = RunEnd::Interrupted,
             RebuildStatus::Exited(Some(0)) => {
                 // 前の判定を残してから、開発役を呼ばずに判定だけを出し直す。
-                let run_dir = c.root.join(RUN_DIR);
+                let run_dir = work.join(RUN_DIR);
                 let prev = run_dir.join("fix-before-rebuild.json");
                 if std::fs::copy(run_dir.join("fix.json"), &prev).is_ok() {
                     log(&format!("{} の判定を、開発役を呼ばずに出し直します", c.scenario));
-                    end = spawn_and_wait(s, c, &started_at, &ends_by_s, deadline, Some(&prev));
+                    end = spawn_and_wait(s, c, &work, ctl, deadline, Some(&prev));
                     r.rejudged = true;
                 } else {
                     r.error = Some(format!("{} を残せないので、判定を出し直していません", prev.display()));
@@ -1370,11 +1924,21 @@ fn run_one(s: &Shared, c: &Candidate, limits: &Limits) {
             _ => {}
         }
     }
-    let _ = std::fs::remove_file(c.root.join(RUNNING_FILE));
-    if let Ok(mut g) = s.child.lock() {
-        *g = None;
+    set_child(s, ctl, None);
+    set_fixing(s, ctl, false);
+    if wt.is_some() {
+        bring_back(&work, &c.root);
     }
-    finish(s, c, end, rebuild, &before, &meta);
+    let kept = finish(s, c, &work, wt.as_ref(), ctl, end, rebuild, &before, &meta);
+    // 作業場所は回し終えたら消す（ブランチは残す。何も残さなかった回は、その回に作ったブランチも消す）。
+    if let Some(w) = &wt {
+        crate::auto_merge::remove_worktree(&w.top, &w.dir);
+        if kept.is_none() {
+            if let Err(e) = crate::auto_merge::delete_branch(&w.top, &w.branch) {
+                log(&format!("{} のブランチ {} を消せません: {e}", c.scenario, w.branch));
+            }
+        }
+    }
 }
 
 /// 回の記録を置くフォルダ（`<リポジトリ>/` からの相対パス）。
@@ -1641,8 +2205,8 @@ fn stale_tools(v: &serde_json::Value) -> Vec<String> {
 
 /// 作り直しのコマンドを、リポジトリのルートで `sh -c` で 1 回だけ走らせる（出力は
 /// `.kantoku/auto-fix/rebuild.log` にも残す）。
-fn run_rebuild(s: &Shared, c: &Candidate, cmd: &str, deadline: Instant) -> (RebuildStatus, String) {
-    let run_dir = c.root.join(RUN_DIR);
+fn run_rebuild(s: &Shared, work: &Path, ctl: &Ctl, cmd: &str, deadline: Instant) -> (RebuildStatus, String) {
+    let run_dir = work.join(RUN_DIR);
     let _ = std::fs::create_dir_all(&run_dir);
     let log_path = run_dir.join("rebuild.log");
     let read_log = || std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -1655,13 +2219,13 @@ fn run_rebuild(s: &Shared, c: &Candidate, cmd: &str, deadline: Instant) -> (Rebu
         Err(e) => return (RebuildStatus::SpawnFailed, format!("{} に書けません: {e}", log_path.display())),
     };
     let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd).current_dir(&c.root).stdin(Stdio::null()).stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+    command.arg("-c").arg(cmd).current_dir(work).stdin(Stdio::null()).stdout(Stdio::from(f)).stderr(Stdio::from(f2));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    if s.stop.load(Ordering::SeqCst) {
+    if ctl.stopped(s) {
         return (RebuildStatus::Interrupted, String::new());
     }
     let mut child = match command.spawn() {
@@ -1669,18 +2233,16 @@ fn run_rebuild(s: &Shared, c: &Candidate, cmd: &str, deadline: Instant) -> (Rebu
         Err(e) => return (RebuildStatus::SpawnFailed, format!("sh を起動できません: {e}")),
     };
     let pid = child.id();
-    if let Ok(mut g) = s.child.lock() {
-        *g = Some(pid);
-    }
+    set_child(s, ctl, Some(pid));
     let status = loop {
         if let Ok(Some(st)) = child.try_wait() {
-            break if s.stop.load(Ordering::SeqCst) && st.code().is_none() {
+            break if ctl.stopped(s) && st.code().is_none() {
                 RebuildStatus::Interrupted
             } else {
                 RebuildStatus::Exited(st.code())
             };
         }
-        if s.stop.load(Ordering::SeqCst) {
+        if ctl.stopped(s) {
             kill_tree(pid);
             let _ = child.wait();
             break RebuildStatus::Interrupted;
@@ -1692,17 +2254,15 @@ fn run_rebuild(s: &Shared, c: &Candidate, cmd: &str, deadline: Instant) -> (Rebu
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    if let Ok(mut g) = s.child.lock() {
-        *g = None;
-    }
+    set_child(s, ctl, None);
     (status, read_log())
 }
 
 /// `kantoku fix` を子のプロセスとして回して待つ。`rejudge` があれば、開発役を呼ばずに、
 /// その前の判定（`kantoku fix --json` の出力）の判定だけを出し直す（`kantoku fix --rejudge`）。
-fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, deadline: Instant, rejudge: Option<&Path>) -> RunEnd {
-    let _ = crate::watch::ensure_state_dir(&crate::watch::state_dir_for(&c.root));
-    let run_dir = c.root.join(RUN_DIR);
+fn spawn_and_wait(s: &Shared, c: &Candidate, work: &Path, ctl: &Ctl, deadline: Instant, rejudge: Option<&Path>) -> RunEnd {
+    let _ = crate::watch::ensure_state_dir(&crate::watch::state_dir_for(work));
+    let run_dir = work.join(RUN_DIR);
     let _ = std::fs::create_dir_all(&run_dir);
     let out_path = run_dir.join("fix.json");
     let err_path = run_dir.join("fix.log");
@@ -1711,7 +2271,7 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
         (Err(e), _) | (_, Err(e)) => return RunEnd::SpawnFailed(format!("{} に書けません: {e}", run_dir.display())),
     };
     let mut cmd = Command::new(&s.fix_exe);
-    cmd.arg("fix").arg("--root").arg(&c.root).arg("--scenario").arg(&c.scenario).arg("--yes").arg("--json");
+    cmd.arg("fix").arg("--root").arg(work).arg("--scenario").arg(&c.scenario).arg("--yes").arg("--json");
     if let Some(prev) = rejudge {
         cmd.arg("--rejudge").arg(prev);
     } else {
@@ -1722,7 +2282,7 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
             cmd.arg("--max-retries").arg(n.to_string());
         }
     }
-    cmd.current_dir(&c.root).stdin(Stdio::null()).stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+    cmd.current_dir(work).stdin(Stdio::null()).stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
     // 詰まりの知らせと発見は、回した 1 本の終わりにデーモンが出す（修正ループの中では出さない）。
     cmd.env(RUN_ENV, "1");
     #[cfg(unix)]
@@ -1730,7 +2290,7 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    if s.stop.load(Ordering::SeqCst) {
+    if ctl.stopped(s) {
         return RunEnd::Interrupted;
     }
     let mut child: Child = match cmd.spawn() {
@@ -1738,17 +2298,20 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
         Err(e) => return RunEnd::SpawnFailed(format!("{} を起動できません: {e}", s.fix_exe.display())),
     };
     let pid = child.id();
-    if let Ok(mut g) = s.child.lock() {
-        *g = Some(pid);
+    set_child(s, ctl, Some(pid));
+    write_running_file(s, &c.reg.root);
+    // 止める合図が子を控える前に来ていたら、ここで止める。
+    if ctl.stopped(s) {
+        kill_tree(pid);
+        let _ = child.wait();
+        return RunEnd::Interrupted;
     }
-    let mark = serde_json::json!({ "pid": pid, "scenario": c.scenario, "started_at": started_at, "ends_by": ends_by });
-    let _ = write_json(&c.root.join(RUNNING_FILE), &mark);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
                 let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
-                if s.stop.load(Ordering::SeqCst) && status.code().is_none() {
+                if ctl.stopped(s) && status.code().is_none() {
                     return RunEnd::Interrupted;
                 }
                 return RunEnd::Finished { code: status.code(), stdout, stderr };
@@ -1756,7 +2319,7 @@ fn spawn_and_wait(s: &Shared, c: &Candidate, started_at: &str, ends_by: &str, de
             Ok(None) => {}
             Err(_) => {}
         }
-        if s.stop.load(Ordering::SeqCst) {
+        if ctl.stopped(s) {
             kill_tree(pid);
             let _ = child.wait();
             return RunEnd::Interrupted;
@@ -1849,14 +2412,20 @@ fn tail_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// 回した 1 本の終わりの扱い（数え・直しの行き先・知らせ）。直しを残したブランチを返す。
+/// `work` は修正ループを回した場所（作業場所で回したときは `wt` もある）。
+#[allow(clippy::too_many_arguments)]
 fn finish(
     s: &Shared,
     c: &Candidate,
+    work: &Path,
+    wt: Option<&WorkTree>,
+    ctl: &Ctl,
     end: RunEnd,
     rebuild: Option<Rebuild>,
     before: &std::collections::BTreeSet<String>,
     meta: &RunMeta,
-) {
+) -> Option<String> {
     let root = &c.root;
     let sc = c.scenario.as_str();
     // 作り直して、開発役を呼ばずに判定を出し直したか。
@@ -1873,6 +2442,11 @@ fn finish(
     let mut fix_json: Option<serde_json::Value> = None;
     let outcome: String = match end {
         RunEnd::Interrupted => {
+            // ほかの回でデーモン全体を止めたので止めた回は、前の回（止めた理由）を上書きしない。
+            if ctl.abort.load(Ordering::SeqCst) && !s.stop.load(Ordering::SeqCst) {
+                log(&format!("{sc} は、ほかの回でデーモン全体を止めたので途中で止めました（数えません。順番待ちに残ります）"));
+                return None;
+            }
             log(&format!("{sc} はデーモンを止めたので途中で止めました（数えません）"));
             let _ = update(&s.state_dir, |_, st| {
                 let memo = st.repos.entry(c.reg.root.clone()).or_default();
@@ -1887,7 +2461,7 @@ fn finish(
                     merge_commit: None,
                 });
             });
-            return;
+            return None;
         }
         RunEnd::TimedOut => {
             counted = true;
@@ -1919,7 +2493,7 @@ fn finish(
                 });
                 let stale = stale_tools(&v);
                 let patterns = load_limits(&s.state_dir).map(|l| l.agent_limit_patterns).unwrap_or_default();
-                let limit_hit = agent_limit_hit(root, &attempts, &patterns);
+                let limit_hit = agent_limit_hit(work, &attempts, &patterns);
                 if let Some(h) = limit_hit {
                     global = Some((
                         "agent_limit".into(),
@@ -1930,7 +2504,7 @@ fn finish(
                     ));
                     "agent_limit".into()
                 } else if let Some(a) = failed_worker {
-                    let output = worker_output(root, a.get("transcript").and_then(|t| t.as_str()));
+                    let output = worker_output(work, a.get("transcript").and_then(|t| t.as_str()));
                     let code = a.get("worker_exit_code").and_then(|c| c.as_i64()).unwrap_or_default();
                     let tail = tail_lines(&output, 5);
                     global = Some((
@@ -1959,7 +2533,7 @@ fn finish(
         },
     };
 
-    let project = notice::open_project(root).ok();
+    let project = notice::open_project(work).ok();
     // 修正ループの終わりの台本の状態から、担当のシナリオの自動のチェックで通っていないものを数える
     // （判定の文は読まない）。1 つでもあれば（数えられなかったときも）、判定によらず dev に入れない。
     let unpassed: Option<Vec<String>> = project.as_ref().map(|p| unpassed_auto_checks(p, sc));
@@ -1986,18 +2560,27 @@ fn finish(
     // 置かれなかったので詰まりの発見を置く回か（置けなかったときは、今までどおり数える）。
     let place_unplaced = only_unplaced && !count_unplaced;
     let def = project.as_ref().map(|p| scenario_def(p, sc)).unwrap_or_default();
-    let dirty = project.as_ref().map(|p| dirty_files(root, &p.script.dir)).unwrap_or_default();
+    let dirty = project.as_ref().map(|p| dirty_files(work, &p.script.dir)).unwrap_or_default();
     // 直しが残ったら、どこへ持っていくか（dev に入れる・ブランチに残す・判断待ち・作業中のフォルダに残して待つ）。
     // 開発役が修正ループのあいだに commit して、HEAD が回し始めた時点から動いたか（動いたなら、その時点の commit）。
     // 動いた回は、作業中のフォルダに変更が残っていなくても、直しが残ったものとして扱う。
-    let moved_from = meta.head.clone().filter(|h| git_head(root).is_some_and(|now| &now != h));
-    let disposal = if dirty.is_empty() && moved_from.is_none() {
-        Disposal::Nothing
-    } else if global.is_some() {
-        Disposal::Left(None)
-    } else {
-        let merge = |b: &str, m: &str| merge_branch(s, root, sc, b, m);
-        dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before, moved_from.as_deref(), &merge)
+    let moved_from = meta.head.clone().filter(|h| git_head(work).is_some_and(|now| &now != h));
+    // 作業場所で回したときの、回し始めたあとに dev が動いたか（dev に入れる前に見る）。
+    let dev_moved = wt.map(|w| crate::auto_merge::rev_parse(&w.top, crate::auto_merge::DEV_BRANCH).as_deref() != Some(w.base.as_str()));
+    let disposal = match wt {
+        // デーモン全体を止める回は、作業場所を消し、ブランチに何も残さない。
+        Some(_) if global.is_some() => Disposal::Nothing,
+        Some(w) => {
+            let merge = |b: &str, m: &str| merge_branch(s, root, sc, b, m, ctl);
+            let script_dir = project.as_ref().map(|p| p.script.dir.clone()).unwrap_or_else(|| "daihon".into());
+            dispose_wt(root, w, sc, &verdict, outcome == "merge_ok", closing.as_ref(), &script_dir, &merge)
+        }
+        None if dirty.is_empty() && moved_from.is_none() => Disposal::Nothing,
+        None if global.is_some() => Disposal::Left(None),
+        None => {
+            let merge = |b: &str, m: &str| merge_branch(s, root, sc, b, m, ctl);
+            dispose(root, sc, &verdict, outcome == "merge_ok", closing.as_ref(), before, moved_from.as_deref(), &merge)
+        }
     };
     let branch = disposal.branch();
     // 回の記録の結果（知らせの data.reason と同じ名前）。数えた回・デーモン全体を止めた回・置かれなかった回は
@@ -2323,6 +2906,10 @@ fn finish(
     if let Err(e) = result {
         log(&e);
     }
+    // デーモン全体を止める理由が起きたら、ほかに回している回も止める（数えず、順番待ちに残す）。
+    if global.is_some() {
+        abort_others(s, ctl.id);
+    }
     // 置かれなかったので置いた発見の知らせに、調べの結果を付ける。
     if unplaced_finding.is_some() {
         if let Some(inv) = pre_inv.take() {
@@ -2371,7 +2958,21 @@ fn finish(
     for (reason, title, body, mut extra) in notices {
         if let Some(o) = extra.as_object_mut() {
             o.insert("rebuilt".into(), serde_json::Value::Bool(rebuilt));
+            // 作業場所で回した回は、元の commit と、回し始めたあとに dev が動いたかを添える。
+            if let (Some(w), Some(moved)) = (wt, dev_moved) {
+                o.insert("base".into(), serde_json::Value::String(w.base.clone()));
+                o.insert("dev_moved".into(), serde_json::Value::Bool(moved));
+                o.insert("worktree".into(), serde_json::Value::Bool(true));
+            }
         }
+        let body = if wt.is_some() {
+            body.replace(
+                "に残し、作業中のフォルダを dev の先頭に戻しました",
+                "に残しました（行ごとの作業場所で回したので、登録したフォルダには触っていません）",
+            )
+        } else {
+            body
+        };
         let body = if rebuilt {
             format!(
                 "道具がいまのソースと違ったので、{} の rebuild で 1 回だけ作り直して、開発役を呼ばずに判定を出し直しました。\n{body}",
@@ -2390,7 +2991,8 @@ fn finish(
         idle()
     };
     set_live(s, &c.reg.root, live);
-    log(&format!("{sc}: {shown_outcome}{}", branch.map(|b| format!("（{b}）")).unwrap_or_default()));
+    log(&format!("{sc}: {shown_outcome}{}", branch.as_ref().map(|b| format!("（{b}）")).unwrap_or_default()));
+    branch
 }
 
 /// デーモンから調べ役を回す（daemon-investigate）。調べているあいだも鍵（gate）を持ったままなので、
@@ -2786,7 +3388,7 @@ const RECHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// 入れたあとの中身（一時の作業コピーの台本のルート `wroot`）で、モデルを使わずに台本全体を見張り直す
 /// （`kantoku watch --once --no-model --force --ignore-dependencies`。記録はその作業コピーの台本に書かれる）。
-fn run_recheck_watch(s: &Shared, wroot: &Path) -> Result<(), String> {
+fn run_recheck_watch(s: &Shared, wroot: &Path, ctl: &Ctl) -> Result<(), String> {
     let log_dir = wroot.join(".kantoku");
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join("merge-recheck.log");
@@ -2807,9 +3409,8 @@ fn run_recheck_watch(s: &Shared, wroot: &Path) -> Result<(), String> {
     }
     let mut child = cmd.spawn().map_err(|e| format!("{} を起動できません: {e}", s.fix_exe.display()))?;
     let pid = child.id();
-    if let Ok(mut g) = s.child.lock() {
-        *g = Some(pid);
-    }
+    // dev に入れる前の見張り直しは、デーモンを止めたときだけ止める（ほかの回が止まっても最後まで回す）。
+    set_child(s, ctl, Some(pid));
     let started = Instant::now();
     let result = loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -2834,17 +3435,17 @@ fn run_recheck_watch(s: &Shared, wroot: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    if let Ok(mut g) = s.child.lock() {
-        *g = None;
-    }
+    set_child(s, ctl, None);
     result
 }
 
 /// 直しのブランチ `branch` を dev に入れる。状態の記録は文字で merge せず、入れたあとの中身で台本全体を
 /// 見張り直して付け直す（[`crate::auto_merge::merge_with_recheck`]）。見張り直して、担当のシナリオ `sc` の
 /// 自動のチェックが通らないか、dev で通っていたチェックが落ちたら入れない。
-fn merge_branch(s: &Shared, root: &Path, sc: &str, branch: &str, message: &str) -> Result<String, crate::auto_merge::MergeError> {
+fn merge_branch(s: &Shared, root: &Path, sc: &str, branch: &str, message: &str, ctl: &Ctl) -> Result<String, crate::auto_merge::MergeError> {
     use crate::auto_merge::{self as am, MergeError};
+    // dev に入れるのは 1 本ずつ（登録したフォルダで）。ほかの回が入れ終えるのを待つ。
+    let _merging = s.merging.lock();
     let top = am::eligibility(root).map_err(|ne| MergeError::Other(ne.describe()))?;
     let project = notice::open_project(root).map_err(MergeError::Other)?;
     let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -2854,7 +3455,7 @@ fn merge_branch(s: &Shared, root: &Path, sc: &str, branch: &str, message: &str) 
     let recheck = |w: &Path| -> Result<am::Recheck, String> {
         let wroot = if root_rel.is_empty() { w.to_path_buf() } else { w.join(&root_rel) };
         log(&format!("{sc}: {branch} を入れたあとの中身で、台本全体を見張り直します"));
-        run_recheck_watch(s, &wroot)?;
+        run_recheck_watch(s, &wroot, ctl)?;
         let p = notice::open_project(&wroot)?;
         let failed = auto_checks_in(&p, daihon_core::CheckStatus::Failed);
         Ok(am::Recheck {
@@ -3014,6 +3615,52 @@ fn dispose(
         Ok(b) => b,
         Err(d) => return d,
     };
+    route_branch(root, sc, merge_ok, closing, branch, moved_from, false, merge)
+}
+
+/// 作業場所で回した 1 本の直しを、作業場所のブランチに commit し、`merge_ok` で締めの一覧が空なら dev に入れ、
+/// 出たものがあれば判断待ちにする。製品の変更も開発役の commit も無ければ（「merge してよい」で状態の記録だけが
+/// 変わったときを除く）、何も残さない。
+#[allow(clippy::too_many_arguments)]
+fn dispose_wt(
+    root: &Path,
+    w: &WorkTree,
+    sc: &str,
+    verdict: &str,
+    merge_ok: bool,
+    closing: Option<&crate::auto_merge::ClosingList>,
+    script_dir: &str,
+    merge: &dyn Fn(&str, &str) -> Result<String, crate::auto_merge::MergeError>,
+) -> Disposal {
+    use crate::auto_merge as am;
+    let paths = am::paths_to_keep(&w.dir, &std::collections::BTreeSet::new(), &w.root_rel);
+    let state = am::state_prefix(&w.root_rel, script_dir);
+    let moved = am::rev_parse(&w.dir, "HEAD").as_deref() != Some(w.base.as_str());
+    let product = paths.iter().any(|p| !p.starts_with(&state));
+    if !moved && !product && !(merge_ok && !paths.is_empty()) {
+        return Disposal::Nothing;
+    }
+    let message = format!("auto-fix: {sc}（判定: {verdict}）\n\nkantoku のデーモンが行ごとの作業場所で回した修正ループの直し。");
+    if let Err(e) = am::commit_in_worktree(&w.dir, &paths, &message) {
+        log(&format!("{sc} の直しをブランチ {} に残せません: {e}", w.branch));
+        return Disposal::Kept { branch: w.branch.clone(), error: Some(format!("直しをブランチ {} に残せませんでした（{e}）", w.branch)) };
+    }
+    route_branch(root, sc, merge_ok, closing, w.branch.clone(), moved.then_some(w.base.as_str()), true, merge)
+}
+
+/// 直しを残したブランチ `branch` を、`merge_ok` で締めの一覧が空なら dev に入れ、出たものがあれば判断待ちにする。
+#[allow(clippy::too_many_arguments)]
+fn route_branch(
+    root: &Path,
+    sc: &str,
+    merge_ok: bool,
+    closing: Option<&crate::auto_merge::ClosingList>,
+    branch: String,
+    moved_from: Option<&str>,
+    in_worktree: bool,
+    merge: &dyn Fn(&str, &str) -> Result<String, crate::auto_merge::MergeError>,
+) -> Disposal {
+    use crate::auto_merge as am;
     if !merge_ok {
         return Disposal::Kept { branch, error: None };
     }
@@ -3042,7 +3689,12 @@ fn dispose(
             };
         }
         am::Route::Ask(mut items) => {
-            if let Some(base) = moved_from {
+            if let (Some(base), true) = (moved_from, in_worktree) {
+                items.push(format!(
+                    "開発役が作業場所で commit していたので、その commit もブランチ {branch} に残しました（元の commit {}）",
+                    base.chars().take(7).collect::<String>()
+                ));
+            } else if let Some(base) = moved_from {
                 items.push(format!(
                     "開発役が dev に commit していたので、その commit もブランチ {branch} に残し、dev を回し始めた時点の commit {} に戻しました",
                     base.chars().take(7).collect::<String>()
@@ -3142,7 +3794,7 @@ fn apply_decisions(s: &Shared, regs: &Repos) {
                         // 見張り直しのあいだは、1 本を回すときと同じ鍵を持つ（デーモンが起き直さないように）。
                         let r = {
                             let _gate = s.gate.lock();
-                            merge_branch(s, &root, sc, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）"))
+                            merge_branch(s, &root, sc, branch, &format!("Merge {branch} into dev（kantoku auto-fix: {sc}。オーナーの判断）"), &Ctl::side())
                         };
                         match r {
                             Ok(merge) => (

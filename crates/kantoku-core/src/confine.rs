@@ -387,7 +387,17 @@ impl ConfinedRunner {
             }
         }
         let settings = if self.shell {
-            let value = settings_value(&self.config, &add_dirs);
+            let mut value = settings_value(&self.config, &add_dirs);
+            // 作業フォルダが git の作業場所（worktree）のときは、作業場所から `git status` などが打てるように、
+            // リポジトリの git のフォルダを読める一覧に足す（書ける一覧には足さない）。
+            if let Some(common) = git_common_dir_outside(&workdir) {
+                if let Some(list) = value.pointer_mut("/sandbox/filesystem/allowRead").and_then(Value::as_array_mut) {
+                    let c = Value::String(path_str(&common));
+                    if !list.contains(&c) {
+                        list.push(c);
+                    }
+                }
+            }
             let file = SettingsFile(write_settings(&value, &workdir)?);
             // 起こす前に読み直して確かめる（-p では、検証に落ちた設定のファイルが黙って捨てられ、閉じないまま動くため）。
             let text = std::fs::read_to_string(&file.0)
@@ -753,6 +763,28 @@ fn darwin_user_temp_dir() -> Option<String> {
     let out = std::process::Command::new("getconf").arg("DARWIN_USER_TEMP_DIR").output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+/// `workdir` の git の共通のフォルダ（`git rev-parse --git-common-dir`）が `workdir` の外にあれば、その場所
+/// （git の作業場所〔worktree〕のとき）。`workdir` の中にあるか、git でなければ `None`。
+fn git_common_dir_outside(workdir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    (!p.starts_with(workdir)).then_some(p)
 }
 
 /// `files+shell` で `--settings` に渡す設定の中身。
