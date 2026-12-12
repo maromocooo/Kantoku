@@ -67,8 +67,7 @@ fn worker_script(worker: &str, bin: &Path, log: &Path) -> String {
         r##"WORKER={worker}
 BIN='{bin}'
 LOG='{log}'
-for a in "$@"; do last="$a"; done
-prompt="${{last#--print=}}"
+prompt="$(cat)"
 {{ echo "=== $WORKER cwd=$PWD args=$#"; echo "$prompt"; echo "=== end"; }} >> "$LOG"
 if [ -f "$BIN/fail_${{WORKER}}_once" ]; then
   rm -f "$BIN/fail_${{WORKER}}_once"

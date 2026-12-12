@@ -13,6 +13,7 @@ use super::WorkerKind;
 use crate::llm::stream::{CliStreamParser, StreamEvent};
 use crate::memory::ChangedFile;
 use crate::process::{self, CommandSpec, ProcessProgress};
+use crate::prompt_input::{move_prompt_to_stdin, PromptInput};
 use crate::runtime_log::{LogLevel, RuntimeLogger};
 use crate::settings::{CliKind, WorkerSettings};
 
@@ -404,6 +405,11 @@ impl ClaudeWorkerRunner {
         }
         spec.args(self.extra_args.clone()).arg(&task.prompt)
     }
+
+    /// 本番で起こす直前の形: [`Self::command`] から頼みを引数から外し、標準入力に移したもの。
+    pub fn launch_command(&self, task: &WorkerTask) -> CommandSpec {
+        move_prompt_to_stdin(self.command(task), &task.prompt, PromptInput::Claude)
+    }
 }
 
 impl WorkerRunner for ClaudeWorkerRunner {
@@ -422,10 +428,10 @@ impl WorkerRunner for ClaudeWorkerRunner {
         (o.exit_code == Some(0) && !o.timed_out && !v.is_empty()).then_some(v)
     }
     fn execute_raw(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec_raw(&self.command(task), task.timeout)
+        execute_spec_raw(&self.launch_command(task), task.timeout)
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, &RuntimeLogger::disabled(), "")
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Claude, &RuntimeLogger::disabled(), "")
     }
     fn execute_with_logger(
         &self,
@@ -433,7 +439,7 @@ impl WorkerRunner for ClaudeWorkerRunner {
         logger: &RuntimeLogger,
         source: &str,
     ) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Claude, logger, source)
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Claude, logger, source)
     }
 }
 
@@ -487,6 +493,11 @@ impl CodexWorkerRunner {
         }
         spec.args(self.extra_args.clone()).arg(&task.prompt)
     }
+
+    /// 本番で起こす直前の形: 頼みの位置を `-` にし、全文を標準入力に移したもの。
+    pub fn launch_command(&self, task: &WorkerTask) -> CommandSpec {
+        move_prompt_to_stdin(self.command(task), &task.prompt, PromptInput::Codex)
+    }
 }
 
 impl WorkerRunner for CodexWorkerRunner {
@@ -494,7 +505,7 @@ impl WorkerRunner for CodexWorkerRunner {
         WorkerKind::Codex
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Codex, &RuntimeLogger::disabled(), "")
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Codex, &RuntimeLogger::disabled(), "")
     }
     fn execute_with_logger(
         &self,
@@ -502,7 +513,7 @@ impl WorkerRunner for CodexWorkerRunner {
         logger: &RuntimeLogger,
         source: &str,
     ) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Codex, logger, source)
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Codex, logger, source)
     }
 }
 
@@ -556,6 +567,12 @@ impl AgyWorkerRunner {
         spec.args(self.extra_args.clone())
             .arg(format!("--print={}", task.prompt))
     }
+
+    /// 本番で起こす直前の形: `--print` に値を付けず、`--input-format stream-json` を付けて、
+    /// 頼みの全文を 1 行の JSON にして標準入力に移したもの。
+    pub fn launch_command(&self, task: &WorkerTask) -> CommandSpec {
+        move_prompt_to_stdin(self.command(task), &task.prompt, PromptInput::Agy)
+    }
 }
 
 impl WorkerRunner for AgyWorkerRunner {
@@ -563,7 +580,7 @@ impl WorkerRunner for AgyWorkerRunner {
         WorkerKind::Agy
     }
     fn execute(&self, task: &WorkerTask) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Agy, &RuntimeLogger::disabled(), "")
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Agy, &RuntimeLogger::disabled(), "")
     }
     fn execute_with_logger(
         &self,
@@ -571,7 +588,7 @@ impl WorkerRunner for AgyWorkerRunner {
         logger: &RuntimeLogger,
         source: &str,
     ) -> ExecOutcome {
-        execute_spec_streaming(&self.command(task), task.timeout, CliKind::Agy, logger, source)
+        execute_spec_streaming(&self.launch_command(task), task.timeout, CliKind::Agy, logger, source)
     }
 }
 

@@ -259,8 +259,7 @@ status: pending
         }))
     };
 
-    let worker_script = r##"for a in "$@"; do last="$a"; done
-prompt="${last#--print=}"
+    let worker_script = r##"prompt="$(cat)"
 mkdir -p src
 case "$prompt" in
   *"- タイトル: 一覧パーツ"*)

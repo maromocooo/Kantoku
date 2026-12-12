@@ -186,8 +186,7 @@ fn pre_plan_clarification_has_no_question_cap_saves_decisions_and_creates_plan_w
 fn blocker_worker_script(log: &std::path::Path) -> String {
     format!(
         r##"LOG='{log}'
-for a in "$@"; do last="$a"; done
-prompt="${{last#--print=}}"
+prompt="$(cat)"
 echo "RUN cwd=$PWD" >> "$LOG"
 case "$prompt" in
   *"- タイトル: Alpha パーツ"*)
