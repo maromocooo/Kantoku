@@ -357,6 +357,73 @@ pub fn merge_into_dev(top: &Path, branch: &str, message: &str) -> Result<String,
     }
 }
 
+// ---------------------------------------------------------------------------
+// 行ごとの作業場所（Gekidan の daemon-parallel）
+// ---------------------------------------------------------------------------
+
+/// `rev` の commit の id（読めなければ `None`）。
+pub fn rev_parse(top: &Path, rev: &str) -> Option<String> {
+    let mut cmd = git(top);
+    cmd.args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]).stderr(Stdio::null());
+    run(cmd).ok().filter(|s| !s.is_empty())
+}
+
+/// `base` から切った、まだ無い名前のシナリオごとのブランチ（`auto-fix/<シナリオ>`、あれば `-2`…）を作り、
+/// それを `dir` に作業場所（`git worktree`）として出す。作ったブランチの名前を返す。
+/// 登録したフォルダの作業中のファイル・`HEAD`・索引は変えない。
+pub fn add_worktree(top: &Path, scenario: &str, base: &str, dir: &Path) -> Result<String, String> {
+    let mut last = String::new();
+    // 名前が先に取られていたら、次の番号で取り直す。
+    for _ in 0..5 {
+        let name = free_branch_name(top, scenario);
+        let mut cmd = git(top);
+        cmd.args(["worktree", "add", "-q", "-b", &name]).arg(dir).arg(base);
+        match run(cmd) {
+            Ok(_) => return Ok(name),
+            Err(e) => {
+                last = e;
+                if branch_exists(top, &name) && !dir.exists() {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(format!("作業場所を作れません: {last}"))
+}
+
+/// 作業場所 `dir` を消す（中の変更も捨てる）。ブランチは残す。
+pub fn remove_worktree(top: &Path, dir: &Path) {
+    let mut cmd = git(top);
+    cmd.args(["worktree", "remove", "--force", "--force"]).arg(dir).stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = cmd.status();
+    let _ = std::fs::remove_dir_all(dir);
+    let mut cmd = git(top);
+    cmd.args(["worktree", "prune"]).stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = cmd.status();
+}
+
+/// デーモンがその回に作ったブランチを消す（何も残さなかった回だけに使う）。
+pub fn delete_branch(top: &Path, branch: &str) -> Result<(), String> {
+    let mut cmd = git(top);
+    cmd.args(["branch", "-q", "-D", branch]);
+    run(cmd).map(|_| ())
+}
+
+/// 作業場所 `wt` の `paths` の変更を、作業場所のブランチに 1 つの commit として入れる。
+pub fn commit_in_worktree(wt: &Path, paths: &[String], message: &str) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = git(wt);
+    cmd.args(["add", "-A", "-f"]);
+    run_with_paths(cmd, paths).map_err(|e| format!("作業場所の変更を足せません: {e}"))?;
+    let mut cmd = git(wt);
+    cmd.args(["commit", "-q", "--no-verify", "-m", message]);
+    run(cmd).map_err(|e| format!("作業場所の変更を commit できません: {e}"))?;
+    Ok(())
+}
+
 /// 台本の `state/` の、リポジトリのルートからの場所の頭（`<台本のルート>/<script_dir>/state/`）。
 pub fn state_prefix(root_rel: &str, script_dir: &str) -> String {
     let dir = script_dir.trim_matches('/');
