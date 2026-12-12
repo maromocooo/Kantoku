@@ -112,6 +112,12 @@ perl の `%ENV` や bash の `exec -c` のような、検査から見えない�
 /// One line, so the rule, the exit code 77 and the OS to check stay together.
 pub const OS_RULE: &str = "- OS に依存するコマンドは避け、使うときは別の OS では終了コード 77 で抜ける。使うときは、そのコマンドより前で OS を確かめ（`[ \"$(uname -s)\" = Darwin ]` など）、macOS でないときは理由を標準エラーに 1 行出して終了コード 77 で抜ける（macOS にしかない道具を、確かめずに使わない）。\n";
 
+/// The rule about how Kantoku hands its request to the built-in agents,
+/// given to the strong model whenever it writes a script
+/// (kantoku-prompt-not-arg r9). One line, so "stdin", "fake agent" and
+/// "not the last argument" stay together.
+pub const AGENT_STDIN_RULE: &str = "- 組み込みのエージェント（claude・codex・agy）への頼みは、引数でなく標準入力で届く（agy は 1 行の JSON に包んで届く）。スクリプトの中に偽のエージェントを置くときは、頼みを標準入力から読み、最後の引数から読まない。\n";
+
 /// The findings that drop the agent mark.
 pub fn mark_issues(issues: &[LintIssue]) -> Vec<LintIssue> {
     issues.iter().filter(|i| i.kind == LintKind::DropsAgentMark).cloned().collect()

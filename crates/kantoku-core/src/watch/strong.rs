@@ -280,6 +280,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
          {real_model}\
          {agent_mark}\
          {os_rule}\
+         {agent_stdin}\
          - 一時ディレクトリを使って後片づけをし、リポジトリを汚さない。鍵・トークン・実在のホスト名・個人の情報を書かない。\n\n\
          守ること:\n\
          - リポジトリのファイル（コード・台本・state/）を変えない。書いてよいのは上のスクリプトの下書きだけ。\n\
@@ -303,6 +304,7 @@ pub fn agent_prompt(req: &StrongRequest) -> String {
         real_model = super::lint::real_model_rule(),
         agent_mark = super::lint::AGENT_MARK_RULE,
         os_rule = super::lint::OS_RULE,
+        agent_stdin = super::lint::AGENT_STDIN_RULE,
         answer = if diagnose {
             format!(
                 "結果は最後に次の 3 行で答える:\n\
@@ -499,6 +501,26 @@ mod tests {
             assert!(after.iter().any(|l| l.starts_with("- ") && l.contains("NG:") && l.contains("落ち")), "{p}");
             assert!(after.iter().any(|l| l.starts_with("- ") && l.contains("通ったときは `NG:` で始まる行を出さない")), "{p}");
             assert!(after.iter().any(|l| l.starts_with("- 書く場所（リポジトリのルートから）: ")), "{p}");
+        }
+    }
+
+    #[test]
+    fn every_prompt_tells_fake_agents_to_read_the_request_from_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path());
+        for purpose in [StrongPurpose::FirstVerify, StrongPurpose::Regenerate, StrongPurpose::Escalated, StrongPurpose::Diagnose] {
+            req.purpose = purpose;
+            let p = agent_prompt(&req);
+            let rules_at = p.lines().position(|l| l.starts_with("スクリプトの決まり")).expect("rules heading");
+            let after: Vec<&str> = p.lines().skip(rules_at + 1).collect();
+            let at = after
+                .iter()
+                .position(|l| l.starts_with("- ") && l.contains("標準入力") && l.contains("偽"))
+                .unwrap_or_else(|| panic!("the stdin rule (kantoku-prompt-not-arg r9): {p}"));
+            assert!(after[at].contains("引数") || after.get(at + 1).is_some_and(|n| n.contains("引数")), "{p}");
+            assert!(after.iter().any(|l| l.starts_with("- 書く場所（リポジトリのルートから）: ")), "{p}");
+            assert!(after.iter().any(|l| l.starts_with("- ") && l.contains("NG:")), "{p}");
+            assert!(after.iter().any(|l| l.contains("OS に依存")), "{p}");
         }
     }
 

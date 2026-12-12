@@ -11,6 +11,7 @@ use super::llm_brain::{LlmBrain, TextCompleter};
 use super::stream::{CliStreamParser, StreamEvent};
 use super::{BrainError, BrainResult};
 use crate::process::{self, CommandSpec, ProcessProgress};
+use crate::prompt_input::{move_prompt_to_stdin, PromptInput};
 use crate::runtime_log::{secs, LogLevel, RuntimeLogger};
 use crate::settings::{BrainSettings, CliKind};
 
@@ -184,6 +185,18 @@ impl CliCompleter {
         }
     }
 
+    /// 本番で起こす直前の形。codex と agy は、[`Self::command_with_repo`] の形から頼みを
+    /// 引数から外して標準入力に移す（codex は頼みの位置を `-` に、agy は 1 行の JSON に包む）。
+    /// claude と自分で決めたコマンドは、もともと標準入力で渡しているので変えない。
+    pub fn launch_command(&self, prompt: &str, repo_root: Option<&Path>) -> CommandSpec {
+        let spec = self.command_with_repo(prompt, repo_root);
+        match self.kind {
+            CliKind::Codex => move_prompt_to_stdin(spec, prompt, PromptInput::Codex),
+            CliKind::Agy => move_prompt_to_stdin(spec, prompt, PromptInput::Agy),
+            CliKind::Claude | CliKind::Custom => spec,
+        }
+    }
+
     fn complete_inner(
         &self,
         system: &str,
@@ -200,7 +213,7 @@ impl CliCompleter {
         })?;
         let prompt = format!("{system}\n\n---\n\n{user}");
         let valid_repo = repo_root.filter(|p| p.is_dir());
-        let spec = self.command_with_repo(&prompt, valid_repo);
+        let spec = self.launch_command(&prompt, valid_repo);
         let model = if self.model.trim().is_empty() { "既定" } else { self.model.as_str() };
         log.info(
             &source,

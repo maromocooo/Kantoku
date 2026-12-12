@@ -31,8 +31,7 @@ fn parts_worker_script(bin: &std::path::Path, log: &std::path::Path) -> String {
     format!(
         r##"BIN='{bin}'
 LOG='{log}'
-for a in "$@"; do last="$a"; done
-prompt="${{last#--print=}}"
+prompt="$(cat)"
 echo "START $(date +%s%N 2>/dev/null || date +%s) cwd=$PWD" >> "$LOG"
 case "$prompt" in
   *"- タイトル: 共通基盤"*)

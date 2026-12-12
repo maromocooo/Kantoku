@@ -38,6 +38,7 @@ pub mod notice;
 pub mod notify;
 pub mod orchestrator;
 pub mod process;
+pub mod prompt_input;
 pub mod redact;
 pub mod runtime_log;
 pub mod sakka_writing;

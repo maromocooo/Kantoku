@@ -245,6 +245,17 @@ What stops working when confined: commands that need the network (fetching crate
 
 Holes that remain in this first version: folders outside the home folder (temporary folders such as `/tmp`, other volumes) can still be read from the shell, and on macOS the per-user temporary folder is writable. Not checked yet: Linux (the sandbox needs `bwrap` and `socat` there), and codex and agy, which have no option found that narrows where they may read, so they are not confined.
 
+### How the prompt reaches the built-in agents (stdin)
+
+Linux refuses a single argument that is too large, so Kantoku never puts the full prompt for a built-in agent (claude, codex, agy) in an argument, on any OS (Issue #92). This holds on every path: the developer of the fix loop, spikes, rehearsals, the strong model of the watch, the overseer's workers, and the app model when it is codex or agy.
+
+- The prompt for the built-in agents (claude, codex, agy) is not passed as an argument but written to their standard input (stdin), which is closed once written. No file is put in the working folder.
+- claude gets `-p` without a prompt argument and reads the whole prompt from stdin. codex gets `-` in the prompt position of `exec` and reads it from stdin.
+- agy gets `--print` without a value plus `--input-format stream-json` and `--output-format stream-json`, and its stdin carries one message holding the whole prompt as a single-line JSON (one NDJSON line: `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}`). Its answer is read as stream-json as before.
+- The launches of codex and agy follow what their help says they accept and have not been verified with the real CLIs (only with fake agents); if the real codex or agy differ, they will be fixed.
+- The prompt text, how answers are read, the environment given to the agent (`DAIHON_AGENT`, `DAIHON_INTERNAL_RUN` and so on), and how `--add-dir` and images are passed are unchanged. An external command (`cmd:`), the judge, the investigator and the app model when it is claude already got the prompt on stdin.
+- Tests in `kantoku-core` whose names contain `arg_size` (`cargo test`) check that no single argument exceeds 16384 bytes, the same on every OS.
+
 ### An external command instead of a model (`cmd:`)
 
 `KANTOKU_STRONG_MODEL`, `KANTOKU_WORKER` and `fix --worker` also take `cmd:<command line>` (like `kantoku judge --use cmd:…`): to watch the first verification, rehearsals, spikes, the fix loop and the script guard with a fake command and no real model, or to plug in a local model. The daemon reads `KANTOKU_STRONG_MODEL` from its environment as before.
